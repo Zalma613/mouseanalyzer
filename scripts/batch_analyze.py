@@ -36,7 +36,7 @@ import tkinter as tk  # noqa: E402
 
 import MouseTracker as mt  # noqa: E402
 
-VIDEO_EXTS = (".mov", ".mp4", ".avi", ".mkv", ".m4v")
+VIDEO_EXTS = (".mov", ".mp4", ".avi", ".mkv", ".m4v", ".mts", ".m2ts")
 
 
 def subject_key(name):
@@ -107,8 +107,8 @@ def quality_filter(pending_results):
                     excluded += 1
                     continue
 
-                # 3. Változatlan, statikus létrafok-csúcs (az első képkockához képest)
-                if first_gray is not None and (ty2 - ty1) >= 4 and (tx2 - tx1) >= 4:
+                # 3. Változatlan, statikus létrafok-csúcs (az első képkockához képest; mozgó kameránál kihagyva)
+                if not res.get("moving_camera") and first_gray is not None and (ty2 - ty1) >= 4 and (tx2 - tx1) >= 4:
                     cur = tip.astype(np.float32)
                     best = 999.0
                     for dy in range(-8, 4):
@@ -120,8 +120,8 @@ def quality_filter(pending_results):
                         excluded += 1
                         continue
 
-                # 4. Kísérletező keze/karja a ROI felső sávjában
-                if first_gray is not None:
+                # 4. Kísérletező keze/karja a ROI felső sávjában (mozgó kameránál kihagyva)
+                if not res.get("moving_camera") and first_gray is not None:
                     ys1, ys2 = max(0, v_ry), max(1, v_ry + 25)
                     xs1, xs2 = max(0, gx - 120), min(sw, gx + 120)
                     top = g[ys1:ys2, xs1:xs2]
@@ -207,6 +207,7 @@ def main():
     ap.add_argument("--gate-cm", type=float, default=60.0)
     ap.add_argument("--only", nargs="*", default=None, help="Csak ezeket a fájlneveket futtatja újra")
     ap.add_argument("--keep-existing", action="store_true")
+    ap.add_argument("--moving-camera", action="store_true", help="Mozgó kamera mód (követő oldalnézet / .MTS)")
     args = ap.parse_args()
 
     out_dir = os.path.abspath(os.path.expanduser(args.out))
@@ -240,7 +241,8 @@ def main():
     app = mt.PerVideoIDTrackerApp(root)
     app.output_base_dir = out_dir
     app.var_enable_review.set(False)
-    app.var_auto_calib.set(True)
+    app.var_auto_calib.set(not args.moving_camera)
+    app.var_moving_camera.set(bool(args.moving_camera))
     app.var_yolo_fusion.set(True)
     app.var_use_kalman.set(True)
     app.var_enable_zones.set(True)
@@ -258,16 +260,21 @@ def main():
     for v in app.video_data:
         print(f"  Sorban: {v['name']:18s} -> ID: {v['id']}", flush=True)
 
-    cap0 = cv2.VideoCapture(app.video_data[0]["path"])
-    cal0 = app.auto_engine.auto_calibrate_from_video(cap0, num_bg_samples=24)
-    cap0.release()
-    rx, ry, rw, rh = cal0["rx"], cal0["ry"], cal0["rw"], cal0["rh"]
-    lg, rg = cal0["left_gate_x"], cal0["right_gate_x"]
-    app.calib_dark_thresh = cal0["calib_dark_thresh"]
-    app.calib_diff_thresh = cal0["calib_diff_thresh"]
-    app.calib_ladder_thresh = cal0["calib_ladder_thresh"]
-    app.calib_fault_Ratio = cal0["calib_fault_Ratio"]
-    app._cached_first_video_bg = (app.video_data[0]["path"], (rx, ry, rw, rh), cal0.get("roi_bg"))
+    if args.moving_camera:
+        rx, ry, rw, rh, lg, rg = 0, 0, 1440, 1080, 120, 1320
+        app.calib_dark_thresh, app.calib_diff_thresh = 135, 24
+        app.calib_ladder_thresh, app.calib_fault_Ratio = 132, 62
+    else:
+        cap0 = cv2.VideoCapture(app.video_data[0]["path"])
+        cal0 = app.auto_engine.auto_calibrate_from_video(cap0, num_bg_samples=24)
+        cap0.release()
+        rx, ry, rw, rh = cal0["rx"], cal0["ry"], cal0["rw"], cal0["rh"]
+        lg, rg = cal0["left_gate_x"], cal0["right_gate_x"]
+        app.calib_dark_thresh = cal0["calib_dark_thresh"]
+        app.calib_diff_thresh = cal0["calib_diff_thresh"]
+        app.calib_ladder_thresh = cal0["calib_ladder_thresh"]
+        app.calib_fault_Ratio = cal0["calib_fault_Ratio"]
+        app._cached_first_video_bg = (app.video_data[0]["path"], (rx, ry, rw, rh), cal0.get("roi_bg"))
 
     roi_cfg = mt.ROIConfig(
         rx=rx, ry=ry, rw=rw, rh=rh, left_gate_x=lg, right_gate_x=rg,
@@ -279,7 +286,8 @@ def main():
         bidirectional=False, protocol_runs=args.runs, lock_lr=True,
     )
     app._run_flags = {
-        "use_gpu": app.gpu_available, "auto_calib": True, "use_yolo_fusion": True,
+        "use_gpu": app.gpu_available, "auto_calib": not args.moving_camera,
+        "moving_camera": bool(args.moving_camera), "use_yolo_fusion": True,
         "dlc_superanimal": False, "dlc_export_train": False, "enable_review": False,
         "lock_lr_active": True, "use_comma": False,
     }

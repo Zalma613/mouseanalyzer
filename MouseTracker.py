@@ -20,6 +20,16 @@ from tkinter import filedialog, messagebox, ttk, scrolledtext
 import cv2
 import numpy as np
 
+try:
+    import moving_camera_engine as mce
+except ImportError:
+    mce = None
+
+try:
+    import hotpad_engine as hpe
+except ImportError:
+    hpe = None
+
 # Configure standard application logger without clobbering existing test/host handlers
 if not logging.getLogger().handlers:
     logging.basicConfig(
@@ -519,6 +529,11 @@ TRANSLATIONS = {
         "chk_rev": "Interaktív esemény-ellenőrző ablak megnyitása",
         "chk_auto_calib": "Automatikus adaptív létra- és alany-kalibráció",
         "chk_per_video_calib": "Videónkénti egyedi kalibráció kérése (kapuk, ROI, küszöbök)",
+        "chk_moving_cam": "Mozgó kamera mód (követő oldalnézet / .MTS)",
+        "chk_hotpad_mode": "Hotpad (Forrólap) mód (felülnézet / DLC TopView)",
+        "chk_hotpad_dlc": "Hotpad: DeepLabCut SuperAnimal-TopViewMouse pózbecslés",
+        "chk_hotpad_audit": "Hotpad: Jelölt audit videó (.mp4) mentése",
+        "lbl_hotpad_cutoff": "Hotpad cutoff (mp):",
         "chk_yolo_fusion": "YOLO + anatómiai 9-pontos csontváz illesztés",
         "chk_lock_lr": "Bal -> Jobb anatómiai tengely rögzítése (100% orr/farok pontosság)",
         "chk_bidirectional": "Kétirányú és teljes mozgáskövetés (100% lefedettség)",
@@ -597,6 +612,8 @@ TRANSLATIONS = {
         "tt_clear_vid": "A teljes felvétellista ürítése.",
         "tt_auto_calib": "Automatikusan detektálja a létrát, kapukat, létragörbületet és optimális paramétereket.",
         "tt_per_video_calib": "Bekapcsolva minden egyes felvételhez külön megnyitja a vizuális kalibrációs előnézetet (kapupozíciók, ROI, küszöbértékek).",
+        "tt_moving_cam": "Kamerakövetéses (pásztázó) oldalnézeti felvételekhez (.MTS/.MOV): optikai folyam alapú kamera-odometria és dinamikus létravonal-követés.",
+        "tt_hotpad_mode": "Forrólapos (hotpad) felülnézeti felvételekhez: automatikus t0 (kéz kivétele, 4 láb lent), 30s cutoff, ágaskodás, lábnyalogatás és ugrás detektálása.",
         "tt_yolo": "YOLO objektumdetekció és 9-pontos anatómiai csontváz illesztés.",
         "tt_rev": "Az elemzés végén nagyítható ellenőrző ablakot nyit meg az események áttekintéséhez.",
         "tt_gatecm": "A Start és Cél kapu közötti fizikai távolság centiméterben a valós sebességszámításhoz.",
@@ -700,6 +717,20 @@ TRANSLATIONS = {
         "train_test_done_log": "✔ Sikeresen detektálva {det} / {act} aktív mintán! ({omitted} kizárt minta mellőzve)\n",
         "train_test_err_log": "❌ Hiba a tesztelés során: {err}\n",
         "train_auto_clean_log": "🧹 {n} db alacsony minőségű/határeset minta automatikusan kizárva!\n",
+        "hp_review_title": "Hotpad Esemény-Ellenőrző Munkaállomás",
+        "hp_review_banner": "Navigáció: [↑]/[↓] vagy [A]/[D] | Érvényes: [Szóköz] | Típus: [1]=Ágaskodás, [2]=Lábnyalogatás, [3]=Ugrás/Rángás | t0 finomítás | Kész: [Enter]",
+        "hp_col_id": "Alany ID",
+        "hp_col_type": "Esemény típus",
+        "hp_col_start": "Kezdet (rel)",
+        "hp_col_end": "Vég (rel)",
+        "hp_col_dur": "Hossz",
+        "hp_col_valid": "Állapot",
+        "hp_t0_label": "Kezdőpont (t0):",
+        "hp_btn_rear": "🐾 Ágaskodás [1]",
+        "hp_btn_lick": "👅 Lábnyalogatás [2]",
+        "hp_btn_jump": "⚡ Ugrás/Rángás [3]",
+        "hp_btn_t0_view": "👁 t0 Képkocka",
+        "hp_no_events": "Nem történt anomália (Cutoff elérve / t0 ellenőrzése)",
     },
     "en": {
         "subtitle": "Professional Horizontal Ladder Kinematic & Behavioral Workstation",
@@ -732,6 +763,11 @@ TRANSLATIONS = {
         "chk_rev": "Open interactive event verification window",
         "chk_auto_calib": "Automatic adaptive ladder & subject calibration",
         "chk_per_video_calib": "Ask for per-video calibration settings (gates, ROI, thresholds)",
+        "chk_moving_cam": "Moving camera mode (panning side-view / .MTS)",
+        "chk_hotpad_mode": "Hotpad (Hotplate) mode (top-view / DLC TopView)",
+        "chk_hotpad_dlc": "Hotpad: DeepLabCut SuperAnimal-TopViewMouse pose",
+        "chk_hotpad_audit": "Hotpad: Save annotated audit video (.mp4)",
+        "lbl_hotpad_cutoff": "Hotpad cutoff (s):",
         "chk_yolo_fusion": "YOLO + anatomical 9-point skeleton fitting",
         "chk_lock_lr": "Lock Left -> Right anatomical heading (prevents nose/tail flip)",
         "chk_bidirectional": "Bidirectional & continuous tracking (100% movement capture)",
@@ -810,6 +846,8 @@ TRANSLATIONS = {
         "tt_clear_vid": "Clear all recordings from queue.",
         "tt_auto_calib": "Automatically detects ladder ROI, gates, sag, and optimal thresholds.",
         "tt_per_video_calib": "When enabled, prompts you on each video in the queue to configure gate positions, ROI, and thresholds individually.",
+        "tt_moving_cam": "For panning/tracking side-view recordings (.MTS/.MOV): uses optical-flow camera odometry and per-frame dynamic ladder line tracking.",
+        "tt_hotpad_mode": "For top-view hotplate/hotpad recordings: auto t0 (hand exit, 4 paws down), 30s cutoff, rearing, paw licking, and jump/flinch timestamps.",
         "tt_yolo": "Combines YOLO detection with 9-point articulated rodent skeleton fitting.",
         "tt_rev": "Opens zoomable inspector window to review and validate detected slips.",
         "tt_gatecm": "Physical distance between Start and Goal gates in cm for velocity scaling.",
@@ -913,6 +951,20 @@ TRANSLATIONS = {
         "train_test_done_log": "✔ Detected on {det} / {act} active samples! ({omitted} excluded samples skipped)\n",
         "train_test_err_log": "❌ Error during model testing: {err}\n",
         "train_auto_clean_log": "🧹 {n} low-quality/borderline samples automatically excluded!\n",
+        "hp_review_title": "Hotpad Behavioral Event Review Workstation",
+        "hp_review_banner": "Nav: [↑]/[↓] or [A]/[D] | Valid: [Space] | Type: [1]=Rearing, [2]=Paw Licking, [3]=Jump/Flinch | t0 nudge | Done: [Enter]",
+        "hp_col_id": "Subject ID",
+        "hp_col_type": "Event Type",
+        "hp_col_start": "Start (rel)",
+        "hp_col_end": "End (rel)",
+        "hp_col_dur": "Duration",
+        "hp_col_valid": "Status",
+        "hp_t0_label": "Start (t0):",
+        "hp_btn_rear": "🐾 Rearing [1]",
+        "hp_btn_lick": "👅 Paw Licking [2]",
+        "hp_btn_jump": "⚡ Jump/Flinch [3]",
+        "hp_btn_t0_view": "👁 t0 Frame",
+        "hp_no_events": "No anomalies detected (Cutoff / Check t0)",
     }
 }
 
@@ -3937,7 +3989,27 @@ class PerVideoIDTrackerApp:
 
         self.var_auto_calib = tk.BooleanVar(value=True)
         self.var_per_video_calib = tk.BooleanVar(value=False)
+        self.var_moving_camera = tk.BooleanVar(value=False)
+        self.var_hotpad_mode = tk.BooleanVar(value=False)
+        self.var_hotpad_cutoff = tk.StringVar(value="30.0")
+        self.var_hotpad_use_dlc = tk.BooleanVar(value=True)
+        self.var_hotpad_audit_video = tk.BooleanVar(value=True)
         self.var_yolo_fusion = tk.BooleanVar(value=True)
+
+        def _on_moving_cam_trace(*_args):
+            if self.var_moving_camera.get() and self.var_hotpad_mode.get():
+                self.var_hotpad_mode.set(False)
+            if hasattr(self, "kpi_vars"):
+                self._refresh_kpi_cards()
+
+        def _on_hotpad_mode_trace(*_args):
+            if self.var_hotpad_mode.get() and self.var_moving_camera.get():
+                self.var_moving_camera.set(False)
+            if hasattr(self, "kpi_vars"):
+                self._refresh_kpi_cards()
+
+        self.var_moving_camera.trace_add("write", _on_moving_cam_trace)
+        self.var_hotpad_mode.trace_add("write", _on_hotpad_mode_trace)
         self.var_bidirectional = tk.BooleanVar(value=False)
         self.var_lock_lr_direction = tk.BooleanVar(value=True)
         self.var_protocol_runs = tk.StringVar(value="3")
@@ -4419,6 +4491,18 @@ class PerVideoIDTrackerApp:
         self.chk_per_video_calib.pack(anchor="w", fill="x", pady=1)
         ToolTip(self.chk_per_video_calib, lambda: self.tr("tt_per_video_calib"))
 
+        self.chk_moving_cam = ttk.Checkbutton(
+            chk_group, text=self.tr("chk_moving_cam"), variable=self.var_moving_camera, style="Dark.TCheckbutton"
+        )
+        self.chk_moving_cam.pack(anchor="w", fill="x", pady=1)
+        ToolTip(self.chk_moving_cam, lambda: self.tr("tt_moving_cam"))
+
+        self.chk_hotpad_mode = ttk.Checkbutton(
+            chk_group, text=self.tr("chk_hotpad_mode"), variable=self.var_hotpad_mode, style="Dark.TCheckbutton"
+        )
+        self.chk_hotpad_mode.pack(anchor="w", fill="x", pady=1)
+        ToolTip(self.chk_hotpad_mode, lambda: self.tr("tt_hotpad_mode"))
+
         self.chk_yolo_fusion = ttk.Checkbutton(
             chk_group, text=self.tr("chk_yolo_fusion"), variable=self.var_yolo_fusion, style="Dark.TCheckbutton"
         )
@@ -4794,6 +4878,10 @@ class PerVideoIDTrackerApp:
 
         for tr_key, var in [
             ("chk_per_video_calib", self.var_per_video_calib),
+            ("chk_moving_cam", self.var_moving_camera),
+            ("chk_hotpad_mode", self.var_hotpad_mode),
+            ("chk_hotpad_dlc", self.var_hotpad_use_dlc),
+            ("chk_hotpad_audit", self.var_hotpad_audit_video),
             ("chk_yolo_fusion", self.var_yolo_fusion),
             ("chk_lock_lr", self.var_lock_lr_direction),
             ("chk_bidirectional", self.var_bidirectional),
@@ -4833,6 +4921,7 @@ class PerVideoIDTrackerApp:
         add_spin_item_grid(num_panel, 0, 2, "lbl_stride", self.var_stride, 1, 5, 1, width=5)
         add_spin_item_grid(num_panel, 1, 0, "lbl_cooldown", self.var_cooldown, 0.05, 5.0, 0.05, width=6)
         add_spin_item_grid(num_panel, 1, 1, "lbl_mindist", self.var_min_dist, 0, 200, 5, width=6)
+        add_spin_item_grid(num_panel, 2, 0, "lbl_hotpad_cutoff", self.var_hotpad_cutoff, 5.0, 300.0, 5.0, width=6)
 
         dec_box = tk.Frame(num_panel, bg=P["bg_main"])
         dec_box.grid(row=1, column=2, sticky="ew", padx=(0, 10), pady=4)
@@ -4878,6 +4967,10 @@ class PerVideoIDTrackerApp:
         self.chk_auto_calib.config(text=self.tr("chk_auto_calib"))
         if hasattr(self, "chk_per_video_calib"):
             self.chk_per_video_calib.config(text=self.tr("chk_per_video_calib"))
+        if hasattr(self, "chk_moving_cam"):
+            self.chk_moving_cam.config(text=self.tr("chk_moving_cam"))
+        if hasattr(self, "chk_hotpad_mode"):
+            self.chk_hotpad_mode.config(text=self.tr("chk_hotpad_mode"))
         self.chk_yolo_fusion.config(text=self.tr("chk_yolo_fusion"))
         if hasattr(self, "chk_lock_lr"):
             self.chk_lock_lr.config(text=self.tr("chk_lock_lr"))
@@ -4909,17 +5002,24 @@ class PerVideoIDTrackerApp:
 
     def _refresh_kpi_cards(self):
         self.kpi_vars["videos"].set(self.tr("kpi_vid_val", n=len(self.video_data)))
-        if self.saved_geometry:
-            g = self.saved_geometry
-            self.kpi_vars["calib"].set(self.tr("kpi_cal_active", w=g["rw"], h=g["rh"]))
+        if self.var_hotpad_mode.get():
+            cutoff_txt = str(self.var_hotpad_cutoff.get() or "30.0").strip()
+            self.kpi_vars["calib"].set(f"Hotpad (Cutoff: {cutoff_txt}s)")
+            self.kpi_vars["engine"].set(
+                "Hotpad (DLC TopView)" if self.var_hotpad_use_dlc.get() else "Hotpad (OpenCV)"
+            )
         else:
-            self.kpi_vars["calib"].set(self.tr("kpi_cal_none"))
-        if getattr(self.hybrid_locator, "is_rodent_pose", False):
-            self.kpi_vars["engine"].set(f"YOLOv8 9-Pt Rodent AI ({self.hybrid_locator.device.upper()})")
-        elif self.hybrid_locator.yolo_model is not None:
-            self.kpi_vars["engine"].set(f"YOLO AI ({self.hybrid_locator.device.upper()}) + OpenCV")
-        else:
-            self.kpi_vars["engine"].set("9-Pt Skeleton + Elastic ROI")
+            if self.saved_geometry:
+                g = self.saved_geometry
+                self.kpi_vars["calib"].set(self.tr("kpi_cal_active", w=g["rw"], h=g["rh"]))
+            else:
+                self.kpi_vars["calib"].set(self.tr("kpi_cal_none"))
+            if getattr(self.hybrid_locator, "is_rodent_pose", False):
+                self.kpi_vars["engine"].set(f"YOLOv8 9-Pt Rodent AI ({self.hybrid_locator.device.upper()})")
+            elif self.hybrid_locator.yolo_model is not None:
+                self.kpi_vars["engine"].set(f"YOLO AI ({self.hybrid_locator.device.upper()}) + OpenCV")
+            else:
+                self.kpi_vars["engine"].set("9-Pt Skeleton + Elastic ROI")
 
         if self.gpu_available and self.var_use_gpu.get():
             self.kpi_vars["dlc"].set(f"🟢 {self.gpu_device_name}")
@@ -6066,6 +6166,12 @@ class PerVideoIDTrackerApp:
             self.log(f"📁 Output dir: {self.output_base_dir}")
             self._try_autoload_last_profile()
 
+    def _safe_hotpad_cutoff(self):
+        try:
+            return max(5.0, float(self.var_hotpad_cutoff.get()))
+        except (ValueError, AttributeError, tk.TclError):
+            return 30.0
+
     def _build_profile_dict(self):
         try:
             cooldown_val = float(self.var_cooldown.get())
@@ -6097,6 +6203,11 @@ class PerVideoIDTrackerApp:
             "frame_stride": stride_val,
             "auto_calib": self.var_auto_calib.get(),
             "per_video_calib": self.var_per_video_calib.get(),
+            "moving_camera": self.var_moving_camera.get(),
+            "hotpad_mode": self.var_hotpad_mode.get(),
+            "hotpad_cutoff_sec": self._safe_hotpad_cutoff(),
+            "hotpad_use_dlc": self.var_hotpad_use_dlc.get(),
+            "hotpad_audit_video": self.var_hotpad_audit_video.get(),
             "yolo_fusion": self.var_yolo_fusion.get(),
             "bidirectional": self.var_bidirectional.get(),
             "enable_zones": self.var_enable_zones.get(),
@@ -6132,10 +6243,16 @@ class PerVideoIDTrackerApp:
             self.var_gate_cm.set(f"{float(data['gate_dist_cm']):.1f}")
         if "frame_stride" in data:
             self.var_stride.set(str(max(1, int(data["frame_stride"]))))
+        if "hotpad_cutoff_sec" in data:
+            self.var_hotpad_cutoff.set(f"{max(5.0, float(data['hotpad_cutoff_sec'])):.1f}")
 
         for key, var in [
             ("auto_calib", self.var_auto_calib),
             ("per_video_calib", self.var_per_video_calib),
+            ("moving_camera", self.var_moving_camera),
+            ("hotpad_mode", self.var_hotpad_mode),
+            ("hotpad_use_dlc", self.var_hotpad_use_dlc),
+            ("hotpad_audit_video", self.var_hotpad_audit_video),
             ("yolo_fusion", self.var_yolo_fusion),
             ("bidirectional", self.var_bidirectional),
             ("enable_zones", self.var_enable_zones),
@@ -6240,7 +6357,7 @@ class PerVideoIDTrackerApp:
         if self.is_running:
             return
         files = filedialog.askopenfilenames(
-            filetypes=[("Video files", "*.mp4 *.mov *.avi *.mkv *.MP4 *.MOV *.AVI *.MKV"), ("All files", "*.*")]
+            filetypes=[("Video files", "*.mp4 *.mov *.avi *.mkv *.mts *.m2ts *.MP4 *.MOV *.AVI *.MKV *.MTS *.M2TS"), ("All files", "*.*")]
         )
         if not files:
             return
@@ -6323,7 +6440,7 @@ class PerVideoIDTrackerApp:
             files = filedialog.askopenfilenames(
                 initialdir=start_dir,
                 title=self.tr("url_dlg_file_title"),
-                filetypes=[("Video files", "*.mp4 *.mov *.avi *.mkv *.MP4 *.MOV *.AVI *.MKV"), ("All files", "*.*")]
+                filetypes=[("Video files", "*.mp4 *.mov *.avi *.mkv *.mts *.m2ts *.MP4 *.MOV *.AVI *.MKV *.MTS *.M2TS"), ("All files", "*.*")]
             )
             if files:
                 self._append_video_list(files)
@@ -6677,6 +6794,16 @@ class PerVideoIDTrackerApp:
 
         for v_item in self.video_data:
             v_item.pop("custom_calib", None)
+
+        if getattr(self, "var_hotpad_mode", None) is not None and bool(self.var_hotpad_mode.get()):
+            self.log("🔥 [Hotpad Mode] Top-view hotplate analysis active (skipping ladder calibration).")
+            self._launch_processing_thread(0, 0, 1080, 1920, 100, 980)
+            return
+
+        if getattr(self, "var_moving_camera", None) is not None and bool(self.var_moving_camera.get()):
+            self.log("🎥 [Moving Camera Mode] Skipping static background calibration (using dynamic rail + optical-flow odometry).")
+            self._launch_processing_thread(0, 0, 1440, 1080, 120, 1320)
+            return
 
         if self.saved_geometry and not self.var_auto_calib.get():
             g = self.saved_geometry
@@ -7054,11 +7181,14 @@ class PerVideoIDTrackerApp:
         _, body_dark_mask = cv2.threshold(gray_raw_smooth, min(220, dark_t + 12), 255, cv2.THRESH_BINARY_INV)
         raw_mask = cv2.bitwise_or(raw_mask, cv2.bitwise_and(strong_abs_mask, body_dark_mask))
 
-        # Rescue pink paws / snout tips with high biological skin chromaticity
+        # Rescue pink paws / snout tips with high biological skin chromaticity (rejecting warm bright background walls)
         if skin_index is not None:
+            pink_gray_cap = min(190, dark_t + 68)
             pink_extremity_mask = (
                 (skin_index >= 11.0)
+                & ((gray_raw_smooth <= pink_gray_cap) | (skin_index >= 26.0))
                 & (diff_eff >= max(6, int(diff_t * 0.42)))
+                & ((diff_dark >= max(6, int(diff_t * 0.35))) | (edge_gain >= 10) | (skin_index >= 26.0))
                 & ((~static_blemish) | (skin_index >= 14.5))
             ).astype(np.uint8) * 255
             raw_mask = cv2.bitwise_or(raw_mask, pink_extremity_mask)
@@ -7874,6 +8004,8 @@ class PerVideoIDTrackerApp:
                     p50_g = float(np.percentile(pix_g, 50))
                     if depth_val <= 14 and (p10_g > 78.0 or p50_g > 120.0):
                         continue
+                    if skin_score < 8.5 and p10_g > 92.0:
+                        continue
 
                 # Verify that the actual dip tip is not empty bright background
                 tip_g_patch = ref_g_img[ty1_tip:ty2_tip, tx1_tip:tx2_tip]
@@ -7956,7 +8088,7 @@ class PerVideoIDTrackerApp:
                     skin_score=skin_score, head_pitch_down=head_pitch, move_dir=eff_dir
                 )
 
-            type_bonus = 60.0 if part_code == "PAW" else (10.0 if part_code == "NOSE" else 0.0)
+            type_bonus = (20.0 if depth_val < 14 else 60.0) if part_code == "PAW" else (10.0 if part_code == "NOSE" else 0.0)
             priority_score = type_bonus + float(depth_val) + 0.15 * skin_score
 
             if priority_score > best_priority_score:
@@ -8036,7 +8168,7 @@ class PerVideoIDTrackerApp:
                     cv2.circle(acc, (px, py), 18, 1.0, -1)
 
         for d in valid_dips:
-            dx, dy = int(d["x"]), int(d["y"])
+            dx, dy = int(d.get("zone_x", d["x"])), int(d.get("summary_y", d["y"]))
             if 0 <= dx < w and 0 <= dy < h:
                 cv2.circle(acc, (dx, dy), 26, 3.5, -1)
 
@@ -8114,7 +8246,7 @@ class PerVideoIDTrackerApp:
             cv2.line(result, p0, p1, (b_c, g_c, r_c), 3, cv2.LINE_AA)
 
         for idx, d in enumerate(valid_dips, start=1):
-            dx, dy, d_sec = int(d["x"]), int(d["y"]), d["sec"]
+            dx, dy, d_sec = int(d.get("zone_x", d["x"])), int(d.get("summary_y", d["y"])), d["sec"]
             short_code = d.get("dlc_code", "")
             tag_suffix = f"[{short_code}]" if short_code else ""
             if draw_dip_circles_red:
@@ -8490,6 +8622,16 @@ class PerVideoIDTrackerApp:
         return calib_res, apply_to_remaining
 
     def setup_and_run_parallel(self):
+        if getattr(self, "var_hotpad_mode", None) is not None and bool(self.var_hotpad_mode.get()):
+            self.log("🔥 [Hotpad Mode] Top-view hotplate analysis active (skipping ladder calibration).")
+            self._launch_processing_thread(0, 0, 1080, 1920, 100, 980)
+            return
+
+        if getattr(self, "var_moving_camera", None) is not None and bool(self.var_moving_camera.get()):
+            self.log("🎥 [Moving Camera Mode] Dynamic per-frame ladder tracking + optical-flow odometry active.")
+            self._launch_processing_thread(0, 0, 1440, 1080, 120, 1320)
+            return
+
         per_video_mode = bool(self.var_per_video_calib.get()) and len(self.video_data) > 1
         videos_to_calibrate = list(self.video_data) if per_video_mode else [self.video_data[0]]
         total_cal = len(videos_to_calibrate)
@@ -8626,6 +8768,11 @@ class PerVideoIDTrackerApp:
         self._run_flags = {
             "use_gpu": bool(self.var_use_gpu.get()),
             "auto_calib": bool(self.var_auto_calib.get()),
+            "moving_camera": bool(self.var_moving_camera.get()) if getattr(self, "var_moving_camera", None) is not None else False,
+            "hotpad_mode": bool(self.var_hotpad_mode.get()) if getattr(self, "var_hotpad_mode", None) is not None else False,
+            "hotpad_cutoff_sec": self._safe_hotpad_cutoff(),
+            "hotpad_use_dlc": bool(self.var_hotpad_use_dlc.get()) if getattr(self, "var_hotpad_use_dlc", None) is not None else True,
+            "hotpad_audit_video": bool(self.var_hotpad_audit_video.get()) if getattr(self, "var_hotpad_audit_video", None) is not None else True,
             "use_yolo_fusion": bool(self.var_yolo_fusion.get()),
             "dlc_superanimal": bool(self.var_dlc_superanimal.get()),
             "dlc_export_train": bool(self.var_dlc_export_train.get()),
@@ -8669,7 +8816,12 @@ class PerVideoIDTrackerApp:
         except (cv2.error, AttributeError) as e:
             logger.debug("OpenCV thread limit configuration skipped: %s", e)
 
-        use_yolo_fusion = bool((getattr(self, "_run_flags", {}) or {}).get("use_yolo_fusion", True))
+        run_flags_snap = getattr(self, "_run_flags", {}) or {}
+        use_yolo_fusion = bool(run_flags_snap.get("use_yolo_fusion", True))
+        moving_camera_mode = bool(run_flags_snap.get("moving_camera", False))
+        hotpad_mode = bool(run_flags_snap.get("hotpad_mode", False))
+        hotpad_cutoff = float(run_flags_snap.get("hotpad_cutoff_sec", 30.0))
+        hotpad_use_dlc = bool(run_flags_snap.get("hotpad_use_dlc", True))
 
         gpu_tag = f"⚡ GPU: {self.gpu_device_name} (Active)" if gpu_active else "GPU: Inactive (CPU Mode)"
         self.log(
@@ -8687,6 +8839,75 @@ class PerVideoIDTrackerApp:
             video_path = item["path"]
             video_name = item["name"]
             animal_id = item["id"]
+
+            if hotpad_mode:
+                if hpe is None:
+                    self.log("❌ [Hotpad Error] hotpad_engine module is missing.")
+                    self.update_row_status(uid, "Error (Module)")
+                    self.increment_progress(total_videos)
+                    return
+                res_hp = hpe.analyze_hotpad_video(
+                    video_path=video_path,
+                    animal_id=animal_id,
+                    output_dir=self.output_base_dir,
+                    cutoff_sec=hotpad_cutoff,
+                    use_dlc=hotpad_use_dlc,
+                    stride=frame_stride,
+                    uid=uid,
+                    log_cb=self.log,
+                    status_cb=lambda st, u=uid: self.update_row_status(u, st),
+                    stop_check=lambda: not self.is_running,
+                )
+                if not self.is_running:
+                    return
+                if res_hp is None:
+                    self.update_row_status(uid, "Error (Open)")
+                    self.increment_progress(total_videos)
+                    return
+                with lock:
+                    if not self.is_running:
+                        return
+                    self.pending_results.append(res_hp)
+                n_ev = res_hp.get("summary", {}).get("total_events", 0)
+                self.update_row_status(uid, f"Done ({n_ev} events)")
+                self.increment_progress(total_videos)
+                return
+
+            if moving_camera_mode:
+                if mce is None:
+                    self.log("❌ [Moving Camera Error] moving_camera_engine module is missing.")
+                    self.update_row_status(uid, "Error (Module)")
+                    self.increment_progress(total_videos)
+                    return
+                safe_id = "".join(c for c in animal_id if c.isalnum() or c in ("-", "_")) or "1"
+                output_dir = os.path.join(self.output_base_dir, f"Egyed_{safe_id}_eredmenyek")
+                res_mc = mce.analyze_moving_camera_video(
+                    video_path=video_path,
+                    animal_id=animal_id,
+                    output_dir=output_dir,
+                    roi_cfg=roi_cfg,
+                    yolo_engine=self.hybrid_locator,
+                    uid=uid,
+                    log_cb=self.log,
+                    status_cb=lambda st, u=uid: self.update_row_status(u, st),
+                    stop_check=lambda: not self.is_running,
+                    skin_fn=self._compute_skin_chromaticity,
+                    classify_fn=DLCAddonManager.classify_dip_with_anatomy,
+                    encode_fn=encode_frame_compressed,
+                )
+                if not self.is_running:
+                    return
+                if res_mc is None:
+                    self.update_row_status(uid, "Error (Open)")
+                    self.increment_progress(total_videos)
+                    return
+                with lock:
+                    if not self.is_running:
+                        return
+                    self.pending_results.append(res_mc)
+                self.update_row_status(uid, f"Done ({len(res_mc.get('runs', []))} runs)")
+                self.increment_progress(total_videos)
+                return
 
             self.update_row_status(uid, "Init Background...")
 
@@ -8817,10 +9038,10 @@ class PerVideoIDTrackerApp:
             bbox_miss_count = 0
 
             stride_pad = 35 * (frame_stride - 1)
-            left_gate_min_loc = max(0, (left_gate_x - 130) - v_rx)
+            left_gate_min_loc = max(0, (left_gate_x - 60) - v_rx)
             left_gate_max_loc = min(v_rw, (left_gate_x + 220 + stride_pad) - v_rx)
             right_gate_min_loc = max(0, (right_gate_x - 220 - stride_pad) - v_rx)
-            right_gate_max_loc = min(v_rw, (right_gate_x + 130) - v_rx)
+            right_gate_max_loc = min(v_rw, (right_gate_x + 60) - v_rx)
 
             master_roi_canvas = np.full((v_rh, v_rw, 3), 255, dtype=np.uint8)
             current_run_roi = np.full((v_rh, v_rw, 3), 255, dtype=np.uint8)
@@ -9015,10 +9236,10 @@ class PerVideoIDTrackerApp:
                         target_run_num = int(state.split("_")[-1])
                         if (current_sec - last_run_end_sec >= 1.5) and mouse_detected and mouse_x_global is not None and mask_area >= 2000:
                             start_bonus_px = 110 if (target_run_num == 1 and current_sec <= 2.5 and not video_runs_list) else 0
-                            at_left_start = (left_gate_x - 120 <= mouse_x_global <= left_gate_x + 220 + stride_pad + start_bonus_px)
+                            at_left_start = (left_gate_x <= mouse_x_global <= left_gate_x + 220 + stride_pad + start_bonus_px)
                             at_right_start = (
                                 bidirectional and not lock_lr
-                                and (right_gate_x - 220 - stride_pad <= mouse_x_global <= right_gate_x + 120)
+                                and (right_gate_x - 220 - stride_pad <= mouse_x_global <= right_gate_x)
                             )
                             if at_left_start or at_right_start:
                                 run_count = target_run_num
@@ -9065,8 +9286,8 @@ class PerVideoIDTrackerApp:
                             cv2.copyTo(cv2.min(current_run_roi, crop), paint_mask, current_run_roi)
 
                             valid_ladder_bounds = (
-                                max(int(v_rw * 0.030), (left_gate_x - 100) - v_rx),
-                                min(int(v_rw * 0.970), (right_gate_x + 100) - v_rx),
+                                max(0, left_gate_x - v_rx),
+                                min(v_rw, right_gate_x - v_rx),
                             )
                             gray_eff_track = (
                                 np.clip(crop_gray.astype(np.float32) - 1.8 * skin_idx_map, 0, 255).astype(np.uint8)
@@ -9183,16 +9404,31 @@ class PerVideoIDTrackerApp:
                                     in_freeze_event = False
                             prev_mouse_x = mouse_x_global
 
+                            gate_span_x = max(80, right_gate_x - left_gate_x)
+                            if run_direction >= 0:
+                                max_prog = max(pt[0] for pt in trajectory) - left_gate_x
+                                backed_out = (mouse_x_global < left_gate_x - 30) and (max_prog < 0.35 * gate_span_x)
+                            else:
+                                max_prog = right_gate_x - min(pt[0] for pt in trajectory)
+                                backed_out = (mouse_x_global > right_gate_x + 30) and (max_prog < 0.35 * gate_span_x)
+                            if backed_out:
+                                set_state(
+                                    f"WAIT_FOR_RUN_{run_count}",
+                                    current_sec,
+                                    f"Mouse backed out before crossing (prog={int(max_prog)}px). Waiting for Run #{run_count}..."
+                                )
+                                continue
+
                             # Célba érés ellenőrzése iránytól függően:
                             if run_direction >= 0:
                                 mouse_front_edge_x = v_rx + bbox[0] + bbox[2]
-                                reached_goal = (mouse_x_global >= right_gate_x - 45) or (
-                                    mouse_front_edge_x >= right_gate_x + 10 and mouse_x_global >= right_gate_x - 240
+                                reached_goal = (mouse_x_global >= right_gate_x - 25) or (
+                                    mouse_front_edge_x >= right_gate_x and mouse_x_global >= right_gate_x - 130
                                 )
                             else:
                                 mouse_front_edge_x = v_rx + bbox[0]
-                                reached_goal = (mouse_x_global <= left_gate_x + 45) or (
-                                    mouse_front_edge_x <= left_gate_x - 10 and mouse_x_global <= left_gate_x + 240
+                                reached_goal = (mouse_x_global <= left_gate_x + 25) or (
+                                    mouse_front_edge_x <= left_gate_x and mouse_x_global <= left_gate_x + 130
                                 )
 
                             if reached_goal:
@@ -9210,10 +9446,14 @@ class PerVideoIDTrackerApp:
                                 traj_xs_chk = [pt[0] for pt in trajectory]
                                 traj_span_x = (max(traj_xs_chk) - min(traj_xs_chk)) if traj_xs_chk else 0
                                 gate_span_x = max(80, right_gate_x - left_gate_x)
+                                mid_x_lo = left_gate_x + 0.25 * gate_span_x
+                                mid_x_hi = right_gate_x - 0.25 * gate_span_x
+                                mid_pts_cnt = sum(1 for x_p in traj_xs_chk if mid_x_lo <= x_p <= mid_x_hi)
                                 valid_crossing = (
                                     transit_time > 0.4
                                     and len(trajectory) >= 4
                                     and traj_span_x >= 0.40 * gate_span_x
+                                    and mid_pts_cnt >= 2
                                 )
 
                                 if valid_crossing:
@@ -9413,6 +9653,19 @@ class PerVideoIDTrackerApp:
             return
 
         run_flags = getattr(self, "_run_flags", {}) or {}
+        if run_flags.get("hotpad_mode", False):
+            try:
+                if self.is_running and self.pending_results and run_flags.get("enable_review", True):
+                    self.root.after(0, self.open_hotpad_review_window)
+                elif self.is_running and self.pending_results:
+                    self.root.after(0, self.finalize_and_export_all)
+                else:
+                    self.root.after(0, self.reset_ui)
+            except (RuntimeError, tk.TclError):
+                if self.is_running and self.pending_results:
+                    self.finalize_and_export_all()
+            return
+
         if self.pending_results:
             if run_flags.get("dlc_superanimal", False):
                 self.dlc_addon.classify_dips_with_superanimal(self.pending_results)
@@ -10125,6 +10378,283 @@ class PerVideoIDTrackerApp:
 
         rev_win.protocol("WM_DELETE_WINDOW", confirm_and_close)
 
+    def open_hotpad_review_window(self):
+        if hpe is None:
+            self.finalize_and_export_all()
+            return
+        P = self.PALETTE
+        rev_win = tk.Toplevel(self.root)
+        rev_win.title(f"{APP_NAME} — {self.tr('hp_review_title')}")
+        try:
+            sw = rev_win.winfo_screenwidth()
+            sh = rev_win.winfo_screenheight()
+            rev_win.geometry(f"{min(1240, max(760, sw - 60))}x{min(820, max(580, sh - 80))}")
+        except tk.TclError:
+            rev_win.geometry("1240x820")
+        rev_win.minsize(700, 520)
+        rev_win.configure(bg=P["bg_main"])
+        rev_win.transient(self.root)
+        rev_win.grab_set()
+        rev_win.lift()
+        rev_win.focus_force()
+
+        top_banner = tk.Frame(rev_win, bg=P["bg_card"], padx=18, pady=8, highlightthickness=1, highlightbackground=P["border"])
+        top_banner.pack(side="top", fill="x")
+        tk.Label(
+            top_banner, text=self.tr("hp_review_banner"),
+            bg=P["bg_card"], fg=P["text_muted"], font=(self.ui_font, 9), anchor="w", justify="left"
+        ).pack(anchor="w", fill="x")
+
+        bottom_bar = tk.Frame(rev_win, bg=P["bg_main"], padx=16, pady=8)
+        bottom_bar.pack(side="bottom", fill="x")
+
+        body = tk.Frame(rev_win, bg=P["bg_main"], padx=16, pady=10)
+        body.pack(side="top", fill="both", expand=True)
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=5)
+        body.grid_columnconfigure(1, weight=7)
+
+        left_outer, left_panel, _, _ = self._create_section_card(
+            body, self.tr("events_table_title"), P["blue"], self.tr("badge_events")
+        )
+        left_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+
+        # Per-subject t0 control bar
+        t0_bar = tk.Frame(left_panel, bg=P["bg_panel"], padx=8, pady=6, highlightthickness=1, highlightbackground=P["border"])
+        t0_bar.pack(side="top", fill="x", pady=(0, 8))
+
+        hotpad_results = [r for r in self.pending_results if r.get("mode") == "hotpad"]
+        if not hotpad_results:
+            rev_win.destroy()
+            self.finalize_and_export_all()
+            return
+
+        subj_names = [f"#{r['animal_id']} ({r['video_name']})" for r in hotpad_results]
+        var_subj = tk.StringVar(value=subj_names[0])
+        var_t0_info = tk.StringVar(value="")
+
+        tk.Label(t0_bar, text=self.tr("hp_t0_label"), bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")).pack(side="left", padx=(0, 6))
+        combo_subj = ttk.Combobox(t0_bar, textvariable=var_subj, values=subj_names, state="readonly", width=22)
+        combo_subj.pack(side="left", padx=(0, 6))
+        lbl_t0_val = tk.Label(t0_bar, textvariable=var_t0_info, bg=P["bg_panel"], fg=P["emerald"], font=(self.mono_font, 9, "bold"))
+        lbl_t0_val.pack(side="left", padx=(0, 6))
+
+        cols = ("ego", "type", "start", "end", "dur", "valid")
+        ev_tree = ttk.Treeview(left_panel, columns=cols, show="headings", height=12, selectmode="browse")
+        for col_k, tr_k, w_c in [
+            ("ego", "hp_col_id", 75),
+            ("type", "hp_col_type", 130),
+            ("start", "hp_col_start", 75),
+            ("end", "hp_col_end", 75),
+            ("dur", "hp_col_dur", 65),
+            ("valid", "hp_col_valid", 80),
+        ]:
+            ev_tree.heading(col_k, text=self.tr(tr_k))
+            ev_tree.column(col_k, width=w_c, minwidth=50, anchor="center")
+        ev_tree.pack(side="left", fill="both", expand=True)
+
+        sb = ttk.Scrollbar(left_panel, orient="vertical", command=ev_tree.yview)
+        sb.pack(side="right", fill="y")
+        ev_tree.configure(yscrollcommand=sb.set)
+
+        right_outer, right_panel, _, _ = self._create_section_card(
+            body, self.tr("inspector_canvas_title"), P["teal"], self.tr("badge_inspector")
+        )
+        right_outer.grid(row=0, column=1, sticky="nsew")
+
+        ctrl_box = tk.Frame(right_panel, bg=P["bg_card"])
+        ctrl_box.pack(side="bottom", fill="x")
+        canvas_view = tk.Canvas(right_panel, bg=P["bg_main"], highlightthickness=0, cursor="crosshair")
+        canvas_view.pack(side="top", fill="both", expand=True, pady=(0, 8))
+
+        ev_lookup = {}
+        ordered_iids = []
+        current_iid = [None]
+        showing_t0_frame = [False]
+        photo_ref = [None]
+
+        def active_subject_res():
+            idx = subj_names.index(var_subj.get()) if var_subj.get() in subj_names else 0
+            return hotpad_results[idx]
+
+        def refresh_t0_label():
+            r_cur = active_subject_res()
+            var_t0_info.set(f"t0={r_cur['t0_sec']:.2f}s | {r_cur['measured_duration_s']:.2f}s")
+
+        def rebuild_tree(select_iid=None):
+            ev_tree.delete(*ev_tree.get_children())
+            ev_lookup.clear()
+            ordered_iids.clear()
+            cnt = 0
+            for res in hotpad_results:
+                for ev in res.get("events", []):
+                    iid = f"hp_{cnt}"
+                    cnt += 1
+                    ordered_iids.append(iid)
+                    ev_lookup[iid] = (res, ev)
+                    lbl_t = ev["type_label_hu"] if self.lang == "hu" else ev["type_label_en"]
+                    val_str = self.tr("val_valid") if ev.get("valid", True) else self.tr("val_ignored")
+                    ev_tree.insert(
+                        "", "end", iid=iid,
+                        values=(f"#{res['animal_id']}", lbl_t, f"{ev['start_rel_s']:.2f}s", f"{ev['end_rel_s']:.2f}s", f"{ev['duration_s']:.2f}s", val_str)
+                    )
+            if select_iid and select_iid in ev_lookup:
+                ev_tree.selection_set(select_iid)
+                ev_tree.focus(select_iid)
+                ev_tree.see(select_iid)
+                current_iid[0] = select_iid
+            elif ordered_iids:
+                ev_tree.selection_set(ordered_iids[0])
+                ev_tree.focus(ordered_iids[0])
+                current_iid[0] = ordered_iids[0]
+            else:
+                current_iid[0] = None
+                showing_t0_frame[0] = True
+            refresh_t0_label()
+
+        def render_preview():
+            if not rev_win.winfo_exists():
+                return
+            if showing_t0_frame[0] or not current_iid[0] or current_iid[0] not in ev_lookup:
+                res = active_subject_res()
+                raw = hpe.decode_frame_jpg(res.get("t0_frame_buf"))
+                if raw is None:
+                    return
+                disp = raw.copy()
+                hpe.draw_topview_skeleton(disp, res.get("t0_keypoints"))
+                bx, by, bw, bh = res.get("plate_bbox", (0, 0, disp.shape[1], disp.shape[0]))
+                cv2.rectangle(disp, (bx, by), (bx + bw, by + bh), (16, 185, 129), 2)
+                cv2.putText(
+                    disp, f"ID #{res['animal_id']} | t0 START = {res['t0_sec']:.2f}s (Timer 0.00s)",
+                    (24, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (16, 255, 160), 2
+                )
+            else:
+                res, ev = ev_lookup[current_iid[0]]
+                raw = hpe.decode_frame_jpg(ev.get("frame_buf"))
+                if raw is None:
+                    return
+                disp = raw.copy()
+                hpe.draw_topview_skeleton(disp, ev.get("keypoints"))
+                col = hpe.EVENT_COLORS_BGR.get(ev["type_code"], (0, 200, 255)) if ev.get("valid", True) else (150, 150, 150)
+                st_tag = "VALID" if ev.get("valid", True) else "IGNORED"
+                lbl_t = ev["type_label_en"] if self.lang == "en" else ev["type_code"]
+                cv2.putText(
+                    disp,
+                    f"ID #{res['animal_id']} | {st_tag} | {lbl_t} ({ev['start_rel_s']:.2f}s - {ev['end_rel_s']:.2f}s)",
+                    (24, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.78, col, 2
+                )
+
+            cw = max(120, canvas_view.winfo_width())
+            ch = max(100, canvas_view.winfo_height())
+            scale = min(cw / float(disp.shape[1]), ch / float(disp.shape[0]))
+            tw = max(10, int(disp.shape[1] * scale))
+            th = max(10, int(disp.shape[0] * scale))
+            resized = cv2.resize(disp, (tw, th), interpolation=cv2.INTER_LINEAR)
+            ok, buf = cv2.imencode(".ppm", resized)
+            if ok:
+                photo = tk.PhotoImage(data=buf.tobytes())
+                photo_ref[0] = photo
+                canvas_view.delete("all")
+                canvas_view.create_image(cw // 2, ch // 2, image=photo, anchor="center")
+
+        def on_select(_event=None):
+            sel = ev_tree.selection()
+            if not sel:
+                return
+            current_iid[0] = sel[0]
+            showing_t0_frame[0] = False
+            res, _ev = ev_lookup[sel[0]]
+            idx = hotpad_results.index(res)
+            var_subj.set(subj_names[idx])
+            refresh_t0_label()
+            render_preview()
+
+        def step_selection(delta):
+            if not ordered_iids:
+                return
+            curr = current_iid[0]
+            idx = ordered_iids.index(curr) if curr in ordered_iids else 0
+            nxt = ordered_iids[max(0, min(len(ordered_iids) - 1, idx + delta))]
+            ev_tree.selection_set(nxt)
+            ev_tree.focus(nxt)
+            ev_tree.see(nxt)
+            on_select()
+
+        def nudge_t0(delta_s):
+            res = active_subject_res()
+            hpe.recompute_hotpad_timings(res, new_t0_sec=res["t0_sec"] + delta_s)
+            rebuild_tree(select_iid=current_iid[0])
+            render_preview()
+
+        def toggle_valid(_event=None):
+            iid = current_iid[0]
+            if not iid or iid not in ev_lookup:
+                return "break"
+            res, ev = ev_lookup[iid]
+            ev["valid"] = not ev.get("valid", True)
+            hpe.recompute_hotpad_timings(res)
+            rebuild_tree(select_iid=iid)
+            render_preview()
+            return "break"
+
+        def set_event_type(code):
+            iid = current_iid[0]
+            if not iid or iid not in ev_lookup:
+                return "break"
+            res, ev = ev_lookup[iid]
+            ev["type_code"] = code
+            ev["valid"] = True
+            hpe.recompute_hotpad_timings(res)
+            rebuild_tree(select_iid=iid)
+            render_preview()
+            return "break"
+
+        def show_t0_preview():
+            showing_t0_frame[0] = True
+            render_preview()
+
+        ttk.Button(t0_bar, text="-0.1s", width=6, command=lambda: nudge_t0(-0.1), style="Ghost.TButton").pack(side="left", padx=2)
+        ttk.Button(t0_bar, text="+0.1s", width=6, command=lambda: nudge_t0(0.1), style="Ghost.TButton").pack(side="left", padx=2)
+        ttk.Button(t0_bar, text=self.tr("hp_btn_t0_view"), command=show_t0_preview, style="Primary.TButton").pack(side="right")
+
+        btn_row = tk.Frame(ctrl_box, bg=P["bg_card"])
+        btn_row.pack(fill="x", pady=(4, 0))
+        ttk.Button(btn_row, text=self.tr("btn_prev"), command=lambda: step_selection(-1), style="Ghost.TButton").pack(side="left", padx=(0, 4))
+        ttk.Button(btn_row, text=self.tr("btn_next"), command=lambda: step_selection(1), style="Ghost.TButton").pack(side="left", padx=(0, 8))
+        ttk.Button(btn_row, text=self.tr("btn_toggle_valid"), command=toggle_valid, style="SoftRed.TButton").pack(side="left", padx=(0, 8))
+        ttk.Button(btn_row, text=self.tr("hp_btn_rear"), command=lambda: set_event_type(hpe.EVENT_REARING), style="Ghost.TButton").pack(side="left", padx=2)
+        ttk.Button(btn_row, text=self.tr("hp_btn_lick"), command=lambda: set_event_type(hpe.EVENT_PAW_LICKING), style="Ghost.TButton").pack(side="left", padx=2)
+        ttk.Button(btn_row, text=self.tr("hp_btn_jump"), command=lambda: set_event_type(hpe.EVENT_JUMP_FLINCH), style="Ghost.TButton").pack(side="left", padx=2)
+
+        def confirm_and_close(_event=None):
+            try:
+                rev_win.grab_release()
+            except (tk.TclError, RuntimeError):
+                pass
+            rev_win.destroy()
+            self.finalize_and_export_all()
+
+        ttk.Button(bottom_bar, text=self.tr("btn_confirm_export"), command=confirm_and_close, style="Emerald.TButton").pack(side="right")
+
+        combo_subj.bind("<<ComboboxSelected>>", lambda _e: (refresh_t0_label(), show_t0_preview()))
+        ev_tree.bind("<<TreeviewSelect>>", on_select)
+        canvas_view.bind("<Configure>", lambda _e: render_preview())
+        for k in ("<Up>", "<Left>"):
+            rev_win.bind(k, lambda _e: (step_selection(-1), "break")[1])
+        for k in ("<Down>", "<Right>"):
+            rev_win.bind(k, lambda _e: (step_selection(1), "break")[1])
+        rev_win.bind("<a>", lambda _e: step_selection(-1))
+        rev_win.bind("<d>", lambda _e: step_selection(1))
+        rev_win.bind("<space>", toggle_valid)
+        rev_win.bind("1", lambda _e: set_event_type(hpe.EVENT_REARING))
+        rev_win.bind("2", lambda _e: set_event_type(hpe.EVENT_PAW_LICKING))
+        rev_win.bind("3", lambda _e: set_event_type(hpe.EVENT_JUMP_FLINCH))
+        rev_win.bind("<Return>", confirm_and_close)
+        rev_win.protocol("WM_DELETE_WINDOW", confirm_and_close)
+
+        rebuild_tree()
+        rev_win.after(80, render_preview)
+
     # ==========================================================================
     # CSV, HEATMAP & KINEMATICS EXPORT
     # ==========================================================================
@@ -10176,6 +10706,33 @@ class PerVideoIDTrackerApp:
     def _export_worker(self):
         try:
             os.makedirs(self.output_base_dir, exist_ok=True)
+            results_snapshot = list(self.pending_results)
+            hotpad_results = [r for r in results_snapshot if r.get("mode") == "hotpad"]
+            ladder_results = [r for r in results_snapshot if r.get("mode") != "hotpad"]
+
+            if hotpad_results:
+                if hpe is None:
+                    self.log("❌ [Hotpad Export] hotpad_engine module missing.")
+                else:
+                    run_flags = getattr(self, "_run_flags", {}) or {}
+                    use_comma = bool(run_flags.get("use_comma", False))
+                    save_audit = bool(run_flags.get("hotpad_audit_video", True))
+                    sum_csv, ev_csv = hpe.export_hotpad_results(
+                        hotpad_results,
+                        self.output_base_dir,
+                        use_comma=use_comma,
+                        save_audit_video=save_audit,
+                        log_cb=self.log,
+                    )
+                    for r in hotpad_results:
+                        if r.get("uid"):
+                            self.update_row_status(r["uid"], f"Saved ({r.get('summary', {}).get('total_events', 0)} events)")
+                    self.log(f"✔ Hotpad Summary CSV: {os.path.abspath(sum_csv)}")
+                    self.log(f"✔ Hotpad Events CSV:  {os.path.abspath(ev_csv)}")
+                if not ladder_results:
+                    self.pending_results.clear()
+                    return
+
             master_csv = os.path.join(self.output_base_dir, "Minden_Egyed_Meresi_Adatai.csv")
 
             csv_headers = [
@@ -10213,7 +10770,7 @@ class PerVideoIDTrackerApp:
                     writer = csv.writer(f, delimiter=';')
                     writer.writerow(csv_headers)
 
-            results_to_export = list(self.pending_results)
+            results_to_export = ladder_results
             for res in results_to_export:
                 uid = res["uid"]
                 video_name = res["video_name"]
@@ -10229,11 +10786,6 @@ class PerVideoIDTrackerApp:
 
                 (rx, ry, rw, rh, left_gate_x, right_gate_x, _, _,
                  _, fault_pct, z_active, kin_active, _, _, _gate_dist_cm, px_per_cm, *_) = roi_data
-
-                fault_y_local = int(rh * (fault_pct / 100.0))
-                zone_width = (right_gate_x - left_gate_x) / 3.0
-                z1_boundary = left_gate_x + zone_width
-                z2_boundary = left_gate_x + 2.0 * zone_width
 
                 os.makedirs(output_dir, exist_ok=True)
                 csv_filename = os.path.join(output_dir, f"egyed_{safe_id}_meresi_adatok.csv")
@@ -10308,13 +10860,39 @@ class PerVideoIDTrackerApp:
                     )
                     uncertainty_pct = float(np.clip(100.0 * np.tanh(raw_uncertainty / 85.0), 0.0, 99.5))
 
+                    r_roi = r.get("roi_data", roi_data)
+                    r_rx, r_ry, r_rw, r_rh = r_roi[0], r_roi[1], r_roi[2], r_roi[3]
+                    r_lg, r_rg = r_roi[4], r_roi[5]
+                    r_fault_pct = r_roi[9]
+                    r_fault_y_local = int(r_rh * (r_fault_pct / 100.0))
+                    r_zw = (r_rg - r_lg) / 3.0
+                    r_z1 = r_lg + r_zw
+                    r_z2 = r_lg + 2.0 * r_zw
+                    r_first = decode_frame_compressed(r["first_frame_buf"]) if r.get("first_frame_buf") is not None else first_frame
+                    r_faded = decode_frame_compressed(r["faded_bg_buf"]) if r.get("faded_bg_buf") is not None else faded_bg_template
+
                     for idx_pt, d in enumerate(valid_dips, start=1):
                         if d["save_crop"]:
                             snap = decode_frame_compressed(d["frame_buf"])
                             if snap is not None:
-                                cv2.line(snap, (rx, ry + fault_y_local), (rx + rw, ry + fault_y_local), (0, 0, 255), 1)
+                                ox, oy = d.get("roi_offset", (r_rx, r_ry))
+                                if d.get("fault_curve_poly") is not None and mce is not None:
+                                    sh_snap, sw_snap = snap.shape[:2]
+                                    f_curve = mce.eval_fault_curve_poly(d["fault_curve_poly"], sw_snap, sh_snap)
+                                    xs_c = np.linspace(0, sw_snap - 1, 72, dtype=np.int32)
+                                    pts_c = np.array([[int(x), int(f_curve[int(x)])] for x in xs_c], dtype=np.int32)
+                                    cv2.polylines(snap, [pts_c.reshape(-1, 1, 2)], False, (0, 0, 255), 2, cv2.LINE_AA)
+                                elif "rail_slope" in d and "rail_intercept" in d:
+                                    sw_snap = snap.shape[1]
+                                    fy0 = int(round(d["rail_intercept"] + 14.0))
+                                    fy1 = int(round(d["rail_slope"] * (sw_snap - 1) + d["rail_intercept"] + 14.0))
+                                    cv2.line(snap, (0, fy0), (sw_snap - 1, fy1), (0, 0, 255), 1)
+                                elif "fault_y_at_dip" in d:
+                                    fy_d = int(round(d["fault_y_at_dip"]))
+                                    cv2.line(snap, (ox, fy_d), (ox + r_rw, fy_d), (0, 0, 255), 1)
+                                else:
+                                    cv2.line(snap, (ox, oy + r_fault_y_local), (ox + r_rw, oy + r_fault_y_local), (0, 0, 255), 1)
                                 anat = d.get("anatomy")
-                                ox, oy = d.get("roi_offset", (rx, ry))
                                 if anat is not None:
                                     self._draw_rodent_skeleton(snap, anat, offset_x=ox, offset_y=oy)
                                 cv2.circle(snap, (d["x"], d["y"]), 16, (0, 0, 255), 3)
@@ -10330,17 +10908,18 @@ class PerVideoIDTrackerApp:
                     zone_dips = [0, 0, 0]
                     zone_freezes = [0, 0, 0]
                     for d in valid_dips:
-                        if d["x"] < z1_boundary:
+                        zx_d = d.get("zone_x", d["x"])
+                        if zx_d < r_z1:
                             zone_dips[0] += 1
-                        elif d["x"] < z2_boundary:
+                        elif zx_d < r_z2:
                             zone_dips[1] += 1
                         else:
                             zone_dips[2] += 1
 
                     for _, _, _, fx, _ in freeze_events:
-                        if fx < z1_boundary:
+                        if fx < r_z1:
                             zone_freezes[0] += 1
-                        elif fx < z2_boundary:
+                        elif fx < r_z2:
                             zone_freezes[1] += 1
                         else:
                             zone_freezes[2] += 1
@@ -10354,16 +10933,16 @@ class PerVideoIDTrackerApp:
                         if valid_dips else "None"
                     )
 
-                    run_with_faded_ladder = np.minimum(faded_bg_template, clean_canvas)
+                    run_with_faded_ladder = np.minimum(r_faded, clean_canvas)
 
                     if z_active:
-                        cv2.line(run_with_faded_ladder, (int(z1_boundary), ry), (int(z1_boundary), ry + rh), (150, 150, 150), 1, cv2.LINE_AA)
-                        cv2.line(run_with_faded_ladder, (int(z2_boundary), ry), (int(z2_boundary), ry + rh), (150, 150, 150), 1, cv2.LINE_AA)
+                        cv2.line(run_with_faded_ladder, (int(r_z1), r_ry), (int(r_z1), r_ry + r_rh), (150, 150, 150), 1, cv2.LINE_AA)
+                        cv2.line(run_with_faded_ladder, (int(r_z2), r_ry), (int(r_z2), r_ry + r_rh), (150, 150, 150), 1, cv2.LINE_AA)
 
                     faded_base_for_hm = run_with_faded_ladder.copy()
 
                     for idx_pt, d in enumerate(valid_dips, start=1):
-                        dx, dy, d_sec = d["x"], d["y"], d["sec"]
+                        dx, dy, d_sec = int(d.get("zone_x", d["x"])), int(d.get("summary_y", d["y"])), d["sec"]
                         short_code = d.get("dlc_code", "PAW")
                         cv2.circle(run_with_faded_ladder, (dx, dy), 12, (0, 0, 255), 2)
                         cv2.putText(
@@ -10392,7 +10971,7 @@ class PerVideoIDTrackerApp:
                     if kin_active:
                         hm_title = f"ID #{animal_id} Run #{run_count} Heatmap & Speed Profile"
                         run_hm = self._generate_heatmap_image(
-                            first_frame, [trajectory], valid_dips, hm_title, blend_alpha=0.48, draw_dip_circles_red=False
+                            r_first, [trajectory], valid_dips, hm_title, blend_alpha=0.48, draw_dip_circles_red=False
                         )
                         save_image_unicode(os.path.join(output_dir, f"egyed_{safe_id}_futas_{run_count}_heatmap.jpg"), run_hm)
 
@@ -10402,9 +10981,10 @@ class PerVideoIDTrackerApp:
                         save_image_unicode(os.path.join(output_dir, f"egyed_{safe_id}_futas_{run_count}_halvany_heatmap.jpg"), run_faded_hm)
 
                     fn = self._fmt_num
+                    run_video_name = r.get("video_name", video_name)
                     row_data = [
                         self._sanitize_csv_cell(str(animal_id)),
-                        self._sanitize_csv_cell(str(video_name)),
+                        self._sanitize_csv_cell(str(run_video_name)),
                         run_count,
                         self._sanitize_csv_cell(str(direction)),
                         fn(start_time), fn(end_time),

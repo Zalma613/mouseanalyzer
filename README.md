@@ -1,6 +1,6 @@
 # 🐁 MouseAnalyzer PRO
 
-A high-performance, multi-threaded scientific desktop workstation for automated horizontal ladder behavioral tracking, foot-fault (*paw slip*) classification, and kinematic analysis of rodents. Combines sub-pixel OpenCV morphological segmentation, Kalman & elastic ladder-sag tracking, and a specialized **9-Keypoint Rodent Pose AI (`mouse_pose_ai.pt`)**.
+A high-performance, multi-threaded scientific desktop workstation for automated rodent behavioral analysis across three experimental paradigms: **static horizontal ladder** tracking & foot-fault (*paw slip*) classification, **panning / moving-camera horizontal ladder** tracking with cylindrical panorama stitching + overhead lateral-drift pairing, and top-view **Hotpad (Hotplate)** behavioral event analysis. Combines sub-pixel OpenCV morphological segmentation, Kalman & elastic ladder-sag tracking, DeepLabCut 3.x integration, and a specialized **9-Keypoint Rodent Pose AI (`mouse_pose_ai.pt`)**.
 
 ---
 
@@ -21,24 +21,47 @@ A high-performance, multi-threaded scientific desktop workstation for automated 
 * **🔍 Interactive Event Inspector & Colorblind-Safe Exports:**
   * Post-analysis review workstation with zoom/pan, 1-click body-part reclassification (`[1]` Forepaw, `[2]` Hindpaw, `[3]` Snout, `[4]` Tail), `Shift+Click` point relocation, and `[Space]` validity toggling.
   * Generates colorblind-accessible (Magenta $\to$ Amber $\to$ Cyan) velocity-graded trajectory heatmaps and formula-sanitized individual & master CSV reports (`Minden_Egyed_Meresi_Adatai.csv`).
+* **🔥 Hotpad (Hotplate) Top-View Behavioral Analysis (`hotpad_engine.py`):**
+  * Automatic timer start (`t0`: experimenter hand/tail-hold exit with all 4 paws on the plate) and configurable cutoff / hand re-entry end (`30.0s` default).
+  * **DeepLabCut 3.x** (`SuperAnimal-TopViewMouse`, optional with OpenCV fallback) + OpenCV multi-channel fusion to detect **Rearing**, **Paw Licking**, and **Jump / Flinch** events with video & relative timestamps.
+  * Built-in interactive **Hotpad Event Review Workstation** (`open_hotpad_review_window`) with `t0` nudging, event reclassification and validity toggling, annotated audit video (`.mp4`) export, summary/events CSV reports, and headless CLI batching (`scripts/analyze_hotpad_batch.py`).
+* **🎥 Moving-Camera Cylindrical Panorama & Overhead Drift (`moving_camera_engine.py`):**
+  * Supports interlaced panning side-view `.MTS`/`.M2TS` ladder recordings via deinterlacing, `CylindricalPanoramaBuilder` (Lucas-Kanade optical flow + SIFT keyframe loop closure + luminance-normalized median mouse-free panorama stitching), curved ladder rail fitting (`fit_panorama_rail_curve`), and automatic red Start/Finish gate trimming.
+  * Panoramic background-subtraction paw-slip & nose-dip detector (`detect_panorama_bg_dip`) to suppress static rungs, acrylic cages, and handler gloves.
+  * Automatic pairing with static overhead corridor videos (`*felulrol*.MOV`) for lateral drift (SD, max, bias, straightness) and cross-camera speed validation via `scripts/analyze_moving_batch.py`.
 * **🌐 Cloud & Teams Video Support (SSRF & DNS Rebinding Hardened):**
-  * Supports local video files (`.mp4`, `.avi`, `.mov`, `.mkv`), synced Microsoft Teams / OneDrive Files On-Demand placeholders, and direct cloud video URLs with SSRF IP validation, post-connect peer socket verification (`_validate_peer_socket`) against DNS rebinding, and strict stream size-cap enforcement.
+  * Supports local video files (`.mp4`, `.avi`, `.mov`, `.mkv`, `.mts`, `.m2ts`), synced Microsoft Teams / OneDrive Files On-Demand placeholders, and direct cloud video URLs with SSRF IP validation, post-connect peer socket verification (`_validate_peer_socket`) against DNS rebinding, and strict stream size-cap enforcement.
 
 ---
 
 ## 📁 Repository Structure
 
 ```text
-├── .github/workflows/build.yml   # Automated CI test suite & Windows/macOS release builder
+├── .github/workflows/build.yml        # Automated CI test suite & Windows/macOS release builder
 ├── assets/
-│   ├── icon.icns                 # macOS application bundle icon
-│   ├── icon.ico                  # Windows executable & window icon
-│   └── mouse_pose_ai.pt          # Pre-trained 9-keypoint Rodent Pose YOLOv8 model
+│   ├── icon.icns                      # macOS application bundle icon
+│   ├── icon.ico                       # Windows executable & window icon
+│   └── mouse_pose_ai.pt               # Pre-trained 9-keypoint Rodent Pose YOLOv8 model
+├── docs/
+│   ├── AUTOMATA_FUTTATAS.md           # Headless batch automation guide
+│   ├── CSV_COLUMNS_EXPLANATION.md     # English explanation of exported CSV columns
+│   └── CSV_OSZLOPOK_MAGYARAZATA.md    # Hungarian explanation of exported CSV columns
+├── scripts/
+│   ├── analyze_hotpad_batch.py        # Headless Hotpad (hotplate) batch CLI
+│   ├── analyze_moving_batch.py        # Moving-camera panorama & overhead drift batch CLI
+│   ├── batch_analyze.py               # Headless static/moving ladder batch CLI
+│   ├── detect_red_gates.py            # Red gate detector utility
+│   ├── make_audit_sheets.py           # Audit contact-sheet generator
+│   └── verify_exports.py              # Export consistency & image integrity checker
 ├── tests/
-│   └── test_mousetracker.py      # Automated unit & security test suite
-├── LICENSE                       # MIT License
-├── MouseTracker.py               # Main application source
-└── README.md                     # Documentation
+│   ├── test_hotpad.py                 # Hotpad top-view engine & CSV/review tests
+│   ├── test_mousetracker.py           # Automated core unit & security test suite
+│   └── test_moving_camera.py          # Moving-camera panorama, drift & dip tests
+├── hotpad_engine.py                   # Top-view Hotpad (hotplate) detection & review engine
+├── moving_camera_engine.py            # Panning ladder cylindrical panorama & drift engine
+├── LICENSE                            # MIT License
+├── MouseTracker.py                    # Main GUI workstation & core tracking engine
+└── README.md                          # Documentation
 ```
 
 ---
@@ -72,6 +95,13 @@ Launch the workstation:
 python MouseTracker.py
 ```
 
+Headless CLI batch pipelines (Moving-Camera + Overhead Drift & Hotpad):
+
+```bash
+python scripts/analyze_moving_batch.py --input "/path/to/videos" --out "/path/to/results" --stride 2 --runs 3 --audit-video
+python scripts/analyze_hotpad_batch.py --videos "/path/to/hotpad" --out "/path/to/hotpad_results" --cutoff 30.0 --audit-video
+```
+
 Run the automated unit and security test suite:
 
 ```bash
@@ -81,12 +111,24 @@ python -m unittest discover -s tests -v
 Run static analysis / linting (`ruff`):
 
 ```bash
-ruff check --select E9,F,B MouseTracker.py tests/test_mousetracker.py
+ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py
 ```
 
 ---
 
-## 📦 Release Notes (`v1.4.10`)
+## 📦 Release Notes (`v1.5.0`)
+
+* **🔥 Hotpad (Hotplate) Top-View Behavioral Analysis Engine & Review UI:**
+  * Added `hotpad_engine.py`, GUI controls in `MouseTracker.py` (`var_hotpad_mode`, `open_hotpad_review_window`), headless batch runner `scripts/analyze_hotpad_batch.py`, and `tests/test_hotpad.py`.
+  * Automatically identifies `t0` (handler hand/tail release with all four paws on the plate) and session end (`min(t0 + cutoff, hand re-entry, EOF)`), while fusing optional DeepLabCut 3.x `SuperAnimal-TopViewMouse` poses with OpenCV motion/posture cues to classify **Rearing**, **Paw Licking**, and **Jump / Flinch** events and export summary/events CSVs plus annotated `.mp4` audit videos.
+* **🎥 Moving-Camera Cylindrical Panorama & Panoramic Paw-Slip Detection:**
+  * Added `moving_camera_engine.py` and integrated moving-camera mode across `MouseTracker.py`, `scripts/batch_analyze.py`, `scripts/analyze_moving_batch.py`, and `tests/test_moving_camera.py`.
+  * Deinterlaces `.MTS`/`.M2TS` panning videos, stitches seamless mouse-free cylindrical background panoramas (`CylindricalPanoramaBuilder` with LK optical flow + SIFT loop closure), fits curved ladder rails (`fit_panorama_rail_curve`), trims runs to red Start/Finish gates, and runs `detect_panorama_bg_dip` for panoramic background-subtraction paw-slip & nose-dip detection.
+* **📐 Overhead Lateral-Drift Pairing & CI Packaging Updates:**
+  * Added automatic pairing with static top-view corridor videos (`*felulrol*.MOV`) for lateral drift SD/max/bias/straightness quantification and cross-camera speed verification (`parositott_osszesito.csv`).
+  * Updated `.github/workflows/build.yml` with explicit PyInstaller `--hidden-import moving_camera_engine` and `--hidden-import hotpad_engine` flags and expanded CI `ruff` checks.
+
+### Previous Release (`v1.4.10`)
 
 * **Automatic Red Gate Marker Detection & Crossing Validation:**
   * Added `AutoAdaptiveLadderEngine.red_gate_column_profile` and `aggregate_red_gate_hits` to automatically detect vertical red gate markers at both ends of the ladder during auto-calibration (falling back to default `10%`/`86%` gates when not found).

@@ -43,7 +43,7 @@ jobs:
       - name: Run Linter & Automated Unit / Security Tests (Windows)
         shell: pwsh
         run: |
-          ruff check --select E9,F,B MouseTracker.py tests/test_mousetracker.py
+          ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py
           python -m unittest discover -s tests -v
 
       - name: Build Windows Executable with PyInstaller
@@ -61,6 +61,8 @@ jobs:
             --collect-all numba `
             --hidden-import numpy `
             --hidden-import pandas `
+            --hidden-import moving_camera_engine `
+            --hidden-import hotpad_engine `
             MouseTracker.py
 
       - name: Upload Windows Artifact
@@ -97,7 +99,7 @@ jobs:
 
       - name: Run Linter & Automated Unit / Security Tests (macOS)
         run: |
-          ruff check --select E9,F,B MouseTracker.py tests/test_mousetracker.py
+          ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py
           python3 -m unittest discover -s tests -v
 
       - name: Build macOS .app Bundle with PyInstaller
@@ -115,6 +117,8 @@ jobs:
             --collect-all numba \
             --hidden-import numpy \
             --hidden-import pandas \
+            --hidden-import moving_camera_engine \
+            --hidden-import hotpad_engine \
             MouseTracker.py
 
       - name: Ad-Hoc Code Sign .app
