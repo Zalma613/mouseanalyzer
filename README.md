@@ -116,7 +116,17 @@ ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py hotpad_engine
 
 ---
 
-## 📦 Release Notes (`v1.5.0`)
+## 📦 Release Notes (`v1.6.0`)
+
+* **Curved Fault Line Everywhere:**
+  * Added automatic 3-point quadratic rail/fault curve fitting (`AutoAdaptiveLadderEngine.fit_static_fault_curve_3pt`) plus interactive 3-handle bending in the calibration preview (`[C]` auto-fit, `[0]` flatten) via `build_curved_fault_from_3pt`.
+  * Extended `ElasticLadderTracker`, `_create_ladder_mask`, `_compute_spectral_rung_suppression_mask`, and `_detect_mouse_on_crop` for per-column curved 1D fault evaluation, and rendered curved red fault lines across the event review inspector (`open_review_window`), dip snapshot exports (`eval_fault_curve_poly_local`), and stitched panoramas.
+* **Light Clinical Instrument UI & Streamlined 3-Mode Selector:**
+  * Redesigned the workstation UI with a light clinical instrument theme (`#EEF2F6` / `#FFFFFF` / `#0F4C81`), streamlined main control dock displaying only the 3 paradigm buttons (*Fixed Camera Ladder*, *Moving Camera Ladder + Overhead*, *Hotpad*), and a classic top Menu Bar (`File`, `Settings`, `Tools`, `Language`) for advanced parameters, profiles, URL/Teams, and AI training.
+* **Recursive Folder Loading & Stability Fixes:**
+  * Added recursive parent-directory video discovery (`discover_videos_in_folder`, `browse_folder`) with automatic subfolder Subject ID disambiguation, automatic `*felulrol*` overhead drift pairing inside the GUI in Moving-Camera mode, Unicode-safe image saving (`save_image_unicode`) across moving-camera and hotpad engines, monotonic queue UIDs (`_next_uid`), and hardened worker/export error handling (`59` automated unit tests).
+
+### Previous Release (`v1.5.0`)
 
 * **🔥 Hotpad (Hotplate) Top-View Behavioral Analysis Engine & Review UI:**
   * Added `hotpad_engine.py`, GUI controls in `MouseTracker.py` (`var_hotpad_mode`, `open_hotpad_review_window`), headless batch runner `scripts/analyze_hotpad_batch.py`, and `tests/test_hotpad.py`.

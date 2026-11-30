@@ -1,5 +1,6 @@
 import os
 import gc
+import re
 import sys
 import csv
 import json
@@ -11,6 +12,7 @@ import logging
 import tempfile
 import subprocess
 import threading
+import unicodedata
 import importlib.util
 from pathlib import Path
 from dataclasses import dataclass, fields as dc_fields
@@ -499,33 +501,50 @@ except (cv2.error, AttributeError) as e:
 # ==============================================================================
 TRANSLATIONS = {
     "hu": {
-        "subtitle": "Professzionális Létra Kinematikai és Viselkedéselemző Munkaállomás",
-        "out_dir_prefix": "Kimeneti könyvtár:",
-        "btn_change_dir": "Mappa választása",
-        "btn_open_dir": "Eredmények megnyitása",
-        "btn_settings": "⚙ Speciális beállítások",
-        "kpi_videos": "BETÖLTÖTT FELVÉTELEK",
-        "kpi_calib": "KALIBRÁCIÓS ÁLLAPOT",
-        "kpi_engine": "DETEKTÁLÓ MOTOR",
-        "kpi_dlc": "HARDVERES GYORSÍTÁS (GPU)",
+        "subtitle": "Klinikai Viselkedés- és Kinematikai Elemző Munkaállomás",
+        "out_dir_prefix": "Kimenet:",
+        "btn_change_dir": "Kimeneti mappa",
+        "btn_open_dir": "Eredmények",
+        "btn_settings": "Haladó beállítások",
+        "kpi_videos": "FELVÉTELEK A SORBAN",
+        "kpi_calib": "KALIBRÁCIÓ / MÓD",
+        "kpi_engine": "ELEMZŐ MOTOR",
+        "kpi_dlc": "HARDVERES GYORSÍTÁS",
         "kpi_vid_val": "{n} felvétel",
         "kpi_cal_none": "Automatikus (Adaptív)",
         "kpi_cal_active": "Rögzített ({w}×{h} px)",
-        "sec1_title": "Munkaterület — Vizsgálati Felvételek és Kötegelt Sor",
-        "btn_add_vid": "＋ Felvételek hozzáadása",
-        "btn_edit_id": "✎ Egyed ID szerkesztése",
-        "btn_remove_vid": "✕ Kijelölt eltávolítása",
+        "sec1_title": "Vizsgálati Felvételek (Mappa vagy Fájlok)",
+        "btn_add_folder": "Mappa betöltése...",
+        "tt_add_folder": "Felső szintű mappa kiválasztása: rekurzívan összegyűjti az összes benne és almappáiban lévő videót.",
+        "btn_add_vid": "Fájlok...",
+        "btn_edit_id": "Egyed ID",
+        "btn_remove_vid": "Eltávolítás",
         "btn_clear_vid": "Lista ürítése",
         "col_fname": "Fájlnév",
         "col_id": "Egyed ID",
-        "col_status": "Feldolgozási állapot",
+        "col_status": "Állapot",
         "col_path": "Elérési útvonal",
-        "status_waiting": "Sorban áll",
-        "sec2_title": "Elemzési Paraméterek és Vezérlőpult",
+        "status_waiting": "Várakozik",
+        "sec2_title": "Elemzési Mód és Vezérlés",
+        "badge_mode": "MÓDVÁLASZTÓ",
+        "sub_mode_select": "VIZSGÁLATI PARADIGMA KIVÁLASZTÁSA",
+        "mode_fixed_btn": "Rögzített kamerás létra",
+        "mode_moving_btn": "Mozgó kamerás létra + Felülnézet",
+        "mode_hotpad_btn": "Hotpad (Forrólap / Felülnézet)",
+        "mode_fixed_desc": "Aktív: Statikus oldalnézeti létra, görbülő hibavonal és 9-pontos pózelemzés.",
+        "mode_moving_desc": "Aktív: Pásztázó kamera (.MTS) panoráma-összeillesztéssel és felülnézeti drift párosítással.",
+        "mode_hotpad_desc": "Aktív: Felülnézeti forrólap automatikus t0 kéz-kivétellel, 30s cutoff-fal és eseménykereséssel.",
+        "menu_file": "Fájl",
+        "menu_settings": "Beállítások",
+        "menu_tools": "Eszközök",
+        "menu_lang": "Nyelv",
+        "menu_add_url": "Teams / Web URL videó...",
+        "menu_adv_settings": "Haladó paraméterek és hardver...",
+        "menu_exit": "Kilépés",
         "sub_calib": "DETEKTÁLÁSI ÉS ELLENŐRZÉSI MODULOK",
         "sub_params": "KINEMATIKAI ÉS SZŰRÉSI PARAMÉTEREK",
         "sub_profile": "PROFIL KEZELÉS",
-        "sub_exec": "ELEMZÉS INDÍTÁSA",
+        "sub_exec": "VÉGREHAJTÁS",
         "chk_rev": "Interaktív esemény-ellenőrző ablak megnyitása",
         "chk_auto_calib": "Automatikus adaptív létra- és alany-kalibráció",
         "chk_per_video_calib": "Videónkénti egyedi kalibráció kérése (kapuk, ROI, küszöbök)",
@@ -550,20 +569,20 @@ TRANSLATIONS = {
         "lbl_mindist": "Min. távolság (px):",
         "lbl_gatecm": "Kaputávolság (cm):",
         "lbl_dec": "CSV tizedesjel:",
-        "btn_load_prof": "Profil betöltése",
-        "btn_save_prof": "Profil mentése",
-        "btn_train_ai": "🧠 AI Tanítás & Előnézet",
+        "btn_load_prof": "Profil betöltése...",
+        "btn_save_prof": "Profil mentése...",
+        "btn_train_ai": "AI Tanítás és Előnézet...",
         "tt_train_ai": "Interaktív előnézeti ablak megnyitása: egérminták ellenőrzése, kizárása és az AI modell betanítása.",
-        "train_preview_title": "Rodent AI Tanítás & Adathalmaz Előnézet",
-        "train_preview_banner": "Ellenőrizze az egér detektálási kereteket (BBox), anatómiai vázat és kizárhatja a nem megfelelő mintákat a betanítás előtt.",
+        "train_preview_title": "Rodent AI Tanítás és Adathalmaz Előnézet",
+        "train_preview_banner": "Ellenőrizze az egér detektálási kereteket (BBox), anatómiai vázat és zárja ki a hibás mintákat betanítás előtt.",
         "lbl_sample_nav": "Minta navigáció:",
-        "btn_prev_sample": "◀ Előző (←)",
-        "btn_next_sample": "Következő (→) ▶",
-        "btn_exclude_sample": "❌ Minta Kizárása (Szóköz)",
-        "btn_include_sample": "✔ Minta Visszavétele",
-        "btn_auto_clean": "🧹 Gyanúsak kizárása",
+        "btn_prev_sample": "< Előző",
+        "btn_next_sample": "Következő >",
+        "btn_exclude_sample": "Minta kizárása (Szóköz)",
+        "btn_include_sample": "Minta visszavétele",
+        "btn_auto_clean": "Gyanúsak kizárása",
         "tt_auto_clean": "Automatikusan kizárja a határértéken lévő, homályos vagy kapuhoz közeli mintákat.",
-        "btn_rescan_samples": "🔄 Újrakeresés",
+        "btn_rescan_samples": "Újrakeresés",
         "lbl_ds_telemetry": "Adathalmaz Összegzés",
         "lbl_tot_samples": "Összes kinyert minta:",
         "lbl_act_samples": "Aktív tanító minta:",
@@ -572,32 +591,32 @@ TRANSLATIONS = {
         "lbl_train_params": "Tréning Hiperparaméterek",
         "lbl_epochs": "Korszakok (Epochs):",
         "lbl_device": "Számítási eszköz:",
-        "btn_start_training": "🚀 AI Betanítás Indítása",
-        "btn_test_model": "🔍 Betanított Modell Tesztelése",
+        "btn_start_training": "AI Betanítás Indítása",
+        "btn_test_model": "Modell Tesztelése",
         "lbl_training_prog": "Tréning folyamat:",
         "chk_zoom_rodent": "Egérre zoomolt nézet",
         "chk_show_ai": "AI detektálás mutatása",
         "lbl_annot_tool_title": "Kézi Pontozó:",
         "chk_auto_advance": "Auto-léptetés",
-        "btn_clear_pts": "🗑 Pontok törlése",
+        "btn_clear_pts": "Pontok törlése",
         "tt_clear_pts": "Minden kézi kulcspont törlése erről a mintáról [C / Del]",
         "lbl_annot_hint_default": "[Kattints vagy húzd a pontot a képen! (0-4 eszközök, Z: Zoom, C: Törlés, Jobb-klikk: törlés)]",
-        "tool_pan": "✋ Pásztázás (0)",
-        "tool_forepaw": "🐾 Mellső mancs (1)",
-        "tool_hindpaw": "🐾 Hátsó mancs (2)",
-        "tool_nose": "🔴 Orr (3)",
-        "tool_tail": "🔵 Faroktő (4)",
+        "tool_pan": "Pásztázás (0)",
+        "tool_forepaw": "Mellső mancs (1)",
+        "tool_hindpaw": "Hátsó mancs (2)",
+        "tool_nose": "Orr (3)",
+        "tool_tail": "Faroktő (4)",
         "status_harvesting": "Minták gyűjtése a videókból...",
-        "status_ready": "Minták betöltve! Ellenőrizze a detektálásokat, majd indítsa a betanítást.",
+        "status_ready": "Minták betöltve. Ellenőrizze a detektálásokat, majd indítsa a betanítást.",
         "status_training": "YOLOv8 egér detektor betanítása folyamatban...",
-        "status_train_success": "✅ Betanítás sikeres! Új modell mentve és aktiválva: rodent_detector.pt",
-        "status_train_fail": "❌ A betanítás sikertelen volt. Ellenőrizze a naplót!",
-        "btn_start": "▶   Kalibrálás és Elemzés Indítása",
-        "btn_quick": "▶▶  Gyors Indítás (Előnézet nélkül)",
-        "btn_stop": "■   Leállítás",
+        "status_train_success": "Betanítás sikeres! Új modell mentve és aktiválva: rodent_detector.pt",
+        "status_train_fail": "A betanítás sikertelen volt. Ellenőrizze a naplót.",
+        "btn_start": "Kalibrálás és Elemzés Indítása",
+        "btn_quick": "Gyors Indítás (Előnézet nélkül)",
+        "btn_stop": "Leállítás",
         "prog_idle": "Rendszerállapot: Kész  |  Feldolgozva: {done} / {total} felvétel",
         "prog_run": "Rendszerállapot: Feldolgozás folyamatban  |  {done} / {total} felvétel ({pct:.0f}%)",
-        "sec3_title": "Folyamatállapot, Telemetria és Eseménynapló",
+        "sec3_title": "Rendszerállapot és Eseménynapló",
         "msg_no_vid_title": "Hiányzó felvételek",
         "msg_no_vid_body": "Az elemzés indítása előtt adjon hozzá legalább egy videófájlt a listához.",
         "msg_select_row": "Kérjük, előbb jelöljön ki egy sort a táblázatban.",
@@ -676,47 +695,47 @@ TRANSLATIONS = {
         "calib_tb_diff": "Mozgas Kuszob",
         "calib_tb_ladder": "Letra Maszk",
         "calib_tb_fault": "Hibavonal %",
-        "calib_overlay_hint": "ZOLD KAPU=Start | PIROS KAPU=Cel | PIROS VONAL=Hibavonal | ENTER=Inditas | R=Alaphelyzet",
-        "calib_overlay_hint_multi": "ZOLD=Start | PIROS=Cel | SHIFT+Bal=ROI | ENTER=Kovetkezo ({idx}/{total}) | A=Mindhez alkalmaz | R=Alaphelyzet",
+        "calib_overlay_hint": "ZOLD=Start | PIROS KAPU=Cel | FEHER PONTOK=Gorbe huzas | C=Auto-gorbe | 0=Egyenes | ENTER=Inditas",
+        "calib_overlay_hint_multi": "ZOLD/PIROS=Kapuk | FEHER PONTOK=Gorbe | SHIFT+Bal=ROI | C=Auto | ENTER=Kov ({idx}/{total}) | A=Mindhez",
         "calib_video_banner": "VIDEO [{idx}/{total}]: {name} (ID: #{id})",
         "tt_rev_prev": "Ugrás az előző detektált lábhibára / eseményre [A]",
         "tt_rev_next": "Ugrás a következő detektált lábhibára / eseményre [D]",
-        "tt_rev_valid": "Esemény érvényességének váltása: ÉRVÉNYES ↔ KIZÁRVA [Szóköz]",
+        "tt_rev_valid": "Esemény érvényességének váltása: ÉRVÉNYES / KIZÁRVA [Szóköz]",
         "tt_rev_part": "Detektált testrész átminősítése (Mellső láb, Hátsó láb, Orr, Farok) [T]",
         "tt_rev_crop": "Képkivágás pillanatkép mentése a megerősített eseményről [S]",
         "tt_rev_export": "Összes eredmény véglegesítése, kinematikai táblázatok és hőtérképek exportálása [Enter]",
         "tt_rev_zoom": "Nagyítás a hiba helyére (2.5×) [Z]",
         "tt_rev_reset": "Nagyítás és pozíció visszaállítása alaphelyzetbe (1.0×) [R]",
-        "url_dlg_title": "🌐 Teams / SharePoint / Web Videó Hozzáadása",
+        "url_dlg_title": "Teams / SharePoint / Web Videó Hozzáadása",
         "url_dlg_prompt": "Videó URL (Direct MP4 / OneDrive / SharePoint / Google Drive):",
-        "url_dlg_local_btn": "📁 Helyi Teams / OneDrive mappa",
-        "url_dlg_add_btn": "＋ URL Hozzáadása (Enter)",
+        "url_dlg_local_btn": "Helyi Teams / OneDrive mappa",
+        "url_dlg_add_btn": "URL Hozzáadása (Enter)",
         "url_dlg_file_title": "Válassz videót a szinkronizált Teams / OneDrive mappából",
         "rev_quick_part_lbl": "Testrész javítás [1-kattintás]:",
-        "rev_fore_btn": "🐾 Mellső (1/M)",
-        "rev_hind_btn": "🐾 Hátsó (2/H)",
-        "rev_nose_btn": "🔴 Orr (3/O)",
-        "rev_tail_btn": "🔵 Farok (4/F)",
+        "rev_fore_btn": "Mellső (1/M)",
+        "rev_hind_btn": "Hátsó (2/H)",
+        "rev_nose_btn": "Orr (3/O)",
+        "rev_tail_btn": "Farok (4/F)",
         "tt_rev_fore": "Kijelölt esemény besorolása mellső lábhibának [1 / M]",
         "tt_rev_hind": "Kijelölt esemény besorolása hátsó lábhibának [2 / H]",
         "tt_rev_nose": "Kijelölt esemény besorolása orr-lenézésnek (exploráció) [3 / O]",
         "tt_rev_tail": "Kijelölt esemény besorolása farok-billenésnek [4 / F]",
-        "rev_shift_hint": "💡 Shift+Kattintás a képen: Pont áthelyezése a mancsra",
-        "rev_save_train_btn": "🧠 Mentés Tanítóadatbázisba",
+        "rev_shift_hint": "Tipp: Shift+Kattintás a képen = Pont áthelyezése a mancsra",
+        "rev_save_train_btn": "Mentés Tanítóadatbázisba",
         "rev_save_train_tt": "A felülvizsgált, pontosított hibaképek exportálása a tanítóadatbázisba (Active Learning)",
-        "msg_rev_exported": "✅ {n} képkocka sikeresen exportálva ide:\n{path}",
-        "train_searching_canvas": "🔍 Minták keresése a videókból folyamatban...",
+        "msg_rev_exported": "{n} képkocka sikeresen exportálva ide:\n{path}",
+        "train_searching_canvas": "Minták keresése a videókból folyamatban...",
         "train_searching_status": "Minták keresése és kinyerése...",
         "train_samples_ready_status": "{n} minta kész a betanításra!",
-        "train_no_samples_warn": "⚠ Nem található érvényes egérminta a videókban.",
+        "train_no_samples_warn": "Nem található érvényes egérminta a videókban.",
         "train_insufficient_samples": "Nincs elegendő minta a tréninghez.",
         "train_min_samples_msg": "Legalább 6 aktív tanítóminta szükséges a betanításhoz!\n(Jelenleg: {act} aktív, {excl} kizárva)",
         "train_preparing_status": "AI modell előkészítése és tréning...",
         "train_no_model_msg": "Még nincs betanított AI modell. Indítsa el a tréninget!",
-        "train_testing_log": "🔍 Modell tesztelése: {name}...\n",
-        "train_test_done_log": "✔ Sikeresen detektálva {det} / {act} aktív mintán! ({omitted} kizárt minta mellőzve)\n",
-        "train_test_err_log": "❌ Hiba a tesztelés során: {err}\n",
-        "train_auto_clean_log": "🧹 {n} db alacsony minőségű/határeset minta automatikusan kizárva!\n",
+        "train_testing_log": "Modell tesztelése: {name}...\n",
+        "train_test_done_log": "Sikeresen detektálva {det} / {act} aktív mintán! ({omitted} kizárt minta mellőzve)\n",
+        "train_test_err_log": "Hiba a tesztelés során: {err}\n",
+        "train_auto_clean_log": "{n} db alacsony minőségű/határeset minta automatikusan kizárva!\n",
         "hp_review_title": "Hotpad Esemény-Ellenőrző Munkaállomás",
         "hp_review_banner": "Navigáció: [↑]/[↓] vagy [A]/[D] | Érvényes: [Szóköz] | Típus: [1]=Ágaskodás, [2]=Lábnyalogatás, [3]=Ugrás/Rángás | t0 finomítás | Kész: [Enter]",
         "hp_col_id": "Alany ID",
@@ -726,36 +745,53 @@ TRANSLATIONS = {
         "hp_col_dur": "Hossz",
         "hp_col_valid": "Állapot",
         "hp_t0_label": "Kezdőpont (t0):",
-        "hp_btn_rear": "🐾 Ágaskodás [1]",
-        "hp_btn_lick": "👅 Lábnyalogatás [2]",
-        "hp_btn_jump": "⚡ Ugrás/Rángás [3]",
-        "hp_btn_t0_view": "👁 t0 Képkocka",
+        "hp_btn_rear": "Ágaskodás [1]",
+        "hp_btn_lick": "Lábnyalogatás [2]",
+        "hp_btn_jump": "Ugrás/Rángás [3]",
+        "hp_btn_t0_view": "t0 Képkocka",
         "hp_no_events": "Nem történt anomália (Cutoff elérve / t0 ellenőrzése)",
     },
     "en": {
-        "subtitle": "Professional Horizontal Ladder Kinematic & Behavioral Workstation",
-        "out_dir_prefix": "Output directory:",
-        "btn_change_dir": "Select Folder",
-        "btn_open_dir": "Open Results",
-        "btn_settings": "⚙ Advanced Settings",
+        "subtitle": "Clinical Rodent Kinematic & Behavioral Analysis Workstation",
+        "out_dir_prefix": "Output:",
+        "btn_change_dir": "Output Folder",
+        "btn_open_dir": "Results",
+        "btn_settings": "Advanced Settings",
         "kpi_videos": "QUEUED RECORDINGS",
-        "kpi_calib": "CALIBRATION STATE",
+        "kpi_calib": "CALIBRATION / MODE",
         "kpi_engine": "DETECTION ENGINE",
-        "kpi_dlc": "HARDWARE ACCELERATION (GPU)",
+        "kpi_dlc": "HARDWARE ACCELERATION",
         "kpi_vid_val": "{n} recordings",
         "kpi_cal_none": "Automatic (Adaptive)",
         "kpi_cal_active": "Locked ({w}×{h} px)",
-        "sec1_title": "Workspace — Video Queue & Subject Metadata",
-        "btn_add_vid": "＋ Add Recordings",
-        "btn_edit_id": "✎ Edit Subject ID",
-        "btn_remove_vid": "✕ Remove Selected",
-        "btn_clear_vid": "Clear Queue",
+        "sec1_title": "Study Recordings (Folder or Files)",
+        "btn_add_folder": "Add Folder...",
+        "tt_add_folder": "Select a parent folder to recursively extract all video files inside it and its subfolders.",
+        "btn_add_vid": "Files...",
+        "btn_edit_id": "Edit ID",
+        "btn_remove_vid": "Remove",
+        "btn_clear_vid": "Clear List",
         "col_fname": "Filename",
         "col_id": "Subject ID",
-        "col_status": "Processing Status",
+        "col_status": "Status",
         "col_path": "File Path",
         "status_waiting": "Queued",
-        "sec2_title": "Analysis Configuration & Control Dock",
+        "sec2_title": "Analysis Mode & Control",
+        "badge_mode": "MODE SELECT",
+        "sub_mode_select": "SELECT EXPERIMENTAL PARADIGM",
+        "mode_fixed_btn": "Fixed Camera Ladder",
+        "mode_moving_btn": "Moving Camera Ladder + Overhead",
+        "mode_hotpad_btn": "Hotpad (Hotplate / Top-View)",
+        "mode_fixed_desc": "Active: Static side-view ladder tracking with curved fault line & 9-keypoint pose.",
+        "mode_moving_desc": "Active: Panning camera (.MTS) cylindrical panorama stitching & overhead drift pairing.",
+        "mode_hotpad_desc": "Active: Top-view hotplate with auto t0 hand-exit, 30s cutoff & event classification.",
+        "menu_file": "File",
+        "menu_settings": "Settings",
+        "menu_tools": "Tools",
+        "menu_lang": "Language",
+        "menu_add_url": "Add Teams / Web URL Video...",
+        "menu_adv_settings": "Advanced Parameters & Hardware...",
+        "menu_exit": "Exit",
         "sub_calib": "DETECTION & VALIDATION MODULES",
         "sub_params": "KINEMATIC & FILTERING PARAMETERS",
         "sub_profile": "PROFILE MANAGEMENT",
@@ -784,20 +820,20 @@ TRANSLATIONS = {
         "lbl_mindist": "Min. distance (px):",
         "lbl_gatecm": "Gate span (cm):",
         "lbl_dec": "CSV decimal:",
-        "btn_load_prof": "Load Profile",
-        "btn_save_prof": "Save Profile",
-        "btn_train_ai": "🧠 AI Training & Preview",
+        "btn_load_prof": "Load Profile...",
+        "btn_save_prof": "Save Profile...",
+        "btn_train_ai": "AI Training & Preview...",
         "tt_train_ai": "Open interactive preview window: inspect harvested rodent frames, exclude bad samples, and train AI model.",
         "train_preview_title": "Rodent AI Training & Dataset Preview",
         "train_preview_banner": "Inspect rodent bounding boxes (BBox), skeleton keypoints, and exclude invalid frames before fine-tuning the model.",
         "lbl_sample_nav": "Sample Navigation:",
-        "btn_prev_sample": "◀ Prev (←)",
-        "btn_next_sample": "Next (→) ▶",
-        "btn_exclude_sample": "❌ Exclude Sample (Space)",
-        "btn_include_sample": "✔ Include Sample",
-        "btn_auto_clean": "🧹 Exclude Suspicious",
+        "btn_prev_sample": "< Prev",
+        "btn_next_sample": "Next >",
+        "btn_exclude_sample": "Exclude Sample (Space)",
+        "btn_include_sample": "Include Sample",
+        "btn_auto_clean": "Exclude Suspicious",
         "tt_auto_clean": "Automatically exclude borderline, blurred, or gate-adjacent samples.",
-        "btn_rescan_samples": "🔄 Rescan",
+        "btn_rescan_samples": "Rescan",
         "lbl_ds_telemetry": "Dataset Telemetry",
         "lbl_tot_samples": "Total frames collected:",
         "lbl_act_samples": "Active training samples:",
@@ -806,32 +842,32 @@ TRANSLATIONS = {
         "lbl_train_params": "Training Hyperparameters",
         "lbl_epochs": "Epochs:",
         "lbl_device": "Compute device:",
-        "btn_start_training": "🚀 Start AI Training",
-        "btn_test_model": "🔍 Test Trained Model",
+        "btn_start_training": "Start AI Training",
+        "btn_test_model": "Test Trained Model",
         "lbl_training_prog": "Training Progress:",
         "chk_zoom_rodent": "Focus on Rodent",
         "chk_show_ai": "Show AI Detection",
         "lbl_annot_tool_title": "Manual Keypoint Tool:",
         "chk_auto_advance": "Auto-advance",
-        "btn_clear_pts": "🗑 Clear Points",
+        "btn_clear_pts": "Clear Points",
         "tt_clear_pts": "Clear all manual keypoints on this sample [C / Del]",
         "lbl_annot_hint_default": "[Click or drag keypoint on image! (0-4: tools, Z: Zoom, C: Clear, Right-click: delete)]",
-        "tool_pan": "✋ Pan View (0)",
-        "tool_forepaw": "🐾 Forepaw (1)",
-        "tool_hindpaw": "🐾 Hindpaw (2)",
-        "tool_nose": "🔴 Snout (3)",
-        "tool_tail": "🔵 Tail Base (4)",
+        "tool_pan": "Pan View (0)",
+        "tool_forepaw": "Forepaw (1)",
+        "tool_hindpaw": "Hindpaw (2)",
+        "tool_nose": "Snout (3)",
+        "tool_tail": "Tail Base (4)",
         "status_harvesting": "Harvesting frames from videos...",
         "status_ready": "Samples loaded! Inspect detections and click Start AI Training.",
         "status_training": "Fine-tuning YOLOv8 rodent detector...",
-        "status_train_success": "✅ Training successful! New model saved & activated: rodent_detector.pt",
-        "status_train_fail": "❌ Training failed. Check application logs!",
-        "btn_start": "▶   Start Calibration & Analysis",
-        "btn_quick": "▶▶  Quick Start (Skip Preview)",
-        "btn_stop": "■   Stop",
+        "status_train_success": "Training successful! New model saved & activated: rodent_detector.pt",
+        "status_train_fail": "Training failed. Check application logs!",
+        "btn_start": "Start Calibration & Analysis",
+        "btn_quick": "Quick Start (Skip Preview)",
+        "btn_stop": "Stop",
         "prog_idle": "System Status: Ready  |  Processed: {done} / {total} recordings",
         "prog_run": "System Status: Processing  |  {done} / {total} recordings ({pct:.0f}%)",
-        "sec3_title": "System Status, Telemetry & Event Log",
+        "sec3_title": "System Status & Event Log",
         "msg_no_vid_title": "No Recordings Queued",
         "msg_no_vid_body": "Please add at least one video file before starting analysis.",
         "msg_select_row": "Please select a recording row in the table first.",
@@ -910,47 +946,47 @@ TRANSLATIONS = {
         "calib_tb_diff": "Motion Diff",
         "calib_tb_ladder": "Rung Mask",
         "calib_tb_fault": "Fault Line %",
-        "calib_overlay_hint": "GREEN GATE=Start | RED GATE=Goal | RED LINE=Fault Line | ENTER=Start Analysis | R=Reset View",
-        "calib_overlay_hint_multi": "GREEN=Start | RED=Goal | SHIFT+LeftDrag=ROI | ENTER=Next ({idx}/{total}) | A=Apply to All | R=Reset",
+        "calib_overlay_hint": "GREEN/RED=Gates | WHITE CIRCLES=Bend Curve | C=Auto-curve | 0=Flat | ENTER=Start",
+        "calib_overlay_hint_multi": "GREEN/RED=Gates | CIRCLES=Curve | SHIFT+Drag=ROI | C=Auto | ENTER=Next ({idx}/{total}) | A=All",
         "calib_video_banner": "VIDEO [{idx}/{total}]: {name} (ID: #{id})",
         "tt_rev_prev": "Jump to previous detected foot fault or event [A]",
         "tt_rev_next": "Jump to next detected foot fault or event [D]",
-        "tt_rev_valid": "Toggle event validity: VALID ↔ IGNORED [Space]",
+        "tt_rev_valid": "Toggle event validity: VALID / IGNORED [Space]",
         "tt_rev_part": "Cycle classified body part (Forepaw, Hindpaw, Snout, Tail) [T]",
         "tt_rev_crop": "Save cropped image snapshot of this event [S]",
         "tt_rev_export": "Confirm all events and export kinematic tables & heatmaps [Enter]",
         "tt_rev_zoom": "Zoom into slip location (2.5×) [Z]",
         "tt_rev_reset": "Reset zoom and position to fit overview (1.0×) [R]",
-        "url_dlg_title": "🌐 Add Teams / SharePoint / Web Video",
+        "url_dlg_title": "Add Teams / SharePoint / Web Video",
         "url_dlg_prompt": "Video URL (Direct MP4 / OneDrive / SharePoint / Google Drive):",
-        "url_dlg_local_btn": "📁 Local Teams / OneDrive Folder",
-        "url_dlg_add_btn": "＋ Add URL (Enter)",
+        "url_dlg_local_btn": "Local Teams / OneDrive Folder",
+        "url_dlg_add_btn": "Add URL (Enter)",
         "url_dlg_file_title": "Select video from synced Teams / OneDrive folder",
         "rev_quick_part_lbl": "Quick Body Part [1-click]:",
-        "rev_fore_btn": "🐾 Forepaw (1/M)",
-        "rev_hind_btn": "🐾 Hindpaw (2/H)",
-        "rev_nose_btn": "🔴 Snout (3/O)",
-        "rev_tail_btn": "🔵 Tail (4/F)",
+        "rev_fore_btn": "Forepaw (1/M)",
+        "rev_hind_btn": "Hindpaw (2/H)",
+        "rev_nose_btn": "Snout (3/O)",
+        "rev_tail_btn": "Tail (4/F)",
         "tt_rev_fore": "Classify selected event as Forepaw fault [1 / M]",
         "tt_rev_hind": "Classify selected event as Hindpaw fault [2 / H]",
         "tt_rev_nose": "Classify selected event as Snout exploration [3 / O]",
         "tt_rev_tail": "Classify selected event as Tail dip [4 / F]",
-        "rev_shift_hint": "💡 Shift+Click on image: Relocate point to paw",
-        "rev_save_train_btn": "🧠 Save to Training DB",
+        "rev_shift_hint": "Tip: Shift+Click on image = Relocate point to paw",
+        "rev_save_train_btn": "Save to Training DB",
         "rev_save_train_tt": "Export verified and corrected slip frames to training dataset (Active Learning)",
-        "msg_rev_exported": "✅ {n} frames exported to:\n{path}",
-        "train_searching_canvas": "🔍 Scanning videos for rodent samples...",
+        "msg_rev_exported": "{n} frames exported to:\n{path}",
+        "train_searching_canvas": "Scanning videos for rodent samples...",
         "train_searching_status": "Searching and harvesting samples...",
         "train_samples_ready_status": "{n} samples ready for training!",
-        "train_no_samples_warn": "⚠ No valid rodent samples found in queued videos.",
+        "train_no_samples_warn": "No valid rodent samples found in queued videos.",
         "train_insufficient_samples": "Insufficient samples for training.",
         "train_min_samples_msg": "At least 6 active training samples are required!\n(Currently: {act} active, {excl} excluded)",
         "train_preparing_status": "Preparing AI model and starting training...",
         "train_no_model_msg": "No trained AI model found yet. Please run training first!",
-        "train_testing_log": "🔍 Testing model: {name}...\n",
-        "train_test_done_log": "✔ Detected on {det} / {act} active samples! ({omitted} excluded samples skipped)\n",
-        "train_test_err_log": "❌ Error during model testing: {err}\n",
-        "train_auto_clean_log": "🧹 {n} low-quality/borderline samples automatically excluded!\n",
+        "train_testing_log": "Testing model: {name}...\n",
+        "train_test_done_log": "Detected on {det} / {act} active samples! ({omitted} excluded samples skipped)\n",
+        "train_test_err_log": "Error during model testing: {err}\n",
+        "train_auto_clean_log": "{n} low-quality/borderline samples automatically excluded!\n",
         "hp_review_title": "Hotpad Behavioral Event Review Workstation",
         "hp_review_banner": "Nav: [↑]/[↓] or [A]/[D] | Valid: [Space] | Type: [1]=Rearing, [2]=Paw Licking, [3]=Jump/Flinch | t0 nudge | Done: [Enter]",
         "hp_col_id": "Subject ID",
@@ -960,10 +996,10 @@ TRANSLATIONS = {
         "hp_col_dur": "Duration",
         "hp_col_valid": "Status",
         "hp_t0_label": "Start (t0):",
-        "hp_btn_rear": "🐾 Rearing [1]",
-        "hp_btn_lick": "👅 Paw Licking [2]",
-        "hp_btn_jump": "⚡ Jump/Flinch [3]",
-        "hp_btn_t0_view": "👁 t0 Frame",
+        "hp_btn_rear": "Rearing [1]",
+        "hp_btn_lick": "Paw Licking [2]",
+        "hp_btn_jump": "Jump/Flinch [3]",
+        "hp_btn_t0_view": "t0 Frame",
         "hp_no_events": "No anomalies detected (Cutoff / Check t0)",
     }
 }
@@ -1046,10 +1082,10 @@ class ToolTip:
         except tk.TclError as e:
             logger.debug("ToolTip topmost exception: %s", e)
 
-        outer = tk.Frame(tw, bg="#334155", padx=1, pady=1)
+        outer = tk.Frame(tw, bg="#0F4C81", padx=1, pady=1)
         outer.pack()
         lbl = tk.Label(
-            outer, text=text, justify="left", bg="#0F172A", fg="#F8FAFC",
+            outer, text=text, justify="left", bg="#FFFFFF", fg="#0F172A",
             font=("Segoe UI" if sys.platform == "win32" else "SF Pro Text", 9),
             padx=10, pady=6, wraplength=320
         )
@@ -1280,6 +1316,80 @@ def is_window_open(win_name):
     except cv2.error:
         return False
 
+
+VIDEO_EXTENSIONS = (".mp4", ".mov", ".avi", ".mkv", ".m4v", ".mts", ".m2ts")
+
+
+def _is_overhead_video_name(name):
+    norm = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode("ascii").lower()
+    return any(tok in norm for tok in ("felulrol", "overhead", "topview", "top_view"))
+
+
+def discover_videos_in_folder(folder_path):
+    """Recursively collects all valid video files inside `folder_path`, skipping hidden/result folders."""
+    root_abs = os.path.abspath(os.path.expanduser(folder_path))
+    if not os.path.isdir(root_abs):
+        return []
+    skip_dirs = {"__macosx", "dlc_tanitokepek_export", "yolo_pose_dataset", "_audit", "proxy"}
+    found = []
+    for cur_root, dirs, files in os.walk(root_abs):
+        dirs[:] = sorted(
+            d for d in dirs
+            if not d.startswith(".")
+            and d.lower() not in skip_dirs
+            and not (d.startswith("Egyed_") and (d.endswith("_eredmenyek") or d.endswith("_hotpad")))
+        )
+        for fn in sorted(files):
+            if fn.startswith(".") or fn.startswith("._"):
+                continue
+            low = fn.lower()
+            if os.path.splitext(low)[1] in VIDEO_EXTENSIONS:
+                found.append(os.path.join(cur_root, fn))
+    return found
+
+
+def eval_fault_curve_poly_local(poly, width, frame_h=1080):
+    """Evaluates serialized [c2, c1, c0, local_dy, fault_offset_px, orig_fw] across x=0..width-1."""
+    c2, c1, c0, local_dy, fault_off, orig_fw = [float(v) for v in poly[:6]]
+    half_w = max(1.0, 0.5 * orig_fw)
+    xs = np.arange(width, dtype=np.float64)
+    xn = (xs - half_w) / half_w
+    vals = c2 * (xn * xn) + c1 * xn + c0 + local_dy + fault_off
+    return np.clip(np.round(vals), 4, frame_h - 4).astype(np.int32)
+
+
+def build_curved_fault_from_3pt(rw, rh, base_fault_y_local, offsets_3pt=(0.0, 0.0, 0.0)):
+    """Builds a 1D quadratic fault curve (length rw) through (0.10*rw, 0.50*rw, 0.90*rw) offsets."""
+    rw_i = max(2, int(rw))
+    rh_i = max(16, int(rh))
+    base_y = float(base_fault_y_local)
+    d_l, d_m, d_r = [float(v) for v in offsets_3pt[:3]]
+    if abs(d_l) < 1e-3 and abs(d_m) < 1e-3 and abs(d_r) < 1e-3:
+        return np.full(rw_i, int(np.clip(round(base_y), 10, rh_i - 2)), dtype=np.int32)
+    ctrl_x = np.array([0.10 * (rw_i - 1), 0.50 * (rw_i - 1), 0.90 * (rw_i - 1)], dtype=np.float64)
+    ctrl_y = np.array([base_y + d_l, base_y + d_m, base_y + d_r], dtype=np.float64)
+    half_w = max(1.0, 0.5 * rw_i)
+    xn_c = (ctrl_x - half_w) / half_w
+    coeffs = np.polyfit(xn_c, ctrl_y, 2)
+    xs = np.arange(rw_i, dtype=np.float64)
+    xn = (xs - half_w) / half_w
+    vals = coeffs[0] * (xn * xn) + coeffs[1] * xn + coeffs[2]
+    return np.clip(np.round(vals), 10, rh_i - 2).astype(np.int32)
+
+
+def fit_poly_from_fault_curve(fault_curve_local, roi_x, roi_y, frame_w):
+    """Converts an ROI-local 1D fault curve into global normalized [c2, c1, c0, 0, 0, frame_w]."""
+    fc = np.asarray(fault_curve_local, dtype=np.float64).reshape(-1)
+    if fc.size < 3:
+        y_const = float(roi_y) + (float(fc[0]) if fc.size else 0.0)
+        return [0.0, 0.0, y_const, 0.0, 0.0, float(max(2, frame_w))]
+    half_w = max(1.0, 0.5 * float(frame_w))
+    xs_glob = float(roi_x) + np.arange(fc.size, dtype=np.float64)
+    ys_glob = float(roi_y) + fc
+    xn = (xs_glob - half_w) / half_w
+    c = np.polyfit(xn, ys_glob, 2)
+    return [float(c[0]), float(c[1]), float(c[2]), 0.0, 0.0, float(frame_w)]
+
 # ==============================================================================
 # TEAMS / ONEDRIVE / CLOUD & URL VIDEO RESOLVER
 # ==============================================================================
@@ -1457,7 +1567,7 @@ class CloudVideoResolver:
         parsed_path = parsed_raw.path
         base_name = os.path.basename(parsed_path) or f"cloud_video_{url_hash}.mp4"
         base_name = "".join(c for c in base_name if c.isalnum() or c in (".", "_", "-"))
-        if not base_name.lower().endswith((".mp4", ".avi", ".mov", ".mkv")):
+        if not base_name.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".mts", ".m2ts")):
             base_name += ".mp4"
 
         cached_file = os.path.join(cls.CACHE_DIR, f"{url_hash}_{base_name}")
@@ -2699,13 +2809,16 @@ class AutoAdaptiveLadderEngine:
             frames_gray, sample_indices, roi_bg, rx, ry, rw, rh, rung_y_local
         )
         rung_pts_local = self.extract_rung_keypoints(roi_bg, rung_y_local, auto_params["ladder_thresh"])
+        fault_curve_3pt = self.fit_static_fault_curve_3pt(
+            roi_bg, rung_y_local, auto_params["ladder_thresh"], rung_pts=rung_pts_local
+        )
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
         self.log(
             f"🤖 [Auto-Calib] ROI=({rx},{ry},{rw}x{rh}) | Gates=({left_gate_x}->{right_gate_x}) [{gate_source}] | "
             f"BestFrame=#{auto_params['best_preview_frame']} | "
             f"Brightness={auto_params['dark_thresh']}, Diff={auto_params['diff_thresh']}, "
-            f"RungMask={auto_params['ladder_thresh']}, FaultLine={auto_params['fault_ratio']}%"
+            f"RungMask={auto_params['ladder_thresh']}, FaultLine={auto_params['fault_ratio']}% | Curve3Pt={tuple(round(v, 1) for v in fault_curve_3pt)}"
         )
 
         return {
@@ -2716,11 +2829,84 @@ class AutoAdaptiveLadderEngine:
             "calib_diff_thresh": auto_params["diff_thresh"],
             "calib_ladder_thresh": auto_params["ladder_thresh"],
             "calib_fault_Ratio": auto_params["fault_ratio"],
+            "fault_curve_3pt": fault_curve_3pt,
             "best_preview_frame": auto_params["best_preview_frame"],
             "rung_pts_local": rung_pts_local,
             "base_rung_y_local": rung_y_local,
             "roi_bg": roi_bg,
         }
+
+    def fit_static_fault_curve_3pt(self, roi_bg, base_rung_y_local, ladder_thresh, rung_pts=None):
+        """
+        Fits a robust quadratic bow/tilt curve across the horizontal ladder rungs in `roi_bg`
+        and returns zero-median vertical offsets `(dy_left, dy_mid, dy_right)` at 10%, 50%, 90% width.
+        Returns `(0.0, 0.0, 0.0)` when the ladder is flat (< 1.5 px curvature/tilt).
+        """
+        gray = self._ensure_gray_2d(roi_bg)
+        if gray is None or gray.size == 0:
+            return (0.0, 0.0, 0.0)
+        rh, rw = gray.shape[:2]
+        if rw < 60 or rh < 30:
+            return (0.0, 0.0, 0.0)
+
+        xs_samples = []
+        ys_samples = []
+
+        if rung_pts is not None:
+            pts_arr = np.asarray(rung_pts, dtype=np.float64).reshape(-1, 2)
+            if len(pts_arr) >= 6 and (pts_arr[:, 0].max() - pts_arr[:, 0].min()) >= 0.35 * rw:
+                xs_samples = pts_arr[:, 0].tolist()
+                ys_samples = pts_arr[:, 1].tolist()
+
+        if len(xs_samples) < 6:
+            y_center = int(np.clip(round(float(base_rung_y_local)), 12, rh - 12))
+            y1 = max(2, y_center - 28)
+            y2 = min(rh - 2, y_center + 28)
+            strip = gray[y1:y2, :].astype(np.float32)
+            if strip.shape[0] >= 8:
+                bh = cv2.morphologyEx(gray[y1:y2, :], cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
+                energy = 0.65 * bh.astype(np.float32) + 0.35 * np.maximum(0.0, 180.0 - strip)
+                n_bins = 16
+                edges_x = np.linspace(int(rw * 0.06), int(rw * 0.94), n_bins + 1, dtype=int)
+                for bi in range(n_bins):
+                    bx1, bx2 = int(edges_x[bi]), int(edges_x[bi + 1])
+                    if bx2 <= bx1 + 2:
+                        continue
+                    prof = np.mean(energy[:, bx1:bx2], axis=1)
+                    if float(np.max(prof) - np.min(prof)) < 6.0:
+                        continue
+                    pk_row = int(np.argmax(prof))
+                    xs_samples.append(0.5 * (bx1 + bx2))
+                    ys_samples.append(float(y1 + pk_row))
+
+        if len(xs_samples) < 6:
+            return (0.0, 0.0, 0.0)
+
+        xs_arr = np.asarray(xs_samples, dtype=np.float64)
+        ys_arr = np.asarray(ys_samples, dtype=np.float64)
+        if (xs_arr.max() - xs_arr.min()) < 0.30 * rw:
+            return (0.0, 0.0, 0.0)
+
+        half_w = max(1.0, 0.5 * rw)
+        xn = (xs_arr - half_w) / half_w
+        try:
+            coeffs = np.polyfit(xn, ys_arr, 2)
+            res = np.abs(ys_arr - np.polyval(coeffs, xn))
+            med_res = float(np.median(res))
+            inl = res <= max(4.0, 2.5 * med_res)
+            if int(np.count_nonzero(inl)) >= 5 and (xs_arr[inl].max() - xs_arr[inl].min()) >= 0.30 * rw:
+                coeffs = np.polyfit(xn[inl], ys_arr[inl], 2)
+        except np.linalg.LinAlgError:
+            return (0.0, 0.0, 0.0)
+
+        ctrl_x = np.array([0.10 * (rw - 1), 0.50 * (rw - 1), 0.90 * (rw - 1)], dtype=np.float64)
+        ctrl_y = np.polyval(coeffs, (ctrl_x - half_w) / half_w)
+        all_y = np.polyval(coeffs, (np.linspace(0.10 * rw, 0.90 * rw, 25) - half_w) / half_w)
+        med_y = float(np.median(all_y))
+        dys = np.clip(ctrl_y - med_y, -28.0, 28.0)
+        if float(np.max(np.abs(dys))) < 1.5:
+            return (0.0, 0.0, 0.0)
+        return (round(float(dys[0]), 2), round(float(dys[1]), 2), round(float(dys[2]), 2))
 
     def compute_auto_thresholds(self, frames_gray, sample_indices, roi_bg, rx, ry, rw, rh, rung_y_local):
         roi_bg = self._ensure_gray_2d(roi_bg)
@@ -2829,7 +3015,18 @@ class ElasticLadderTracker:
 
         pts_arr = np.asarray(init_rung_pts, dtype=np.float32).reshape(-1, 1, 2)
         self.init_pts = pts_arr.copy()
-        self.base_fault_y_local = float(base_fault_y_local)
+        if isinstance(base_fault_y_local, np.ndarray) and base_fault_y_local.ndim >= 1:
+            fc_flat = np.asarray(base_fault_y_local, dtype=np.float32).reshape(-1)
+            if fc_flat.size >= self.rw:
+                self.base_fault_curve_float = fc_flat[:self.rw].copy()
+            elif fc_flat.size > 0:
+                self.base_fault_curve_float = np.pad(fc_flat, (0, self.rw - fc_flat.size), mode="edge")
+            else:
+                self.base_fault_curve_float = np.full(self.rw, float(self.rh * 0.72), dtype=np.float32)
+            self.base_fault_y_local = float(np.median(self.base_fault_curve_float))
+        else:
+            self.base_fault_y_local = float(base_fault_y_local)
+            self.base_fault_curve_float = np.full(self.rw, self.base_fault_y_local, dtype=np.float32)
 
         self.global_dx = 0.0
         self.global_dy = 0.0
@@ -2843,7 +3040,7 @@ class ElasticLadderTracker:
 
         self.cached_warped_bg = self.base_gray
         self.cached_warped_inv_ladder = self.base_inv_ladder
-        self.cached_fault_curve = np.full(self.rw, int(base_fault_y_local), dtype=np.int32)
+        self.cached_fault_curve = np.clip(np.round(self.base_fault_curve_float), 10, self.rh - 2).astype(np.int32)
 
         self.lk_params = dict(
             winSize=(15, 15),
@@ -2959,7 +3156,7 @@ class ElasticLadderTracker:
             )
 
         self.cached_fault_curve = np.clip(
-            np.round(self.base_fault_y_local + self.dy_curve_float), 10, self.rh - 2
+            np.round(self.base_fault_curve_float + self.dy_curve_float), 10, self.rh - 2
         ).astype(np.int32)
 
         return self.cached_warped_bg, self.cached_warped_inv_ladder, self.cached_fault_curve
@@ -3926,29 +4123,31 @@ class DLCAddonManager:
 # ==============================================================================
 class PerVideoIDTrackerApp:
     PALETTE = {
-        "bg_main": "#0B0F17",       # Deep laboratory obsidian background
-        "bg_card": "#131B26",       # Section card panel
-        "bg_panel": "#1E293B",      # Elevated control / input surface
-        "border": "#334155",        # Subtle structural 1px border
-        "text_main": "#F8FAFC",     # Crisp high-contrast primary text
-        "text_muted": "#94A3B8",    # Muted slate secondary text
-        "blue": "#0284C7",          # Scientific steel-blue
-        "blue_hover": "#0369A1",
-        "cyan": "#06B6D4",          # Telemetry cyan accent
-        "emerald": "#10B981",       # Primary execution emerald
-        "emerald_hover": "#059669",
-        "emerald_soft": "#14332B",  # Subtle emerald selection
-        "teal": "#14B8A6",          # Secondary action teal
-        "teal_hover": "#0D9488",
-        "danger": "#EF4444",        # Crimson for Stop/Abort
-        "danger_hover": "#DC2626",
-        "amber": "#F59E0B",         # Warning / alert accent
+        "bg_main": "#EEF2F6",       # Crisp clinical slate background
+        "bg_card": "#FFFFFF",       # Pure white instrument panel
+        "bg_panel": "#F5F7FA",      # Elevated control / input surface
+        "border": "#CBD5E1",        # Subtle structural 1px border
+        "text_main": "#0F172A",     # High-contrast primary dark ink
+        "text_muted": "#475569",    # Secondary clinical slate text
+        "blue": "#0F4C81",          # Medical steel navy
+        "blue_hover": "#0B3A63",
+        "blue_soft": "#DBEAFE",     # Selection highlight tint
+        "cyan": "#0369A1",          # Telemetry clinical blue accent
+        "emerald": "#047857",       # Primary execution clinical green
+        "emerald_hover": "#065F46",
+        "emerald_soft": "#D1FAE5",  # Subtle green selection
+        "teal": "#0F766E",          # Secondary action teal
+        "teal_hover": "#115E59",
+        "danger": "#B91C1C",        # Clinical crimson for Stop/Abort
+        "danger_hover": "#991B1B",
+        "danger_soft": "#FEE2E2",   # Soft red warning fill
+        "amber": "#B45309",         # Warning / alert accent
     }
 
     def __init__(self, root):
         self.root = root
         self.lang = "hu"
-        self.root.title(f"{APP_NAME} v{APP_VERSION} — Scientific Kinematic & Behavioral Workstation")
+        self.root.title(self.tr("app_window_title", app_name=APP_NAME, version=APP_VERSION))
         try:
             sw = self.root.winfo_screenwidth()
             sh = self.root.winfo_screenheight()
@@ -3967,6 +4166,8 @@ class PerVideoIDTrackerApp:
         self.is_running = False
         self.completed_videos = 0
         self.pending_results = []
+        self._pending_overhead_results = []
+        self._uid_counter = 0
         self._inline_id_entry = None
         self._inline_id_uid = None
 
@@ -3976,7 +4177,7 @@ class PerVideoIDTrackerApp:
         self._workspace_mode = None      # "split" or "stacked"
         self._kpi_mode = None            # "4col" or "2x2"
         self._toolbar_mode = None        # "1row" or "2row"
-        self._param_grid_mode = None     # "2col" or "1col"
+        self._param_grid_mode = "2col"   # "2col" or "1col"
         self._subtitle_visible = True
         self._last_tree_w = 0
         self._last_ctrl_wrap = 0
@@ -3999,12 +4200,14 @@ class PerVideoIDTrackerApp:
         def _on_moving_cam_trace(*_args):
             if self.var_moving_camera.get() and self.var_hotpad_mode.get():
                 self.var_hotpad_mode.set(False)
+            self._sync_mode_buttons()
             if hasattr(self, "kpi_vars"):
                 self._refresh_kpi_cards()
 
         def _on_hotpad_mode_trace(*_args):
             if self.var_hotpad_mode.get() and self.var_moving_camera.get():
                 self.var_moving_camera.set(False)
+            self._sync_mode_buttons()
             if hasattr(self, "kpi_vars"):
                 self._refresh_kpi_cards()
 
@@ -4059,9 +4262,59 @@ class PerVideoIDTrackerApp:
 
     def toggle_language(self):
         self.lang = "en" if self.lang == "hu" else "hu"
-        self.btn_lang.config(text="EN" if self.lang == "en" else "HU")
+        if hasattr(self, "btn_lang"):
+            self.btn_lang.config(text="EN" if self.lang == "en" else "HU")
         self._update_ui_texts()
         self._refresh_kpi_cards()
+
+    def set_analysis_mode(self, mode_key):
+        """Selects one of the three clinical analysis paradigms: 'fixed', 'moving', or 'hotpad'."""
+        if self.is_running:
+            return
+        if mode_key == "moving":
+            self.var_hotpad_mode.set(False)
+            self.var_moving_camera.set(True)
+        elif mode_key == "hotpad":
+            self.var_moving_camera.set(False)
+            self.var_hotpad_mode.set(True)
+        else:
+            self.var_moving_camera.set(False)
+            self.var_hotpad_mode.set(False)
+        self._sync_mode_buttons()
+        if hasattr(self, "kpi_vars"):
+            self._refresh_kpi_cards()
+
+    def _active_mode_key(self):
+        if bool(self.var_hotpad_mode.get()):
+            return "hotpad"
+        if bool(self.var_moving_camera.get()):
+            return "moving"
+        return "fixed"
+
+    def _sync_mode_buttons(self):
+        active = self._active_mode_key()
+        btn_map = {
+            "fixed": getattr(self, "btn_mode_fixed", None),
+            "moving": getattr(self, "btn_mode_moving", None),
+            "hotpad": getattr(self, "btn_mode_hotpad", None),
+        }
+        for key, btn in btn_map.items():
+            if btn is not None:
+                try:
+                    btn.configure(style="ModeActive.TButton" if key == active else "ModeIdle.TButton")
+                except (tk.TclError, AttributeError):
+                    pass
+        lbl_desc = getattr(self, "lbl_mode_desc", None)
+        if lbl_desc is not None:
+            desc_key = {
+                "fixed": "mode_fixed_desc",
+                "moving": "mode_moving_desc",
+                "hotpad": "mode_hotpad_desc",
+            }.get(active, "mode_fixed_desc")
+            try:
+                lbl_desc.config(text=self.tr(desc_key))
+            except (tk.TclError, AttributeError):
+                pass
 
     def _setup_styles(self):
         style = ttk.Style()
@@ -4082,26 +4335,26 @@ class PerVideoIDTrackerApp:
             background=P["bg_card"],
             foreground=P["text_main"],
             font=(font_family, 9),
-            focuscolor=P["cyan"]
+            focuscolor=P["blue"]
         )
         style.map(
             "Dark.TCheckbutton",
             background=[("active", P["bg_card"])],
-            foreground=[("active", P["cyan"]), ("focus", P["cyan"])]
+            foreground=[("active", P["blue"]), ("focus", P["blue"])]
         )
 
         style.configure(
             "Treeview",
-            background="#0E141E",
+            background="#FFFFFF",
             foreground=P["text_main"],
-            rowheight=28,
-            fieldbackground="#0E141E",
+            rowheight=27,
+            fieldbackground="#FFFFFF",
             borderwidth=0,
             font=(font_family, 9)
         )
         style.configure(
             "Treeview.Heading",
-            background=P["bg_panel"],
+            background="#E2E8F0",
             foreground=P["text_main"],
             relief="flat",
             padding=(10, 6),
@@ -4109,18 +4362,18 @@ class PerVideoIDTrackerApp:
         )
         style.map(
             "Treeview",
-            background=[("selected", P["emerald_soft"])],
-            foreground=[("selected", "#A7F3D0")]
+            background=[("selected", P["blue_soft"])],
+            foreground=[("selected", P["blue"])]
         )
-        style.map("Treeview.Heading", background=[("active", P["border"])])
+        style.map("Treeview.Heading", background=[("active", "#CBD5E1")])
 
         style.configure(
             "Emerald.Horizontal.TProgressbar",
-            troughcolor="#0A0E17",
-            background=P["emerald"],
+            troughcolor="#E2E8F0",
+            background=P["blue"],
             bordercolor=P["border"],
-            lightcolor=P["emerald"],
-            darkcolor=P["emerald"],
+            lightcolor=P["blue"],
+            darkcolor=P["blue"],
             thickness=8
         )
 
@@ -4128,23 +4381,25 @@ class PerVideoIDTrackerApp:
             "Emerald.TButton": (P["emerald"], P["emerald_hover"], "#FFFFFF", (font_family, 10, "bold")),
             "Teal.TButton":    (P["teal"], P["teal_hover"], "#FFFFFF", (font_family, 9, "bold")),
             "Primary.TButton": (P["blue"], P["blue_hover"], "#FFFFFF", (font_family, 9, "bold")),
-            "Ghost.TButton":   (P["bg_panel"], P["border"], P["text_main"], (font_family, 9)),
+            "Ghost.TButton":   (P["bg_panel"], "#E2E8F0", P["text_main"], (font_family, 9)),
             "Danger.TButton":  (P["danger"], P["danger_hover"], "#FFFFFF", (font_family, 9, "bold")),
-            "SoftRed.TButton": ("#3B181E", "#4C1D24", "#FCA5A5", (font_family, 9)),
+            "SoftRed.TButton": (P["danger_soft"], "#FECACA", P["danger"], (font_family, 9, "bold")),
+            "ModeActive.TButton": (P["blue"], P["blue_hover"], "#FFFFFF", (font_family, 10, "bold")),
+            "ModeIdle.TButton": (P["bg_panel"], "#E2E8F0", P["text_main"], (font_family, 10)),
         }
         for s_name, (bg_col, active_col, fg_col, fnt) in btn_specs.items():
             style.configure(
                 s_name, background=bg_col, foreground=fg_col, font=fnt,
-                padding=(11, 6), borderwidth=1, bordercolor=P["border"],
-                focuscolor=P["cyan"], relief="flat"
+                padding=(11, 7), borderwidth=1, bordercolor=P["border"],
+                focuscolor=P["blue"], relief="flat"
             )
             style.map(
                 s_name,
-                background=[("active", active_col), ("disabled", "#1E293B")],
-                foreground=[("disabled", "#64748B")],
-                bordercolor=[("focus", P["cyan"])],
-                lightcolor=[("focus", P["cyan"])],
-                darkcolor=[("focus", P["cyan"])],
+                background=[("active", active_col), ("disabled", "#E2E8F0")],
+                foreground=[("disabled", "#94A3B8")],
+                bordercolor=[("focus", P["blue"])],
+                lightcolor=[("focus", P["blue"])],
+                darkcolor=[("focus", P["blue"])],
             )
 
     def _create_section_card(self, parent, title_text, accent_color=None, badge_text=None):
@@ -4192,10 +4447,53 @@ class PerVideoIDTrackerApp:
         tail = avail - head - 3
         return f"{prefix} {path_str[:head]}...{path_str[-tail:]}"
 
+    def _build_menubar(self):
+        self.menubar = tk.Menu(self.root, tearoff=0)
+
+        m_file = tk.Menu(self.menubar, tearoff=0)
+        m_file.add_command(label=self.tr("btn_add_folder"), command=self.browse_folder)
+        m_file.add_command(label=self.tr("btn_add_vid"), command=self.browse_videos)
+        m_file.add_command(label=self.tr("menu_add_url"), command=self.add_url_or_teams_dialog)
+        m_file.add_separator()
+        m_file.add_command(label=self.tr("btn_change_dir"), command=self.choose_output_folder)
+        m_file.add_command(label=self.tr("btn_open_dir"), command=self.open_results_folder)
+        m_file.add_separator()
+        m_file.add_command(label=self.tr("btn_load_prof"), command=self.load_calibration_json)
+        m_file.add_command(label=self.tr("btn_save_prof"), command=self.save_calibration_json)
+        m_file.add_separator()
+        m_file.add_command(label=self.tr("menu_exit"), command=self.root.quit)
+        self.menubar.add_cascade(label=self.tr("menu_file"), menu=m_file)
+
+        m_set = tk.Menu(self.menubar, tearoff=0)
+        m_set.add_command(label=self.tr("menu_adv_settings"), command=self.open_advanced_settings_dialog)
+        m_set.add_separator()
+        m_set.add_checkbutton(label=self.tr("chk_auto_calib"), variable=self.var_auto_calib)
+        m_set.add_checkbutton(label=self.tr("chk_per_video_calib"), variable=self.var_per_video_calib)
+        m_set.add_checkbutton(label=self.tr("chk_rev"), variable=self.var_enable_review)
+        self.menubar.add_cascade(label=self.tr("menu_settings"), menu=m_set)
+
+        m_tools = tk.Menu(self.menubar, tearoff=0)
+        m_tools.add_command(label=self.tr("btn_train_ai"), command=self.train_ai_pose_from_gui)
+        self.menubar.add_cascade(label=self.tr("menu_tools"), menu=m_tools)
+
+        m_lang = tk.Menu(self.menubar, tearoff=0)
+        m_lang.add_command(
+            label="Magyar (HU)",
+            command=lambda: self.toggle_language() if self.lang != "hu" else None,
+        )
+        m_lang.add_command(
+            label="English (EN)",
+            command=lambda: self.toggle_language() if self.lang != "en" else None,
+        )
+        self.menubar.add_cascade(label=self.tr("menu_lang"), menu=m_lang)
+
+        self.root.config(menu=self.menubar)
+
     def _build_ui(self):
         P = self.PALETTE
+        self._build_menubar()
 
-        # ── 1. TOP HEADER BAR ───────────────────────────────────────────────
+        # ── 1. TOP CLINICAL INSTRUMENT HEADER ────────────────────────────────
         self.header_frame = tk.Frame(
             self.root, bg=P["bg_card"], padx=18, pady=10,
             highlightthickness=1, highlightbackground=P["border"]
@@ -4230,12 +4528,12 @@ class PerVideoIDTrackerApp:
         title_line.pack(anchor="w", fill="x")
 
         tk.Label(
-            title_line, text="MOUSEANALYZER PRO", bg=P["bg_card"], fg=P["text_main"],
+            title_line, text="MOUSEANALYZER PRO", bg=P["bg_card"], fg=P["blue"],
             font=(self.ui_font, 13, "bold")
         ).pack(side="left", padx=(0, 8))
 
         tk.Label(
-            title_line, text=f"v{APP_VERSION}", bg=P["bg_panel"], fg=P["cyan"],
+            title_line, text=f"v{APP_VERSION}", bg=P["blue_soft"], fg=P["blue"],
             font=(self.mono_font, 8, "bold"), padx=6, pady=1
         ).pack(side="left", padx=(0, 10))
 
@@ -4259,19 +4557,19 @@ class PerVideoIDTrackerApp:
         self.kpi_strip = tk.Frame(self.root, bg=P["bg_main"], padx=16, pady=8)
         self.kpi_strip.pack(side="top", fill="x")
 
-        engine_tag = "YOLO + 9-Point Articulated Rodent Skeleton" if self.hybrid_locator.yolo_model is not None else "Adaptive Rodent Geometry + Optical Flow"
+        engine_tag = "YOLO + 9-Point Rodent Skeleton" if self.hybrid_locator.yolo_model is not None else "Adaptive Rodent Geometry + Optical Flow"
         self.kpi_vars = {
             "videos": tk.StringVar(value="0"),
             "calib": tk.StringVar(value="-"),
             "engine": tk.StringVar(value=engine_tag),
-            "dlc": tk.StringVar(value="SuperAnimal NN" if self.dlc_addon.dlc_available else "Biomechanical Slip Vector")
+            "dlc": tk.StringVar(value="GPU Ready" if self.gpu_available else "CPU Mode")
         }
 
         self.kpi_title_labels = {}
         self.kpi_card_wraps = []
         kpi_defs = [
             ("videos", "kpi_videos", self.kpi_vars["videos"], P["text_main"]),
-            ("calib", "kpi_calib", self.kpi_vars["calib"], P["cyan"]),
+            ("calib", "kpi_calib", self.kpi_vars["calib"], P["blue"]),
             ("engine", "kpi_engine", self.kpi_vars["engine"], P["emerald"]),
             ("dlc", "kpi_dlc", self.kpi_vars["dlc"], P["teal"]),
         ]
@@ -4295,7 +4593,7 @@ class PerVideoIDTrackerApp:
 
         self._apply_kpi_layout("4col")
 
-        # ── 4. STATUS, PROGRESS & DIAGNOSTIC LOG (Packed side="bottom" first so it never clips!) ──
+        # ── 4. STATUS, PROGRESS & DIAGNOSTIC LOG (Packed side="bottom" first) ─
         self.bottom_frame = tk.Frame(self.root, bg=P["bg_main"], padx=16, pady=0)
         self.bottom_frame.pack(side="bottom", fill="x", pady=(0, 12))
 
@@ -4326,8 +4624,8 @@ class PerVideoIDTrackerApp:
 
         self.log_area = scrolledtext.ScrolledText(
             log_border, wrap=tk.WORD, font=(self.mono_font, 9),
-            height=4, state="disabled", bg="#080C14", fg="#E2E8F0",
-            insertbackground=P["cyan"], relief="flat", borderwidth=0, padx=8, pady=6
+            height=4, state="disabled", bg="#F8FAFC", fg=P["text_main"],
+            insertbackground=P["blue"], relief="flat", borderwidth=0, padx=8, pady=6
         )
         self.log_area.pack(fill="both", expand=True)
 
@@ -4344,11 +4642,13 @@ class PerVideoIDTrackerApp:
         self.toolbar = tk.Frame(self.list_card, bg=P["bg_card"])
         self.toolbar.pack(fill="x", pady=(0, 8))
 
+        self.btn_add_folder = ttk.Button(
+            self.toolbar, text=self.tr("btn_add_folder"), command=self.browse_folder, style="Primary.TButton"
+        )
+        ToolTip(self.btn_add_folder, lambda: self.tr("tt_add_folder"))
+
         self.btn_add_vid = ttk.Button(
             self.toolbar, text=self.tr("btn_add_vid"), command=self.browse_videos, style="Teal.TButton"
-        )
-        self.btn_add_url = ttk.Button(
-            self.toolbar, text="🌐 URL / Teams", command=self.add_url_or_teams_dialog, style="Primary.TButton"
         )
         ToolTip(self.btn_add_vid, lambda: self.tr("tt_add_vid"))
 
@@ -4398,28 +4698,28 @@ class PerVideoIDTrackerApp:
         self.tree.bind("<F2>", self.edit_animal_id)
         self.tree.bind("<Configure>", self._on_tree_configure)
 
-        # RIGHT PANEL: PARAMETERS & EXECUTION DOCK
+        # RIGHT PANEL: STREAMLINED 3-MODE SELECTOR & EXECUTION DOCK
         self.ctrl_outer, self.control_card, self.lbl_sec2, self.badge_sec2 = self._create_section_card(
-            self.center_workspace, self.tr("sec2_title"), P["emerald"], self.tr("badge_controls")
+            self.center_workspace, self.tr("sec2_title"), P["blue"], self.tr("badge_mode")
         )
         self.ctrl_outer.pack_propagate(False)
 
-        # Pinned Execution Dock at the bottom of control_card so Start/Stop buttons NEVER get clipped
+        # Pinned Execution Dock at the bottom of control_card
         exec_dock = tk.Frame(self.control_card, bg=P["bg_card"])
-        exec_dock.pack(side="bottom", fill="x", pady=(4, 0))
+        exec_dock.pack(side="bottom", fill="x", pady=(6, 0))
 
-        tk.Frame(exec_dock, bg=P["border"], height=1).pack(fill="x", pady=(0, 6))
+        tk.Frame(exec_dock, bg=P["border"], height=1).pack(fill="x", pady=(0, 8))
 
         self.lbl_sub_exec = tk.Label(
             exec_dock, text=self.tr("sub_exec"), bg=P["bg_card"], fg=P["text_muted"],
             font=(self.ui_font, 8, "bold")
         )
-        self.lbl_sub_exec.pack(anchor="w", pady=(0, 4))
+        self.lbl_sub_exec.pack(anchor="w", pady=(0, 5))
 
         self.btn_start = ttk.Button(
             exec_dock, text=self.tr("btn_start"), command=self.start_workflow, style="Emerald.TButton"
         )
-        self.btn_start.pack(fill="x", pady=(0, 5))
+        self.btn_start.pack(fill="x", pady=(0, 6))
         ToolTip(self.btn_start, lambda: self.tr("tt_start"))
 
         exec_sub_row = tk.Frame(exec_dock, bg=P["bg_card"])
@@ -4437,196 +4737,63 @@ class PerVideoIDTrackerApp:
         self.btn_stop.pack(side="right")
         ToolTip(self.btn_stop, lambda: self.tr("tt_stop"))
 
-        # Scrollable upper parameters area inside control_card (adapts seamlessly to any height/mode)
-        ctrl_scroll_wrap = tk.Frame(self.control_card, bg=P["bg_card"])
-        ctrl_scroll_wrap.pack(side="top", fill="both", expand=True)
+        # Upper section: strictly 3 clinical mode buttons + active mode summary
+        self.ctrl_inner = tk.Frame(self.control_card, bg=P["bg_card"])
+        self.ctrl_inner.pack(side="top", fill="both", expand=True)
 
-        self.ctrl_canvas = tk.Canvas(
-            ctrl_scroll_wrap, bg=P["bg_card"], bd=0, highlightthickness=0, yscrollincrement=16
-        )
-        self.ctrl_vscroll = ttk.Scrollbar(ctrl_scroll_wrap, orient="vertical", command=self.ctrl_canvas.yview)
-        self.ctrl_canvas.configure(yscrollcommand=self.ctrl_vscroll.set)
-        self.ctrl_canvas.pack(side="left", fill="both", expand=True)
-
-        self.ctrl_inner = tk.Frame(self.ctrl_canvas, bg=P["bg_card"])
-        self._ctrl_canvas_win = self.ctrl_canvas.create_window((0, 0), window=self.ctrl_inner, anchor="nw")
-
-        def _sync_ctrl_scroll(event=None):
-            if not self.ctrl_canvas.winfo_exists():
-                return
-            cw = max(180, self.ctrl_canvas.winfo_width())
-            ch = max(80, self.ctrl_canvas.winfo_height())
-            self.ctrl_canvas.itemconfigure(self._ctrl_canvas_win, width=cw)
-            req_h = self.ctrl_inner.winfo_reqheight()
-            self.ctrl_canvas.configure(scrollregion=(0, 0, cw, max(ch, req_h)))
-            if req_h > ch + 4:
-                if not self.ctrl_vscroll.winfo_ismapped():
-                    self.ctrl_vscroll.pack(side="right", fill="y", padx=(4, 0))
-            else:
-                if self.ctrl_vscroll.winfo_ismapped():
-                    self.ctrl_vscroll.pack_forget()
-            self._update_ctrl_internal_responsiveness(cw)
-
-        self.ctrl_canvas.bind("<Configure>", _sync_ctrl_scroll)
-        self.ctrl_inner.bind("<Configure>", _sync_ctrl_scroll)
-
-        self.lbl_sub_calib = tk.Label(
-            self.ctrl_inner, text=self.tr("sub_calib"), bg=P["bg_card"], fg=P["text_muted"],
+        self.lbl_sub_mode = tk.Label(
+            self.ctrl_inner, text=self.tr("sub_mode_select"), bg=P["bg_card"], fg=P["text_muted"],
             font=(self.ui_font, 8, "bold")
         )
-        self.lbl_sub_calib.pack(anchor="w", pady=(0, 4))
+        self.lbl_sub_mode.pack(anchor="w", pady=(2, 8))
 
-        chk_group = tk.Frame(self.ctrl_inner, bg=P["bg_card"])
-        chk_group.pack(fill="x", pady=(0, 6))
-
-        self.chk_auto_calib = ttk.Checkbutton(
-            chk_group, text=self.tr("chk_auto_calib"), variable=self.var_auto_calib, style="Dark.TCheckbutton"
+        self.btn_mode_fixed = ttk.Button(
+            self.ctrl_inner, text=self.tr("mode_fixed_btn"),
+            command=lambda: self.set_analysis_mode("fixed"), style="ModeActive.TButton"
         )
-        self.chk_auto_calib.pack(anchor="w", fill="x", pady=1)
-        ToolTip(self.chk_auto_calib, lambda: self.tr("tt_auto_calib"))
+        self.btn_mode_fixed.pack(fill="x", pady=(0, 7))
+        ToolTip(self.btn_mode_fixed, lambda: self.tr("mode_fixed_desc"))
 
-        self.chk_per_video_calib = ttk.Checkbutton(
-            chk_group, text=self.tr("chk_per_video_calib"), variable=self.var_per_video_calib, style="Dark.TCheckbutton"
+        self.btn_mode_moving = ttk.Button(
+            self.ctrl_inner, text=self.tr("mode_moving_btn"),
+            command=lambda: self.set_analysis_mode("moving"), style="ModeIdle.TButton"
         )
-        self.chk_per_video_calib.pack(anchor="w", fill="x", pady=1)
-        ToolTip(self.chk_per_video_calib, lambda: self.tr("tt_per_video_calib"))
+        self.btn_mode_moving.pack(fill="x", pady=(0, 7))
+        ToolTip(self.btn_mode_moving, lambda: self.tr("tt_moving_cam"))
 
-        self.chk_moving_cam = ttk.Checkbutton(
-            chk_group, text=self.tr("chk_moving_cam"), variable=self.var_moving_camera, style="Dark.TCheckbutton"
+        self.btn_mode_hotpad = ttk.Button(
+            self.ctrl_inner, text=self.tr("mode_hotpad_btn"),
+            command=lambda: self.set_analysis_mode("hotpad"), style="ModeIdle.TButton"
         )
-        self.chk_moving_cam.pack(anchor="w", fill="x", pady=1)
-        ToolTip(self.chk_moving_cam, lambda: self.tr("tt_moving_cam"))
+        self.btn_mode_hotpad.pack(fill="x", pady=(0, 10))
+        ToolTip(self.btn_mode_hotpad, lambda: self.tr("tt_hotpad_mode"))
 
-        self.chk_hotpad_mode = ttk.Checkbutton(
-            chk_group, text=self.tr("chk_hotpad_mode"), variable=self.var_hotpad_mode, style="Dark.TCheckbutton"
-        )
-        self.chk_hotpad_mode.pack(anchor="w", fill="x", pady=1)
-        ToolTip(self.chk_hotpad_mode, lambda: self.tr("tt_hotpad_mode"))
-
-        self.chk_yolo_fusion = ttk.Checkbutton(
-            chk_group, text=self.tr("chk_yolo_fusion"), variable=self.var_yolo_fusion, style="Dark.TCheckbutton"
-        )
-        self.chk_yolo_fusion.pack(anchor="w", fill="x", pady=1)
-        ToolTip(self.chk_yolo_fusion, lambda: self.tr("tt_yolo"))
-
-        self.chk_lock_lr = ttk.Checkbutton(
-            chk_group, text=self.tr("chk_lock_lr"), variable=self.var_lock_lr_direction, style="Dark.TCheckbutton"
-        )
-        self.chk_lock_lr.pack(anchor="w", fill="x", pady=1)
-        ToolTip(self.chk_lock_lr, lambda: self.tr("tt_lock_lr"))
-
-        self.chk_bidirectional = ttk.Checkbutton(
-            chk_group, text=self.tr("chk_bidirectional"), variable=self.var_bidirectional, style="Dark.TCheckbutton"
-        )
-        self.chk_bidirectional.pack(anchor="w", fill="x", pady=1)
-        ToolTip(self.chk_bidirectional, lambda: self.tr("tt_bidirectional"))
-
-        self.chk_rev = ttk.Checkbutton(
-            chk_group, text=self.tr("chk_rev"), variable=self.var_enable_review, style="Dark.TCheckbutton"
-        )
-        self.chk_rev.pack(anchor="w", fill="x", pady=1)
-        ToolTip(self.chk_rev, lambda: self.tr("tt_rev"))
-
-        tk.Frame(self.ctrl_inner, bg=P["border"], height=1).pack(fill="x", pady=(4, 6))
-
-        self.lbl_sub_params = tk.Label(
-            self.ctrl_inner, text=self.tr("sub_params"), bg=P["bg_card"], fg=P["text_muted"],
-            font=(self.ui_font, 8, "bold")
-        )
-        self.lbl_sub_params.pack(anchor="w", pady=(0, 4))
-
-        self.param_grid = tk.Frame(
+        mode_info_box = tk.Frame(
             self.ctrl_inner, bg=P["bg_panel"], padx=10, pady=8,
             highlightthickness=1, highlightbackground=P["border"]
         )
-        self.param_grid.pack(fill="x", pady=(0, 8))
+        mode_info_box.pack(fill="x", pady=(2, 4))
 
-        self.lbl_gatecm = tk.Label(
-            self.param_grid, text=self.tr("lbl_gatecm"), bg=P["bg_panel"], fg=P["text_main"], font=(self.ui_font, 9)
+        self.lbl_mode_desc = tk.Label(
+            mode_info_box, text=self.tr("mode_fixed_desc"),
+            bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8),
+            anchor="w", justify="left", wraplength=320
         )
-        self.spin_gate_cm = tk.Spinbox(
-            self.param_grid, from_=5.0, to=500.0, increment=1.0, textvariable=self.var_gate_cm, width=6,
-            font=(self.mono_font, 9, "bold"), bg=P["bg_main"], fg=P["text_main"],
-            insertbackground=P["text_main"], buttonbackground=P["border"], relief="flat",
-            highlightthickness=1, highlightbackground=P["border"]
-        )
-        ToolTip(self.spin_gate_cm, lambda: self.tr("tt_gatecm"))
+        self.lbl_mode_desc.pack(fill="x")
 
-        self.lbl_cooldown_main = tk.Label(
-            self.param_grid, text=self.tr("lbl_cooldown"), bg=P["bg_panel"], fg=P["text_main"], font=(self.ui_font, 9)
-        )
-        self.spin_cooldown_main = tk.Spinbox(
-            self.param_grid, from_=0.10, to=5.0, increment=0.05, textvariable=self.var_cooldown, width=6,
-            font=(self.mono_font, 9, "bold"), bg=P["bg_main"], fg=P["cyan"],
-            insertbackground=P["text_main"], buttonbackground=P["border"], relief="flat",
-            highlightthickness=1, highlightbackground=P["border"]
-        )
-        ToolTip(self.spin_cooldown_main, lambda: self.tr("tt_cooldown"))
+        def _on_ctrl_inner_cfg(event=None):
+            if self.ctrl_inner.winfo_exists():
+                self._update_ctrl_internal_responsiveness(max(200, self.ctrl_inner.winfo_width()))
 
-        self.lbl_mindist_main = tk.Label(
-            self.param_grid, text=self.tr("lbl_mindist"), bg=P["bg_panel"], fg=P["text_main"], font=(self.ui_font, 9)
-        )
-        self.spin_mindist_main = tk.Spinbox(
-            self.param_grid, from_=0, to=200, increment=5, textvariable=self.var_min_dist, width=6,
-            font=(self.mono_font, 9, "bold"), bg=P["bg_main"], fg=P["text_main"],
-            insertbackground=P["text_main"], buttonbackground=P["border"], relief="flat",
-            highlightthickness=1, highlightbackground=P["border"]
-        )
-        ToolTip(self.spin_mindist_main, lambda: self.tr("tt_mindist"))
-
-        self.lbl_threads_main = tk.Label(
-            self.param_grid, text=self.tr("lbl_threads"), bg=P["bg_panel"], fg=P["text_main"], font=(self.ui_font, 9)
-        )
-        self.spin_threads_main = tk.Spinbox(
-            self.param_grid, from_=1, to=16, increment=1, textvariable=self.var_threads, width=6,
-            font=(self.mono_font, 9, "bold"), bg=P["bg_main"], fg=P["text_main"],
-            insertbackground=P["text_main"], buttonbackground=P["border"], relief="flat",
-            highlightthickness=1, highlightbackground=P["border"]
-        )
-        ToolTip(self.spin_threads_main, lambda: self.tr("tt_threads"))
-
-        self._apply_param_grid_layout("2col")
-
-        prof_row1 = tk.Frame(self.ctrl_inner, bg=P["bg_card"])
-        prof_row1.pack(fill="x", pady=(0, 4))
-        prof_row1.grid_columnconfigure(0, weight=1, uniform="prof1")
-        prof_row1.grid_columnconfigure(1, weight=1, uniform="prof1")
-
-        self.btn_load_prof_main = ttk.Button(
-            prof_row1, text=self.tr("btn_load_prof"), command=self.load_calibration_json, style="Ghost.TButton"
-        )
-        self.btn_load_prof_main.grid(row=0, column=0, sticky="ew", padx=(0, 3))
-        ToolTip(self.btn_load_prof_main, lambda: self.tr("tt_load_prof"))
-
-        self.btn_save_prof_main = ttk.Button(
-            prof_row1, text=self.tr("btn_save_prof"), command=self.save_calibration_json, style="Ghost.TButton"
-        )
-        self.btn_save_prof_main.grid(row=0, column=1, sticky="ew", padx=(3, 0))
-        ToolTip(self.btn_save_prof_main, lambda: self.tr("tt_save_prof"))
-
-        prof_row2 = tk.Frame(self.ctrl_inner, bg=P["bg_card"])
-        prof_row2.pack(fill="x", pady=(0, 4))
-        prof_row2.grid_columnconfigure(0, weight=1, uniform="prof2")
-        prof_row2.grid_columnconfigure(1, weight=1, uniform="prof2")
-
-        self.btn_train_ai = ttk.Button(
-            prof_row2, text=self.tr("btn_train_ai"), command=self.train_ai_pose_from_gui, style="Primary.TButton"
-        )
-        self.btn_train_ai.grid(row=0, column=0, sticky="ew", padx=(0, 3))
-        ToolTip(self.btn_train_ai, lambda: self.tr("tt_train_ai"))
-
-        self.btn_settings = ttk.Button(
-            prof_row2, text=self.tr("btn_settings"), command=self.open_advanced_settings_dialog, style="Ghost.TButton"
-        )
-        self.btn_settings.grid(row=0, column=1, sticky="ew", padx=(3, 0))
-        ToolTip(self.btn_settings, lambda: self.tr("tt_settings"))
+        self.ctrl_inner.bind("<Configure>", _on_ctrl_inner_cfg)
+        self._sync_mode_buttons()
 
         # Initial workspace layout & responsive event binding
         self._apply_workspace_layout("split", 1260)
         self.root.bind("<Configure>", self._on_root_configure)
 
         self.log(
-            f"[{APP_NAME} v{APP_VERSION}] Ready. Continuous 100% movement capture, bidirectional crossing analysis, and non-blocking preview active."
+            f"[{APP_NAME} v{APP_VERSION}] Ready. Clinical 3-mode workstation initialized."
         )
 
     def _apply_kpi_layout(self, mode):
@@ -4656,13 +4823,13 @@ class PerVideoIDTrackerApp:
         if self._toolbar_mode == mode:
             return
         self._toolbar_mode = mode
-        for b in (self.btn_add_url, self.btn_add_vid, self.btn_edit_id, self.btn_remove_vid, self.btn_clear_vid):
+        for b in (self.btn_add_folder, self.btn_add_vid, self.btn_edit_id, self.btn_remove_vid, self.btn_clear_vid):
             b.grid_forget()
 
         if mode == "1row":
             for c in range(6):
                 self.toolbar.grid_columnconfigure(c, weight=1 if c == 4 else 0, uniform="")
-            self.btn_add_url.grid(row=0, column=0, sticky="w", padx=(0, 6), pady=0)
+            self.btn_add_folder.grid(row=0, column=0, sticky="w", padx=(0, 6), pady=0)
             self.btn_add_vid.grid(row=0, column=1, sticky="w", padx=(0, 6), pady=0)
             self.btn_edit_id.grid(row=0, column=2, sticky="w", padx=(0, 6), pady=0)
             self.btn_remove_vid.grid(row=0, column=3, sticky="w", padx=(0, 6), pady=0)
@@ -4672,7 +4839,7 @@ class PerVideoIDTrackerApp:
                 self.toolbar.grid_columnconfigure(c, weight=1, uniform="tb_col")
             for c in range(3, 6):
                 self.toolbar.grid_columnconfigure(c, weight=0, uniform="")
-            self.btn_add_url.grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 4))
+            self.btn_add_folder.grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 4))
             self.btn_add_vid.grid(row=0, column=1, sticky="ew", padx=2, pady=(0, 4))
             self.btn_edit_id.grid(row=0, column=2, sticky="ew", padx=(4, 0), pady=(0, 4))
             self.btn_remove_vid.grid(row=1, column=0, columnspan=2, sticky="ew", padx=(0, 4), pady=0)
@@ -4682,42 +4849,6 @@ class PerVideoIDTrackerApp:
         if self._param_grid_mode == mode:
             return
         self._param_grid_mode = mode
-        for w in (
-            self.lbl_gatecm, self.spin_gate_cm,
-            self.lbl_cooldown_main, self.spin_cooldown_main,
-            self.lbl_mindist_main, self.spin_mindist_main,
-            self.lbl_threads_main, self.spin_threads_main,
-        ):
-            w.grid_forget()
-
-        if mode == "2col":
-            self.param_grid.grid_columnconfigure(0, weight=1)
-            self.param_grid.grid_columnconfigure(1, weight=0)
-            self.param_grid.grid_columnconfigure(2, weight=1)
-            self.param_grid.grid_columnconfigure(3, weight=0)
-            self.lbl_gatecm.grid(row=0, column=0, sticky="w", pady=(0, 6))
-            self.spin_gate_cm.grid(row=0, column=1, sticky="e", padx=(4, 12), pady=(0, 6))
-            self.lbl_cooldown_main.grid(row=0, column=2, sticky="w", pady=(0, 6))
-            self.spin_cooldown_main.grid(row=0, column=3, sticky="e", padx=(4, 0), pady=(0, 6))
-            self.lbl_mindist_main.grid(row=1, column=0, sticky="w")
-            self.spin_mindist_main.grid(row=1, column=1, sticky="e", padx=(4, 12))
-            self.lbl_threads_main.grid(row=1, column=2, sticky="w")
-            self.spin_threads_main.grid(row=1, column=3, sticky="e", padx=(4, 0))
-        else:
-            self.param_grid.grid_columnconfigure(0, weight=1)
-            self.param_grid.grid_columnconfigure(1, weight=0)
-            self.param_grid.grid_columnconfigure(2, weight=0)
-            self.param_grid.grid_columnconfigure(3, weight=0)
-            pairs = [
-                (self.lbl_gatecm, self.spin_gate_cm),
-                (self.lbl_cooldown_main, self.spin_cooldown_main),
-                (self.lbl_mindist_main, self.spin_mindist_main),
-                (self.lbl_threads_main, self.spin_threads_main),
-            ]
-            for idx, (lbl_w, sp_w) in enumerate(pairs):
-                pad_b = (0, 4) if idx < 3 else (0, 0)
-                lbl_w.grid(row=idx, column=0, sticky="w", pady=pad_b)
-                sp_w.grid(row=idx, column=1, sticky="e", padx=(8, 0), pady=pad_b)
 
     def _update_ctrl_internal_responsiveness(self, ctrl_inner_w):
         if self._param_grid_mode == "2col" and ctrl_inner_w < 335:
@@ -4728,8 +4859,9 @@ class PerVideoIDTrackerApp:
         wrap_px = max(180, ctrl_inner_w - 28)
         if abs(wrap_px - self._last_ctrl_wrap) >= 10:
             self._last_ctrl_wrap = wrap_px
-            style = ttk.Style()
-            style.configure("Dark.TCheckbutton", wraplength=wrap_px)
+            lbl_desc = getattr(self, "lbl_mode_desc", None)
+            if lbl_desc is not None and lbl_desc.winfo_exists():
+                lbl_desc.config(wraplength=wrap_px)
 
     def _apply_workspace_layout(self, mode, win_w):
         ctrl_w = min(435, max(350, int(win_w * 0.36)))
@@ -4850,8 +4982,8 @@ class PerVideoIDTrackerApp:
         P = self.PALETTE
         win = tk.Toplevel(self.root)
         win.title(self.tr("settings_title"))
-        win.geometry("680x480")
-        win.minsize(500, 420)
+        win.geometry("700x580")
+        win.minsize(520, 460)
         win.configure(bg=P["bg_card"])
         win.resizable(True, True)
         win.transient(self.root)
@@ -4877,9 +5009,9 @@ class PerVideoIDTrackerApp:
         chk_panel.pack(side="top", fill="x", pady=(0, 12))
 
         for tr_key, var in [
+            ("chk_auto_calib", self.var_auto_calib),
             ("chk_per_video_calib", self.var_per_video_calib),
-            ("chk_moving_cam", self.var_moving_camera),
-            ("chk_hotpad_mode", self.var_hotpad_mode),
+            ("chk_rev", self.var_enable_review),
             ("chk_hotpad_dlc", self.var_hotpad_use_dlc),
             ("chk_hotpad_audit", self.var_hotpad_audit_video),
             ("chk_yolo_fusion", self.var_yolo_fusion),
@@ -4894,25 +5026,25 @@ class PerVideoIDTrackerApp:
         ]:
             cb = tk.Checkbutton(
                 chk_panel, text=self.tr(tr_key), variable=var,
-                bg=P["bg_panel"], fg=P["text_main"], selectcolor=P["bg_main"],
-                activebackground=P["bg_panel"], activeforeground=P["cyan"],
+                bg=P["bg_panel"], fg=P["text_main"], selectcolor=P["bg_card"],
+                activebackground=P["bg_panel"], activeforeground=P["blue"],
                 font=(self.ui_font, 9), anchor="w"
             )
-            cb.pack(fill="x", pady=2)
+            cb.pack(fill="x", pady=1)
 
-        num_panel = tk.Frame(container, bg=P["bg_main"], padx=14, pady=10, highlightthickness=1, highlightbackground=P["border"])
+        num_panel = tk.Frame(container, bg=P["bg_panel"], padx=14, pady=10, highlightthickness=1, highlightbackground=P["border"])
         num_panel.pack(side="top", fill="x", pady=(0, 6))
         for c in range(3):
             num_panel.grid_columnconfigure(c, weight=1, uniform="adv_num")
 
         def add_spin_item_grid(parent, r, c, tr_key, var, from_, to_, inc, width=6):
-            box = tk.Frame(parent, bg=P["bg_main"])
+            box = tk.Frame(parent, bg=P["bg_panel"])
             box.grid(row=r, column=c, sticky="ew", padx=(0, 10), pady=4)
-            tk.Label(box, text=self.tr(tr_key), bg=P["bg_main"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")).pack(anchor="w")
+            tk.Label(box, text=self.tr(tr_key), bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")).pack(anchor="w")
             sp = tk.Spinbox(
                 box, from_=from_, to=to_, increment=inc, textvariable=var, width=width,
-                font=(self.mono_font, 9, "bold"), bg=P["bg_panel"], fg=P["text_main"],
-                insertbackground=P["text_main"], buttonbackground=P["border"], relief="flat"
+                font=(self.mono_font, 9, "bold"), bg=P["bg_card"], fg=P["text_main"],
+                insertbackground=P["text_main"], buttonbackground="#E2E8F0", relief="solid", bd=1
             )
             sp.pack(anchor="w", pady=(2, 0))
 
@@ -4922,10 +5054,11 @@ class PerVideoIDTrackerApp:
         add_spin_item_grid(num_panel, 1, 0, "lbl_cooldown", self.var_cooldown, 0.05, 5.0, 0.05, width=6)
         add_spin_item_grid(num_panel, 1, 1, "lbl_mindist", self.var_min_dist, 0, 200, 5, width=6)
         add_spin_item_grid(num_panel, 2, 0, "lbl_hotpad_cutoff", self.var_hotpad_cutoff, 5.0, 300.0, 5.0, width=6)
+        add_spin_item_grid(num_panel, 2, 1, "lbl_gatecm", self.var_gate_cm, 5.0, 500.0, 1.0, width=6)
 
-        dec_box = tk.Frame(num_panel, bg=P["bg_main"])
+        dec_box = tk.Frame(num_panel, bg=P["bg_panel"])
         dec_box.grid(row=1, column=2, sticky="ew", padx=(0, 10), pady=4)
-        tk.Label(dec_box, text=self.tr("lbl_dec"), bg=P["bg_main"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")).pack(anchor="w")
+        tk.Label(dec_box, text=self.tr("lbl_dec"), bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")).pack(anchor="w")
         combo_dec = ttk.Combobox(dec_box, textvariable=self.var_decimal, values=[". (OriginPro)", ", (HU Excel)"], width=13, state="readonly")
         combo_dec.pack(anchor="w", pady=(2, 0))
 
@@ -4936,8 +5069,9 @@ class PerVideoIDTrackerApp:
         self.lbl_output_dir.config(text=self._format_output_dir_text(max_path_chars))
         self.btn_change_dir.config(text=self.tr("btn_change_dir"))
         self.btn_open_dir.config(text=self.tr("btn_open_dir"))
-        self.btn_settings.config(text=self.tr("btn_settings"))
         self.btn_lang.config(text="EN" if self.lang == "en" else "HU")
+
+        self._build_menubar()
 
         for k_key, tr_key in [("videos", "kpi_videos"), ("calib", "kpi_calib"), ("engine", "kpi_engine"), ("dlc", "kpi_dlc")]:
             self.kpi_title_labels[k_key].config(text=self.tr(tr_key))
@@ -4945,6 +5079,8 @@ class PerVideoIDTrackerApp:
         self.lbl_sec1.config(text=self.tr("sec1_title"))
         if hasattr(self, "badge_sec1") and self.badge_sec1:
             self.badge_sec1.config(text=self.tr("badge_queue"))
+        if hasattr(self, "btn_add_folder"):
+            self.btn_add_folder.config(text=self.tr("btn_add_folder"))
         self.btn_add_vid.config(text=self.tr("btn_add_vid"))
         self.btn_edit_id.config(text=self.tr("btn_edit_id"))
         self.btn_remove_vid.config(text=self.tr("btn_remove_vid"))
@@ -4957,38 +5093,18 @@ class PerVideoIDTrackerApp:
 
         self.lbl_sec2.config(text=self.tr("sec2_title"))
         if hasattr(self, "badge_sec2") and self.badge_sec2:
-            self.badge_sec2.config(text=self.tr("badge_controls"))
-        if hasattr(self, "lbl_sub_calib"):
-            self.lbl_sub_calib.config(text=self.tr("sub_calib"))
-        if hasattr(self, "lbl_sub_params"):
-            self.lbl_sub_params.config(text=self.tr("sub_params"))
+            self.badge_sec2.config(text=self.tr("badge_mode"))
+        if hasattr(self, "lbl_sub_mode"):
+            self.lbl_sub_mode.config(text=self.tr("sub_mode_select"))
+        if hasattr(self, "btn_mode_fixed"):
+            self.btn_mode_fixed.config(text=self.tr("mode_fixed_btn"))
+        if hasattr(self, "btn_mode_moving"):
+            self.btn_mode_moving.config(text=self.tr("mode_moving_btn"))
+        if hasattr(self, "btn_mode_hotpad"):
+            self.btn_mode_hotpad.config(text=self.tr("mode_hotpad_btn"))
+        self._sync_mode_buttons()
         if hasattr(self, "lbl_sub_exec"):
             self.lbl_sub_exec.config(text=self.tr("sub_exec"))
-        self.chk_auto_calib.config(text=self.tr("chk_auto_calib"))
-        if hasattr(self, "chk_per_video_calib"):
-            self.chk_per_video_calib.config(text=self.tr("chk_per_video_calib"))
-        if hasattr(self, "chk_moving_cam"):
-            self.chk_moving_cam.config(text=self.tr("chk_moving_cam"))
-        if hasattr(self, "chk_hotpad_mode"):
-            self.chk_hotpad_mode.config(text=self.tr("chk_hotpad_mode"))
-        self.chk_yolo_fusion.config(text=self.tr("chk_yolo_fusion"))
-        if hasattr(self, "chk_lock_lr"):
-            self.chk_lock_lr.config(text=self.tr("chk_lock_lr"))
-        self.chk_bidirectional.config(text=self.tr("chk_bidirectional"))
-        self.chk_rev.config(text=self.tr("chk_rev"))
-        self.lbl_gatecm.config(text=self.tr("lbl_gatecm"))
-        if hasattr(self, "lbl_cooldown_main"):
-            self.lbl_cooldown_main.config(text=self.tr("lbl_cooldown"))
-        if hasattr(self, "lbl_mindist_main"):
-            self.lbl_mindist_main.config(text=self.tr("lbl_mindist"))
-        if hasattr(self, "lbl_threads_main"):
-            self.lbl_threads_main.config(text=self.tr("lbl_threads"))
-        if hasattr(self, "btn_load_prof_main"):
-            self.btn_load_prof_main.config(text=self.tr("btn_load_prof"))
-        if hasattr(self, "btn_save_prof_main"):
-            self.btn_save_prof_main.config(text=self.tr("btn_save_prof"))
-        if hasattr(self, "btn_train_ai"):
-            self.btn_train_ai.config(text=self.tr("btn_train_ai"))
 
         self.btn_start.config(text=self.tr("btn_start"))
         self.btn_quick_start.config(text=self.tr("btn_quick"))
@@ -5008,6 +5124,9 @@ class PerVideoIDTrackerApp:
             self.kpi_vars["engine"].set(
                 "Hotpad (DLC TopView)" if self.var_hotpad_use_dlc.get() else "Hotpad (OpenCV)"
             )
+        elif self.var_moving_camera.get():
+            self.kpi_vars["calib"].set("Mozgó kamera (.MTS)" if self.lang == "hu" else "Moving Camera (.MTS)")
+            self.kpi_vars["engine"].set("Panorama + Overhead Drift")
         else:
             if self.saved_geometry:
                 g = self.saved_geometry
@@ -5019,12 +5138,12 @@ class PerVideoIDTrackerApp:
             elif self.hybrid_locator.yolo_model is not None:
                 self.kpi_vars["engine"].set(f"YOLO AI ({self.hybrid_locator.device.upper()}) + OpenCV")
             else:
-                self.kpi_vars["engine"].set("9-Pt Skeleton + Elastic ROI")
+                self.kpi_vars["engine"].set("9-Pt Skeleton + Curved Fault")
 
         if self.gpu_available and self.var_use_gpu.get():
-            self.kpi_vars["dlc"].set(f"🟢 {self.gpu_device_name}")
+            self.kpi_vars["dlc"].set(f"Aktív: {self.gpu_device_name}" if self.lang == "hu" else f"Active: {self.gpu_device_name}")
         else:
-            self.kpi_vars["dlc"].set("⚪ CPU Mód (Inaktív)")
+            self.kpi_vars["dlc"].set("CPU mód" if self.lang == "hu" else "CPU Mode")
 
     _refresh_kpi_summary = _refresh_kpi_cards
 
@@ -5069,7 +5188,7 @@ class PerVideoIDTrackerApp:
         top_banner.pack(side="top", fill="x")
         tk.Label(
             top_banner,
-            text=f"🧠 {self.tr('train_preview_title')}",
+            text=self.tr("train_preview_title"),
             bg=P["bg_card"], fg=P["text_main"], font=(self.ui_font, 13, "bold"), anchor="w"
         ).pack(anchor="w", fill="x")
         lbl_banner_sub = tk.Label(
@@ -5177,8 +5296,8 @@ class PerVideoIDTrackerApp:
         annot_tools_row.pack(fill="x")
 
         lbl_annot_title = tk.Label(
-            annot_tools_row, text="🎯 " + self.tr("lbl_annot_tool_title"),
-            bg=P["bg_card"], fg=P["cyan"], font=(self.ui_font, 9, "bold")
+            annot_tools_row, text=self.tr("lbl_annot_tool_title"),
+            bg=P["bg_card"], fg=P["blue"], font=(self.ui_font, 9, "bold")
         )
 
         var_annot_tool = tk.StringVar(value="pan")
@@ -5205,9 +5324,9 @@ class PerVideoIDTrackerApp:
         tools_data = [
             ("pan", self.tr("tool_pan"), P["text_muted"]),
             ("fore_paw_pt", self.tr("tool_forepaw"), P["emerald"]),
-            ("hind_paw_pt", self.tr("tool_hindpaw"), "#C084FC"),
+            ("hind_paw_pt", self.tr("tool_hindpaw"), "#7E22CE"),
             ("nose_pt", self.tr("tool_nose"), P["danger"]),
-            ("tail_base", self.tr("tool_tail"), P["cyan"]),
+            ("tail_base", self.tr("tool_tail"), P["blue"]),
         ]
 
         tool_btn_list = []
@@ -6353,32 +6472,33 @@ class PerVideoIDTrackerApp:
         except (RuntimeError, tk.TclError) as e:
             logger.debug("increment_progress error: %s", e)
 
+    def _next_uid(self):
+        self._uid_counter += 1
+        return f"vid_{self._uid_counter}"
+
+    def browse_folder(self):
+        if self.is_running:
+            return
+        chosen = filedialog.askdirectory(title=self.tr("btn_add_folder"))
+        if not chosen:
+            return
+        files = discover_videos_in_folder(chosen)
+        if not files:
+            messagebox.showinfo(APP_NAME, f"Nem található videófájl ebben a mappában:\n{chosen}" if self.lang == "hu" else f"No video files found inside:\n{chosen}")
+            return
+        added = self._append_video_list(files, root_dir=chosen)
+        self.log(f"+ {added} videos loaded recursively from folder: {chosen} (Total: {len(self.video_data)})")
+        self.progress_lbl.config(text=self.tr("prog_idle", done=0, total=len(self.video_data)))
+
     def browse_videos(self):
         if self.is_running:
             return
         files = filedialog.askopenfilenames(
-            filetypes=[("Video files", "*.mp4 *.mov *.avi *.mkv *.mts *.m2ts *.MP4 *.MOV *.AVI *.MKV *.MTS *.M2TS"), ("All files", "*.*")]
+            filetypes=[("Video files", "*.mp4 *.mov *.avi *.mkv *.mts *.m2ts *.m4v *.MP4 *.MOV *.AVI *.MKV *.MTS *.M2TS *.M4V"), ("All files", "*.*")]
         )
         if not files:
             return
-
-        added = 0
-        existing_paths = {item["path"] for item in self.video_data}
-
-        for fpath in files:
-            if fpath in existing_paths:
-                continue
-            fname = os.path.basename(fpath)
-            digits = "".join(filter(str.isdigit, os.path.splitext(fname)[0]))
-            suggested_id = digits[-3:] if digits else "1"
-
-            uid = f"vid_{len(self.video_data)}_{abs(hash(fpath)) % 100000}"
-            item_dict = {"uid": uid, "path": fpath, "name": fname, "id": suggested_id}
-            self.video_data.append(item_dict)
-            self.tree.insert("", "end", iid=uid, values=(fname, suggested_id, self.tr("status_waiting"), fpath))
-            added += 1
-
-        self._refresh_kpi_cards()
+        added = self._append_video_list(files)
         self.log(f"+ {added} videos added. (Total: {len(self.video_data)})")
         self.progress_lbl.config(text=self.tr("prog_idle", done=0, total=len(self.video_data)))
 
@@ -6466,7 +6586,7 @@ class PerVideoIDTrackerApp:
                     if any(item["path"] == local_path for item in self.video_data):
                         return
                     fname = os.path.basename(local_path.split("?")[0]) or "Remote_Stream.mp4"
-                    uid = f"vid_{len(self.video_data)}_{abs(hash(local_path)) % 100000}"
+                    uid = self._next_uid()
                     self.video_data.append({"uid": uid, "path": local_path, "name": fname, "id": subj_id})
                     self.tree.insert("", "end", iid=uid, values=(fname, subj_id, self.tr("status_waiting"), local_path))
                     self._refresh_kpi_cards()
@@ -6485,15 +6605,26 @@ class PerVideoIDTrackerApp:
         ttk.Button(btn_bar, text=self.tr("btn_cancel"), command=dlg.destroy, style="Ghost.TButton").pack(side="right", padx=(6, 0))
         ttk.Button(btn_bar, text=self.tr("url_dlg_add_btn"), command=_submit_url, style="Emerald.TButton").pack(side="right")
 
-    def _append_video_list(self, files):
-        existing_paths = {item["path"] for item in self.video_data}
+    def _append_video_list(self, files, root_dir=None):
+        existing_paths = {os.path.normpath(item["path"]) for item in self.video_data}
         existing_ids = {item["id"] for item in self.video_data}
         cam_prefixes = ("IMG", "MVI", "DSC", "VID", "MOV", "VIDEO", "CLIP", "PXL", "GOPR", "DJI")
+        norm_root = os.path.abspath(root_dir) if root_dir else None
+
+        # Detect base-stem collisions across subfolders when loading recursively
+        stem_counts = {}
         for fpath in files:
-            if fpath in existing_paths:
+            raw_stem = os.path.splitext(os.path.basename(fpath))[0].strip().lower()
+            stem_counts[raw_stem] = stem_counts.get(raw_stem, 0) + 1
+
+        added = 0
+        for fpath in files:
+            norm_path = os.path.normpath(fpath)
+            if norm_path in existing_paths:
                 continue
+            existing_paths.add(norm_path)
             fname = os.path.basename(fpath)
-            stem = os.path.splitext(fname)[0].strip()
+            stem = unicodedata.normalize("NFC", os.path.splitext(fname)[0]).strip()
             clean_stem = "".join(c if (c.isalnum() or c in ("-", "_")) else "_" for c in stem).strip("_")
             upper_stem = clean_stem.upper()
             is_generic_cam = any(
@@ -6502,16 +6633,37 @@ class PerVideoIDTrackerApp:
             )
             digits = "".join(filter(str.isdigit, stem))
             if clean_stem and not is_generic_cam and len(clean_stem) <= 24:
-                suggested_id = clean_stem
+                base_id = clean_stem
             else:
-                suggested_id = digits[-3:] if digits else (clean_stem or str(len(self.video_data) + 1))
+                base_id = digits[-3:] if digits else (clean_stem or str(len(self.video_data) + 1))
+
+            suggested_id = base_id
+            raw_low = stem.lower()
+            need_sub_prefix = (stem_counts.get(raw_low, 0) > 1 or suggested_id in existing_ids)
+            if norm_root and need_sub_prefix:
+                rel_dir = os.path.relpath(os.path.dirname(os.path.abspath(fpath)), norm_root)
+                if rel_dir and rel_dir != ".":
+                    rel_ascii = unicodedata.normalize("NFKD", rel_dir).encode("ascii", "ignore").decode("ascii")
+                    sub_prefix = re.sub(r"[^A-Za-z0-9]+", "_", rel_ascii).strip("_")
+                    if sub_prefix:
+                        suggested_id = f"{sub_prefix}__{base_id}"
+
             if suggested_id in existing_ids and clean_stem and clean_stem not in existing_ids:
                 suggested_id = clean_stem
+            if suggested_id in existing_ids:
+                base_uniq = suggested_id
+                k_u = 2
+                while f"{base_uniq}_{k_u}" in existing_ids:
+                    k_u += 1
+                suggested_id = f"{base_uniq}_{k_u}"
+
             existing_ids.add(suggested_id)
-            uid = f"vid_{len(self.video_data)}_{abs(hash(fpath)) % 100000}"
+            uid = self._next_uid()
             self.video_data.append({"uid": uid, "path": fpath, "name": fname, "id": suggested_id})
             self.tree.insert("", "end", iid=uid, values=(fname, suggested_id, self.tr("status_waiting"), fpath))
+            added += 1
         self._refresh_kpi_cards()
+        return added
 
     def remove_selected_video(self):
         if self.is_running:
@@ -6740,20 +6892,15 @@ class PerVideoIDTrackerApp:
 
     def _set_queue_controls_state(self, state):
         for btn_attr in (
+            "btn_add_folder",
             "btn_add_vid",
-            "btn_add_url",
             "btn_edit_id",
             "btn_remove_vid",
             "btn_clear_vid",
-            "btn_load_prof_main",
-            "btn_save_prof_main",
-            "btn_train_ai",
             "btn_change_dir",
-            "btn_add",
-            "btn_teams_url",
-            "btn_remove",
-            "btn_clear",
-            "btn_load_prof",
+            "btn_mode_fixed",
+            "btn_mode_moving",
+            "btn_mode_hotpad",
         ):
             btn = getattr(self, btn_attr, None)
             if btn is not None:
@@ -6770,6 +6917,7 @@ class PerVideoIDTrackerApp:
         self.is_running = True
         self.completed_videos = 0
         self.pending_results.clear()
+        self._pending_overhead_results.clear()
         self.progress_bar["value"] = 0
         self.btn_start.config(state="disabled")
         self.btn_quick_start.config(state="disabled")
@@ -6786,6 +6934,7 @@ class PerVideoIDTrackerApp:
         self.is_running = True
         self.completed_videos = 0
         self.pending_results.clear()
+        self._pending_overhead_results.clear()
         self.progress_bar["value"] = 0
         self.btn_start.config(state="disabled")
         self.btn_quick_start.config(state="disabled")
@@ -6824,7 +6973,8 @@ class PerVideoIDTrackerApp:
                     "rx": calib["rx"], "ry": calib["ry"],
                     "rw": calib["rw"], "rh": calib["rh"],
                     "left_gate_x": calib["left_gate_x"],
-                    "right_gate_x": calib["right_gate_x"]
+                    "right_gate_x": calib["right_gate_x"],
+                    "fault_curve_3pt": calib.get("fault_curve_3pt", (0.0, 0.0, 0.0)),
                 }
                 self._cached_first_video_bg = (
                     first_video,
@@ -6875,23 +7025,37 @@ class PerVideoIDTrackerApp:
         base_gray = np.squeeze(base_gray).astype(np.uint8)
         rh, rw = base_gray.shape[:2]
 
+        fc_col = None
         if fault_y_local is None:
             fault_y_scalar = int(rh * 0.72)
         elif isinstance(fault_y_local, np.ndarray):
-            fault_y_scalar = int(np.median(fault_y_local))
+            fc_flat = np.asarray(fault_y_local, dtype=np.float32).reshape(-1)
+            fault_y_scalar = int(np.median(fc_flat)) if fc_flat.size > 0 else int(rh * 0.72)
+            if fc_flat.size >= rw:
+                fc_col = np.clip(np.round(fc_flat[:rw]), 5, rh - 1).astype(np.int32)
+            elif fc_flat.size > 0:
+                fc_col = np.clip(np.round(np.pad(fc_flat, (0, rw - fc_flat.size), mode="edge")), 5, rh - 1).astype(np.int32)
         else:
             fault_y_scalar = int(fault_y_local)
 
-        top_clear_y = max(5, fault_y_scalar - 20)
-        bottom_cutoff = min(rh, fault_y_scalar + 18)
+        if fc_col is not None:
+            rows_2d = np.arange(rh, dtype=np.int32)[:, None]
+            out_band = (rows_2d < np.maximum(5, fc_col[None, :] - 20)) | (rows_2d >= np.minimum(rh, fc_col[None, :] + 18))
+        else:
+            out_band = None
+            top_clear_y = max(5, fault_y_scalar - 20)
+            bottom_cutoff = min(rh, fault_y_scalar + 18)
 
         _, dark_rungs = cv2.threshold(base_gray, ladder_thresh, 255, cv2.THRESH_BINARY_INV)
         blackhat = cv2.morphologyEx(base_gray, cv2.MORPH_BLACKHAT, self.kernel_blackhat_13)
         _, bh_mask = cv2.threshold(blackhat, max(14, int((205 - ladder_thresh) * 0.26)), 255, cv2.THRESH_BINARY)
 
         raw_rungs = cv2.bitwise_or(dark_rungs, bh_mask)
-        raw_rungs[:top_clear_y, :] = 0
-        raw_rungs[bottom_cutoff:, :] = 0
+        if out_band is not None:
+            raw_rungs[out_band] = 0
+        else:
+            raw_rungs[:top_clear_y, :] = 0
+            raw_rungs[bottom_cutoff:, :] = 0
 
         closed_rungs = cv2.morphologyEx(raw_rungs, cv2.MORPH_CLOSE, self.kernel_small)
         contours, _ = cv2.findContours(closed_rungs, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -6911,8 +7075,11 @@ class PerVideoIDTrackerApp:
                 )
 
         ladder_mask = cv2.dilate(clean_ladder, self.kernel_small, iterations=2)
-        ladder_mask[:top_clear_y, :] = 0
-        ladder_mask[bottom_cutoff:, :] = 0
+        if out_band is not None:
+            ladder_mask[out_band] = 0
+        else:
+            ladder_mask[:top_clear_y, :] = 0
+            ladder_mask[bottom_cutoff:, :] = 0
         return ladder_mask
 
     @staticmethod
@@ -7050,14 +7217,28 @@ class PerVideoIDTrackerApp:
     def _compute_spectral_rung_suppression_mask(crop_bgr, gray_raw, fault_y_local, skin_index=None):
         rh, rw = gray_raw.shape[:2]
         keep_mask = np.full((rh, rw), 255, dtype=np.uint8)
+        fc_col = None
         if isinstance(fault_y_local, np.ndarray):
-            fault_y_scalar = int(np.median(fault_y_local))
+            fc_flat = np.asarray(fault_y_local, dtype=np.float32).reshape(-1)
+            fault_y_scalar = int(np.median(fc_flat)) if fc_flat.size > 0 else int(rh * 0.72)
+            if fc_flat.size >= rw:
+                fc_col = np.clip(np.round(fc_flat[:rw]), 9, rh - 9).astype(np.int32)
         else:
             fault_y_scalar = int(fault_y_local)
-        y1 = max(8, fault_y_scalar - 20)
-        y2 = min(rh - 8, fault_y_scalar + 18)
+
+        if fc_col is not None:
+            y1 = max(9, int(np.min(fc_col)) - 20)
+            y2 = min(rh - 9, int(np.max(fc_col)) + 18)
+        else:
+            y1 = max(9, fault_y_scalar - 20)
+            y2 = min(rh - 9, fault_y_scalar + 18)
         if y2 <= y1:
             return keep_mask
+
+        in_band = None
+        if fc_col is not None:
+            band_rows = np.arange(y1, y2, dtype=np.int32)[:, None]
+            in_band = (band_rows >= (fc_col[None, :] - 20)) & (band_rows < (fc_col[None, :] + 18))
 
         if crop_bgr is not None and crop_bgr.ndim == 3 and crop_bgr.shape[2] >= 3:
             band_bgr = crop_bgr[y1:y2, :].astype(np.float32)
@@ -7066,6 +7247,8 @@ class PerVideoIDTrackerApp:
                 ((b_c - np.maximum(r_c, g_c)) > 22.0)
                 | ((g_c - np.maximum(r_c, b_c)) > 22.0)
             )
+            if in_band is not None:
+                chroma_rung = chroma_rung & in_band
             if np.any(chroma_rung):
                 keep_mask[y1:y2, :][chroma_rung] = 0
 
@@ -7080,6 +7263,8 @@ class PerVideoIDTrackerApp:
             & (((0.5 * (above_g + below_g)) - band_g) > 28.0)
             & (band_g > 48.0)
         )
+        if in_band is not None:
+            sandwiched_rung = sandwiched_rung & in_band
         if skin_index is not None:
             sandwiched_rung = sandwiched_rung & (skin_index[y1:y2, :] < 9.5)
 
@@ -7193,7 +7378,15 @@ class PerVideoIDTrackerApp:
             ).astype(np.uint8) * 255
             raw_mask = cv2.bitwise_or(raw_mask, pink_extremity_mask)
 
-        torso_top_zone = max(10, fault_y_scalar - 16)
+        if fault_curve_1d is not None and fault_curve_1d.size >= rw:
+            fc_col_f = np.clip(fault_curve_1d[:rw], 10.0, float(rh - 2))
+            torso_top_zone = max(10, min(rh, int(np.max(fc_col_f)) - 16))
+            rows_u = np.arange(torso_top_zone, dtype=np.float32)[:, None]
+            upper_curve_mask = rows_u <= (fc_col_f[None, :] - 16.0)
+        else:
+            fc_col_f = None
+            upper_curve_mask = None
+            torso_top_zone = max(10, fault_y_scalar - 16)
         seed_upper = raw_mask[:torso_top_zone, :].copy()
         if previous_bbox is not None:
             px, py, pw, ph = previous_bbox
@@ -7218,17 +7411,26 @@ class PerVideoIDTrackerApp:
             )
         ).astype(np.uint8) * 255
         support_upper = cv2.bitwise_and(support_upper, inv_ladder_mask[:torso_top_zone, :])
+        if upper_curve_mask is not None:
+            support_upper[~upper_curve_mask] = 0
 
         seed_upper_dilated = cv2.dilate(seed_upper, self.kernel_upper_bridge, iterations=3)
         reconstructed_torso = cv2.bitwise_and(support_upper, seed_upper_dilated)
         raw_mask[:torso_top_zone, :] = cv2.bitwise_or(raw_mask[:torso_top_zone, :], reconstructed_torso)
 
-        max_reach_y = min(rh, fault_y_scalar + max(38, int(rh * 0.24)))
-        if max_reach_y < rh:
-            raw_mask[max_reach_y:, :] = 0
+        if fc_col_f is not None:
+            reach_pad = float(max(38, int(rh * 0.24)))
+            reach_col = np.minimum(float(rh), fc_col_f + reach_pad)
+            rows_all = np.arange(rh, dtype=np.float32)[:, None]
+            raw_mask[rows_all >= reach_col[None, :]] = 0
+            max_reach_y = min(rh, int(np.max(reach_col)))
+        else:
+            max_reach_y = min(rh, fault_y_scalar + max(38, int(rh * 0.24)))
+            if max_reach_y < rh:
+                raw_mask[max_reach_y:, :] = 0
 
         spectral_rung_keep = self._compute_spectral_rung_suppression_mask(
-            crop, gray_raw_smooth, fault_y_scalar, skin_index=skin_index
+            crop, gray_raw_smooth, fault_y_local if fc_col_f is not None else fault_y_scalar, skin_index=skin_index
         )
         effective_inv_ladder = cv2.bitwise_and(inv_ladder_mask, spectral_rung_keep)
         fg_occludes_rung = (diff_dark >= max(26, int(diff_t * 1.15))) & (gray_raw_smooth <= min(78, dark_t - 28))
@@ -8346,6 +8548,7 @@ class PerVideoIDTrackerApp:
         frame_h, frame_w = first_frame.shape[:2]
         start_preview_frame = None
         base_gray = None
+        auto_curve_3pt = None
 
         dark_t_init = int(prev_calib.get("dark_t", self.calib_dark_thresh)) if prev_calib else self.calib_dark_thresh
         diff_t_init = int(prev_calib.get("diff_t", self.calib_diff_thresh)) if prev_calib else self.calib_diff_thresh
@@ -8361,6 +8564,7 @@ class PerVideoIDTrackerApp:
                 diff_t_init = calib["calib_diff_thresh"]
                 ladder_t_init = calib["calib_ladder_thresh"]
                 fault_pct_init = calib["calib_fault_Ratio"]
+                auto_curve_3pt = calib.get("fault_curve_3pt")
                 start_preview_frame = calib.get("best_preview_frame")
                 base_gray = calib.get("roi_bg")
             except Exception as e:
@@ -8403,6 +8607,16 @@ class PerVideoIDTrackerApp:
         if start_preview_frame is None:
             start_preview_frame = self._find_best_mouse_preview_frame(cap, base_gray, rx, ry, rw, rh, total_frames)
 
+        init_3pt = (
+            (prev_calib.get("fault_curve_3pt") if prev_calib else None)
+            or auto_curve_3pt
+            or (self.saved_geometry.get("fault_curve_3pt") if self.saved_geometry else None)
+            or self.auto_engine.fit_static_fault_curve_3pt(base_gray, max(10, int(rh * fault_pct_init / 100.0) - 15), ladder_t_init)
+        )
+        curve_3pt = [float(v) for v in list(init_3pt)[:3]]
+        while len(curve_3pt) < 3:
+            curve_3pt.append(0.0)
+
         win_calib = self.tr("calib_win_title")
         cv2.namedWindow(win_calib, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(win_calib, min(1180, frame_w), min(820, frame_h + 120))
@@ -8426,43 +8640,77 @@ class PerVideoIDTrackerApp:
 
         roi_drag_start = [None]
         roi_drag_preview = [None]
+        curve_drag_idx = [None]
 
         def calib_mouse_cb(event, x, y, flags, param):
             nonlocal rx, ry, rw, rh, left_gate_x, right_gate_x, base_gray
             if vp_calib.handle_mouse(event, x, y, flags):
                 return
             shift_held = bool(flags & cv2.EVENT_FLAG_SHIFTKEY)
+            f_pct_now = max(25, cv2.getTrackbarPos(tb_fault, win_calib))
+            fy_base_now = int(rh * (f_pct_now / 100.0))
+            handle_xs = (
+                rx + int(round(0.10 * (rw - 1))),
+                rx + int(round(0.50 * (rw - 1))),
+                rx + int(round(0.90 * (rw - 1))),
+            )
+
             if event == cv2.EVENT_LBUTTONDOWN:
                 ix, iy = vp_calib.screen_to_image(x, y)
                 if shift_held:
                     roi_drag_start[0] = (ix, iy)
                     roi_drag_preview[0] = (ix, iy, ix, iy)
                 else:
-                    if abs(ix - left_gate_x) <= abs(ix - right_gate_x):
-                        left_gate_x = int(np.clip(ix, rx + 5, right_gate_x - 40))
+                    hit_h = None
+                    best_hd = 20.0
+                    for hi, hx in enumerate(handle_xs):
+                        hy = ry + fy_base_now + curve_3pt[hi]
+                        d_h = float(np.hypot(ix - hx, iy - hy))
+                        if d_h <= best_hd:
+                            best_hd = d_h
+                            hit_h = hi
+                    if hit_h is not None:
+                        curve_drag_idx[0] = hit_h
+                        curve_3pt[hit_h] = float(np.clip(iy - (ry + fy_base_now), -60.0, 60.0))
                     else:
-                        right_gate_x = int(np.clip(ix, left_gate_x + 40, rx + rw - 5))
+                        if abs(ix - left_gate_x) <= abs(ix - right_gate_x):
+                            left_gate_x = int(np.clip(ix, rx + 5, right_gate_x - 40))
+                        else:
+                            right_gate_x = int(np.clip(ix, left_gate_x + 40, rx + rw - 5))
                 vp_calib.dirty = True
-            elif event == cv2.EVENT_MOUSEMOVE and roi_drag_start[0] is not None:
-                ix, iy = vp_calib.screen_to_image(x, y)
-                sx, sy = roi_drag_start[0]
-                roi_drag_preview[0] = (sx, sy, ix, iy)
-                vp_calib.dirty = True
-            elif event == cv2.EVENT_LBUTTONUP and roi_drag_start[0] is not None:
-                ix, iy = vp_calib.screen_to_image(x, y)
-                sx, sy = roi_drag_start[0]
-                roi_drag_start[0] = None
-                roi_drag_preview[0] = None
-                x0, x1 = sorted((int(np.clip(sx, 0, frame_w - 1)), int(np.clip(ix, 0, frame_w - 1))))
-                y0, y1 = sorted((int(np.clip(sy, 0, frame_h - 1)), int(np.clip(iy, 0, frame_h - 1))))
-                if (x1 - x0) >= 80 and (y1 - y0) >= 35:
-                    rx, ry, rw, rh = x0, y0, x1 - x0, y1 - y0
-                    left_gate_x = int(np.clip(left_gate_x, rx + 5, rx + rw - 45))
-                    right_gate_x = int(np.clip(right_gate_x, left_gate_x + 40, rx + rw - 5))
-                    new_bg = self._compute_clean_background(cap, rx, ry, rw, rh, num_samples=20)
-                    if new_bg is not None:
-                        base_gray = new_bg
-                vp_calib.dirty = True
+            elif event == cv2.EVENT_MOUSEMOVE:
+                if curve_drag_idx[0] is not None:
+                    _ix, iy = vp_calib.screen_to_image(x, y)
+                    curve_3pt[curve_drag_idx[0]] = float(np.clip(iy - (ry + fy_base_now), -60.0, 60.0))
+                    vp_calib.dirty = True
+                elif roi_drag_start[0] is not None:
+                    ix, iy = vp_calib.screen_to_image(x, y)
+                    sx, sy = roi_drag_start[0]
+                    roi_drag_preview[0] = (sx, sy, ix, iy)
+                    vp_calib.dirty = True
+            elif event == cv2.EVENT_LBUTTONUP:
+                if curve_drag_idx[0] is not None:
+                    curve_drag_idx[0] = None
+                    vp_calib.dirty = True
+                elif roi_drag_start[0] is not None:
+                    ix, iy = vp_calib.screen_to_image(x, y)
+                    sx, sy = roi_drag_start[0]
+                    roi_drag_start[0] = None
+                    roi_drag_preview[0] = None
+                    x0, x1 = sorted((int(np.clip(sx, 0, frame_w - 1)), int(np.clip(ix, 0, frame_w - 1))))
+                    y0, y1 = sorted((int(np.clip(sy, 0, frame_h - 1)), int(np.clip(iy, 0, frame_h - 1))))
+                    if (x1 - x0) >= 80 and (y1 - y0) >= 35:
+                        rx, ry, rw, rh = x0, y0, x1 - x0, y1 - y0
+                        left_gate_x = int(np.clip(left_gate_x, rx + 5, rx + rw - 45))
+                        right_gate_x = int(np.clip(right_gate_x, left_gate_x + 40, rx + rw - 5))
+                        new_bg = self._compute_clean_background(cap, rx, ry, rw, rh, num_samples=20)
+                        if new_bg is not None:
+                            base_gray = new_bg
+                            refit_3pt = self.auto_engine.fit_static_fault_curve_3pt(
+                                base_gray, max(10, int(rh * f_pct_now / 100.0) - 15), ladder_t_init
+                            )
+                            curve_3pt[0], curve_3pt[1], curve_3pt[2] = [float(v) for v in refit_3pt]
+                    vp_calib.dirty = True
 
         cv2.setMouseCallback(win_calib, calib_mouse_cb)
 
@@ -8492,7 +8740,11 @@ class PerVideoIDTrackerApp:
             ladder_t = max(30, cv2.getTrackbarPos(tb_ladder, win_calib))
             fault_pct = max(25, cv2.getTrackbarPos(tb_fault, win_calib))
 
-            curr_params = (f_idx, dark_t, diff_t, ladder_t, fault_pct, rx, ry, rw, rh, left_gate_x, right_gate_x, roi_drag_preview[0])
+            curr_params = (
+                f_idx, dark_t, diff_t, ladder_t, fault_pct,
+                rx, ry, rw, rh, left_gate_x, right_gate_x,
+                roi_drag_preview[0], tuple(round(v, 2) for v in curve_3pt),
+            )
 
             if curr_params != last_params:
                 if f_idx != last_track_frame:
@@ -8506,13 +8758,13 @@ class PerVideoIDTrackerApp:
                 crop = disp[ry:ry + rh, rx:rx + rw]
 
                 fault_y_local = int(rh * (fault_pct / 100.0))
-                fault_y_global = ry + fault_y_local
+                fault_curve_local = build_curved_fault_from_3pt(rw, rh, fault_y_local, tuple(curve_3pt))
 
-                ladder_mask = self._create_ladder_mask(base_gray, ladder_t, fault_y_local=fault_y_local)
+                ladder_mask = self._create_ladder_mask(base_gray, ladder_t, fault_y_local=fault_curve_local)
                 inv_ladder_mask = cv2.bitwise_not(ladder_mask)
                 detected, mask, bbox, skin_map = self._detect_mouse_on_crop(
                     crop, base_gray, inv_ladder_mask, rw, rh, dark_t, diff_t,
-                    fault_y_local=fault_y_local, return_skin=True
+                    fault_y_local=fault_curve_local, return_skin=True
                 )
 
                 overlay = np.zeros_like(crop)
@@ -8521,7 +8773,14 @@ class PerVideoIDTrackerApp:
                     overlay[mask == 255] = (0, 255, 0)
                 disp[ry:ry + rh, rx:rx + rw] = cv2.addWeighted(crop, 0.65, overlay, 0.35, 0)
 
-                cv2.line(disp, (rx, fault_y_global), (rx + rw, fault_y_global), (0, 0, 255), 2)
+                xs_curve = np.linspace(0, rw - 1, 64, dtype=np.int32)
+                pts_curve = np.array([[rx + int(xc), ry + int(fault_curve_local[int(xc)])] for xc in xs_curve], dtype=np.int32)
+                cv2.polylines(disp, [pts_curve.reshape(-1, 1, 2)], False, (0, 0, 255), 2, cv2.LINE_AA)
+                for frac in (0.10, 0.50, 0.90):
+                    hx_l = int(round(frac * (rw - 1)))
+                    hy_g = ry + int(fault_curve_local[hx_l])
+                    cv2.circle(disp, (rx + hx_l, hy_g), 7, (255, 255, 255), -1)
+                    cv2.circle(disp, (rx + hx_l, hy_g), 7, (0, 0, 255), 2)
 
                 if detected and bbox is not None and mask is not None:
                     bx, by, bw, bh = bbox
@@ -8533,7 +8792,7 @@ class PerVideoIDTrackerApp:
                         if skin_map is not None else crop_g_calib
                     )
                     is_dip, dip_x_loc, dip_y_loc, _, _, dip_meta = self._check_real_dip_below_line(
-                        mask, fault_y_local, crop=crop, bbox=bbox, inv_ladder_mask=inv_ladder_mask,
+                        mask, fault_curve_local, crop=crop, bbox=bbox, inv_ladder_mask=inv_ladder_mask,
                         return_meta=True, skin_map=skin_map, gray=crop_g_calib, gray_eff=gray_eff_calib
                     )
                     anat = dip_meta.get("anatomy") if dip_meta else None
@@ -8593,6 +8852,13 @@ class PerVideoIDTrackerApp:
                 confirmed = True
                 apply_to_remaining = True
                 break
+            elif key in (ord('c'), ord('C')):
+                refit = self.auto_engine.fit_static_fault_curve_3pt(
+                    base_gray, max(10, int(rh * (fault_pct / 100.0)) - 15), ladder_t
+                )
+                curve_3pt[0], curve_3pt[1], curve_3pt[2] = [float(v) for v in refit]
+            elif key == ord('0'):
+                curve_3pt[0], curve_3pt[1], curve_3pt[2] = 0.0, 0.0, 0.0
             elif key in (ord('r'), ord('R')):
                 vp_calib.reset()
             elif key == 27:
@@ -8617,6 +8883,7 @@ class PerVideoIDTrackerApp:
             "diff_t": diff_t,
             "ladder_t": ladder_t,
             "fault_pct": fault_pct,
+            "fault_curve_3pt": tuple(round(float(v), 2) for v in curve_3pt),
             "base_gray": base_gray,
         }
         return calib_res, apply_to_remaining
@@ -8697,7 +8964,8 @@ class PerVideoIDTrackerApp:
 
         self.saved_geometry = {
             "rx": rx, "ry": ry, "rw": rw, "rh": rh,
-            "left_gate_x": left_gate_x, "right_gate_x": right_gate_x
+            "left_gate_x": left_gate_x, "right_gate_x": right_gate_x,
+            "fault_curve_3pt": first_calib.get("fault_curve_3pt", (0.0, 0.0, 0.0)),
         }
         self._refresh_kpi_cards()
 
@@ -8791,6 +9059,8 @@ class PerVideoIDTrackerApp:
     def execute_parallel_processing(self, video_data, roi_data, max_workers):
         lock = threading.Lock()
         total_videos = len(video_data)
+        if not hasattr(self, "_pending_overhead_results"):
+            self._pending_overhead_results = []
 
         roi_cfg = ROIConfig.from_sequence(roi_data)
         (
@@ -8823,14 +9093,127 @@ class PerVideoIDTrackerApp:
         hotpad_cutoff = float(run_flags_snap.get("hotpad_cutoff_sec", 30.0))
         hotpad_use_dlc = bool(run_flags_snap.get("hotpad_use_dlc", True))
 
-        gpu_tag = f"⚡ GPU: {self.gpu_device_name} (Active)" if gpu_active else "GPU: Inactive (CPU Mode)"
+        gpu_tag = f"GPU: {self.gpu_device_name} (Active)" if gpu_active else "GPU: Inactive (CPU Mode)"
+        eff_workers = min(max_workers, 2) if moving_camera_mode else max_workers
         self.log(
-            f"\n🚀 [Workstation Engine Started] Videos: {total_videos} | Workers: {max_workers} | "
+            f"\n[Workstation Engine Started] Videos: {total_videos} | Workers: {eff_workers} | "
             f"Stride: {frame_stride} | Protocol Target: {target_runs} Runs ({'L<->R' if (bidirectional and not lock_lr) else 'L->R'}) | "
             f"Scale: {px_per_cm:.2f} px/cm | {gpu_tag}"
         )
 
+        # Pair queued overhead (*felulrol*) videos with side moving-camera videos in same directory when possible
+        side_by_dir = {}
+        for it in video_data:
+            if not _is_overhead_video_name(it.get("name", "")):
+                d_it = os.path.dirname(os.path.abspath(it["path"]))
+                side_by_dir.setdefault(d_it, []).append(it)
+        ov_pair_id = {}
+        if moving_camera_mode:
+            for it in video_data:
+                if _is_overhead_video_name(it.get("name", "")):
+                    d_it = os.path.dirname(os.path.abspath(it["path"]))
+                    cands = side_by_dir.get(d_it, [])
+                    if len(cands) == 1:
+                        ov_pair_id[it["uid"]] = cands[0]["id"]
+                    elif cands:
+                        stem_ov = os.path.splitext(it.get("name", ""))[0]
+                        ov_nums = re.findall(r"\d+", stem_ov)
+                        matched = next((c["id"] for c in cands if ov_nums and re.findall(r"\d+", c["name"]) == ov_nums), cands[0]["id"])
+                        ov_pair_id[it["uid"]] = matched
+                    else:
+                        ov_pair_id[it["uid"]] = it["id"]
+
         def process_single_video(item):
+            if not self.is_running:
+                return
+            try:
+                self._process_single_video_impl(
+                    item, lock, total_videos, roi_data, roi_cfg, target_runs,
+                    rx, ry, rw, rh, left_gate_x, right_gate_x, dark_t, diff_t,
+                    ladder_t, fault_pct, z_active, kin_active, dip_cooldown_sec,
+                    dip_min_dist_px, _gate_dist_cm, px_per_cm, frame_stride,
+                    use_gpu, use_kalman, bidirectional, lock_lr, use_yolo_fusion,
+                    moving_camera_mode, hotpad_mode, hotpad_cutoff, hotpad_use_dlc,
+                    video_data, ov_pair_id,
+                )
+            except Exception as exc:
+                uid = item.get("uid", "")
+                logger.exception("Unhandled error analyzing %s", item.get("name", uid))
+                self.log(f"[Error] {item.get('name', uid)}: {exc}")
+                if uid:
+                    self.update_row_status(uid, "Error")
+                self.increment_progress(total_videos)
+
+        try:
+            with ThreadPoolExecutor(max_workers=eff_workers) as executor:
+                list(executor.map(process_single_video, video_data))
+        except Exception as exc:
+            logger.exception("Parallel execution failed")
+            self.log(f"[Execution Error] {exc}")
+        finally:
+            if prev_cv_threads is not None:
+                try:
+                    cv2.setNumThreads(prev_cv_threads)
+                except (cv2.error, AttributeError) as e:
+                    logger.debug("OpenCV thread count restore skipped: %s", e)
+
+        if not self.is_running:
+            self.pending_results.clear()
+            self._pending_overhead_results.clear()
+            try:
+                self.root.after(0, self.reset_ui)
+            except (RuntimeError, tk.TclError):
+                pass
+            return
+
+        run_flags = getattr(self, "_run_flags", {}) or {}
+        if run_flags.get("hotpad_mode", False):
+            try:
+                if self.is_running and self.pending_results and run_flags.get("enable_review", True):
+                    self.root.after(0, self.open_hotpad_review_window)
+                elif self.is_running and self.pending_results:
+                    self.root.after(0, self.finalize_and_export_all)
+                else:
+                    self.root.after(0, self.reset_ui)
+            except (RuntimeError, tk.TclError):
+                if self.is_running and self.pending_results:
+                    self.finalize_and_export_all()
+            return
+
+        static_ladder_results = [
+            r for r in self.pending_results
+            if not r.get("moving_camera") and r.get("mode") != "hotpad"
+        ]
+        if static_ladder_results:
+            if run_flags.get("dlc_superanimal", False):
+                self.dlc_addon.classify_dips_with_superanimal(static_ladder_results)
+            if run_flags.get("dlc_export_train", False):
+                self.dlc_addon.export_training_dataset(
+                    static_ladder_results, os.path.join(self.output_base_dir, "DLC_Tanitokepek_Export")
+                )
+
+        total_dips_found = sum(len(r["dips"]) for res in self.pending_results for r in res["runs"])
+        has_any_export = bool(self.pending_results or self._pending_overhead_results)
+        try:
+            if self.is_running and run_flags.get("enable_review", True) and total_dips_found > 0:
+                self.root.after(0, self.open_review_window)
+            elif self.is_running and has_any_export:
+                self.root.after(0, self.finalize_and_export_all)
+            else:
+                self.root.after(0, self.reset_ui)
+        except (RuntimeError, tk.TclError):
+            if self.is_running and has_any_export:
+                self.finalize_and_export_all()
+
+    def _process_single_video_impl(
+        self, item, lock, total_videos, roi_data, roi_cfg, target_runs,
+        rx, ry, rw, rh, left_gate_x, right_gate_x, dark_t, diff_t,
+        ladder_t, fault_pct, z_active, kin_active, dip_cooldown_sec,
+        dip_min_dist_px, _gate_dist_cm, px_per_cm, frame_stride,
+        use_gpu, use_kalman, bidirectional, lock_lr, use_yolo_fusion,
+        moving_camera_mode, hotpad_mode, hotpad_cutoff, hotpad_use_dlc,
+        video_data, ov_pair_id,
+    ):
             if not self.is_running:
                 return
 
@@ -8842,7 +9225,7 @@ class PerVideoIDTrackerApp:
 
             if hotpad_mode:
                 if hpe is None:
-                    self.log("❌ [Hotpad Error] hotpad_engine module is missing.")
+                    self.log("[Hotpad Error] hotpad_engine module is missing.")
                     self.update_row_status(uid, "Error (Module)")
                     self.increment_progress(total_videos)
                     return
@@ -8875,10 +9258,32 @@ class PerVideoIDTrackerApp:
 
             if moving_camera_mode:
                 if mce is None:
-                    self.log("❌ [Moving Camera Error] moving_camera_engine module is missing.")
+                    self.log("[Moving Camera Error] moving_camera_engine module is missing.")
                     self.update_row_status(uid, "Error (Module)")
                     self.increment_progress(total_videos)
                     return
+                if _is_overhead_video_name(video_name):
+                    ov_sid = ov_pair_id.get(uid, animal_id)
+                    ov_analyzer = mce.OverheadCorridorAnalyzer(
+                        corridor_length_cm=float(_gate_dist_cm), corridor_width_cm=5.0
+                    )
+                    ov_res = ov_analyzer.analyze_overhead_video(
+                        video_path=video_path,
+                        subject_id=ov_sid,
+                        stride=frame_stride,
+                        audit_dir=os.path.join(self.output_base_dir, "_audit"),
+                    )
+                    if not self.is_running:
+                        return
+                    with lock:
+                        if not self.is_running:
+                            return
+                        self._pending_overhead_results.append(ov_res)
+                    self.log(f"[Overhead] #{ov_sid} ({video_name}): {len(ov_res.get('runs', []))} runs")
+                    self.update_row_status(uid, f"Done ({len(ov_res.get('runs', []))} drift runs)")
+                    self.increment_progress(total_videos)
+                    return
+
                 safe_id = "".join(c for c in animal_id if c.isalnum() or c in ("-", "_")) or "1"
                 output_dir = os.path.join(self.output_base_dir, f"Egyed_{safe_id}_eredmenyek")
                 res_mc = mce.analyze_moving_camera_video(
@@ -8938,6 +9343,7 @@ class PerVideoIDTrackerApp:
              cur_ladder_t, cur_fault_pct,
              _za, _ka, _cd, _md, _gd, cur_px_per_cm) = roi_data[:16]
             base_gray = None
+            cur_curve_3pt = None
 
             is_first_video = bool(video_data and uid == video_data[0].get("uid"))
             auto_calib_flag = bool((getattr(self, "_run_flags", {}) or {}).get("auto_calib", False))
@@ -8954,6 +9360,7 @@ class PerVideoIDTrackerApp:
                 cur_diff_t = custom_cal.get("diff_t", cur_diff_t)
                 cur_ladder_t = custom_cal.get("ladder_t", cur_ladder_t)
                 cur_fault_pct = custom_cal.get("fault_pct", cur_fault_pct)
+                cur_curve_3pt = custom_cal.get("fault_curve_3pt")
                 cur_px_per_cm = max(1, cur_right_gate_x - cur_left_gate_x) / max(0.1, float(_gate_dist_cm))
                 base_gray = custom_cal.get("base_gray")
             elif not is_first_video and auto_calib_flag:
@@ -8965,10 +9372,13 @@ class PerVideoIDTrackerApp:
                     cur_diff_t = v_cal["calib_diff_thresh"]
                     cur_ladder_t = v_cal["calib_ladder_thresh"]
                     cur_fault_pct = v_cal["calib_fault_Ratio"]
+                    cur_curve_3pt = v_cal.get("fault_curve_3pt")
                     cur_px_per_cm = max(1, cur_right_gate_x - cur_left_gate_x) / max(0.1, float(_gate_dist_cm))
                     base_gray = v_cal.get("roi_bg")
                 except Exception as e:
                     logger.debug("Per-video auto-calib fallback for %s: %s", video_name, e)
+            elif is_first_video and isinstance(getattr(self, "saved_geometry", None), dict):
+                cur_curve_3pt = self.saved_geometry.get("fault_curve_3pt")
 
             v_rx = min(max(0, cur_rx), fw - 10)
             v_ry = min(max(0, cur_ry), fh - 10)
@@ -9021,7 +9431,13 @@ class PerVideoIDTrackerApp:
                 *roi_data[16:],
             )
 
-            ladder_mask = self._create_ladder_mask(base_gray, ladder_t, fault_y_local=fault_y_local)
+            rung_pts = self.auto_engine.extract_rung_keypoints(base_gray, max(10, fault_y_local - 12), ladder_t)
+            if cur_curve_3pt is None:
+                cur_curve_3pt = self.auto_engine.fit_static_fault_curve_3pt(
+                    base_gray, max(10, fault_y_local - 15), ladder_t, rung_pts=rung_pts
+                )
+            base_fault_curve_1d = build_curved_fault_from_3pt(v_rw, v_rh, fault_y_local, cur_curve_3pt)
+            ladder_mask = self._create_ladder_mask(base_gray, ladder_t, fault_y_local=base_fault_curve_1d)
             inv_ladder_mask = cv2.bitwise_not(ladder_mask)
             base_smooth_static = cv2.GaussianBlur(base_gray, (3, 3), 0)
             bg_grad_static = cv2.morphologyEx(base_smooth_static, cv2.MORPH_GRADIENT, self.kernel_grad_3)
@@ -9032,8 +9448,7 @@ class PerVideoIDTrackerApp:
             ) > 0
 
             kalman = MouseKalmanTracker() if use_kalman else None
-            rung_pts = self.auto_engine.extract_rung_keypoints(base_gray, max(10, fault_y_local - 12), ladder_t)
-            elastic_tracker = ElasticLadderTracker(base_gray, inv_ladder_mask, rung_pts, fault_y_local) if use_kalman else None
+            elastic_tracker = ElasticLadderTracker(base_gray, inv_ladder_mask, rung_pts, base_fault_curve_1d) if use_kalman else None
             last_bbox_local = None
             bbox_miss_count = 0
 
@@ -9131,9 +9546,9 @@ class PerVideoIDTrackerApp:
                     else:
                         active_base_gray = base_gray
                         active_inv_ladder = inv_ladder_mask
-                        active_fault_target = fault_y_local
+                        active_fault_target = base_fault_curve_1d
                         active_base_smooth = base_smooth_static
-                        active_fault_scalar = fault_y_local
+                        active_fault_scalar = int(np.median(base_fault_curve_1d))
 
                     # Global experimenter occlusion filter (rejects frames where human torso/arms block the camera)
                     torso_top_chk = max(12, min(v_rh, int(active_fault_scalar) - 6))
@@ -9322,6 +9737,11 @@ class PerVideoIDTrackerApp:
                                     + 0.15 * float(dip_meta.get("paw_skin_score", 0.0))
                                 )
 
+                                dip_fc_arr = (
+                                    active_fault_target if isinstance(active_fault_target, np.ndarray)
+                                    else np.full(v_rw, active_fault_scalar, dtype=np.int32)
+                                )
+                                fault_y_here = float(v_ry + dip_fc_arr[int(np.clip(dip_x_loc, 0, len(dip_fc_arr) - 1))])
                                 candidate_event = {
                                     "x": dip_x_glob,
                                     "y": dip_y_glob,
@@ -9338,6 +9758,8 @@ class PerVideoIDTrackerApp:
                                     "move_dir": run_direction,
                                     "anatomy": dip_meta.get("anatomy"),
                                     "roi_offset": (v_rx, v_ry),
+                                    "fault_y_at_dip": fault_y_here,
+                                    "fault_curve_poly": fit_poly_from_fault_curve(dip_fc_arr, v_rx, v_ry, fw),
                                     "frame_buf": None,
                                     "valid": True,
                                     "save_crop": True,
@@ -9634,58 +10056,6 @@ class PerVideoIDTrackerApp:
             self.update_row_status(uid, f"Done ({len(video_runs_list)} runs)")
             self.increment_progress(total_videos)
 
-        try:
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                list(executor.map(process_single_video, video_data))
-        finally:
-            if prev_cv_threads is not None:
-                try:
-                    cv2.setNumThreads(prev_cv_threads)
-                except (cv2.error, AttributeError) as e:
-                    logger.debug("OpenCV thread count restore skipped: %s", e)
-
-        if not self.is_running:
-            self.pending_results.clear()
-            try:
-                self.root.after(0, self.reset_ui)
-            except (RuntimeError, tk.TclError):
-                pass
-            return
-
-        run_flags = getattr(self, "_run_flags", {}) or {}
-        if run_flags.get("hotpad_mode", False):
-            try:
-                if self.is_running and self.pending_results and run_flags.get("enable_review", True):
-                    self.root.after(0, self.open_hotpad_review_window)
-                elif self.is_running and self.pending_results:
-                    self.root.after(0, self.finalize_and_export_all)
-                else:
-                    self.root.after(0, self.reset_ui)
-            except (RuntimeError, tk.TclError):
-                if self.is_running and self.pending_results:
-                    self.finalize_and_export_all()
-            return
-
-        if self.pending_results:
-            if run_flags.get("dlc_superanimal", False):
-                self.dlc_addon.classify_dips_with_superanimal(self.pending_results)
-            if run_flags.get("dlc_export_train", False):
-                self.dlc_addon.export_training_dataset(
-                    self.pending_results, os.path.join(self.output_base_dir, "DLC_Tanitokepek_Export")
-                )
-
-        total_dips_found = sum(len(r["dips"]) for res in self.pending_results for r in res["runs"])
-        try:
-            if self.is_running and run_flags.get("enable_review", True) and total_dips_found > 0:
-                self.root.after(0, self.open_review_window)
-            elif self.is_running:
-                self.root.after(0, self.finalize_and_export_all)
-            else:
-                self.root.after(0, self.reset_ui)
-        except (RuntimeError, tk.TclError):
-            if self.is_running:
-                self.finalize_and_export_all()
-
     # ==========================================================================
     # INTERACTIVE DIP & POSE INSPECTOR (MODERN SCIENTIFIC THEME)
     # ==========================================================================
@@ -9837,7 +10207,16 @@ class PerVideoIDTrackerApp:
             disp = raw_frame.copy()
             fh, fw = disp.shape[:2]
 
-            cv2.line(disp, (rx, fault_y_glob), (rx + rw, fault_y_glob), (0, 0, 255), 2)
+            if d.get("fault_curve_poly") is not None:
+                f_curve = eval_fault_curve_poly_local(d["fault_curve_poly"], fw, fh)
+                xs_c = np.linspace(0, fw - 1, 72, dtype=np.int32)
+                pts_c = np.array([[int(x), int(f_curve[int(x)])] for x in xs_c], dtype=np.int32)
+                cv2.polylines(disp, [pts_c.reshape(-1, 1, 2)], False, (0, 0, 255), 2, cv2.LINE_AA)
+            elif "fault_y_at_dip" in d:
+                fy_d = int(round(d["fault_y_at_dip"]))
+                cv2.line(disp, (rx, fy_d), (rx + rw, fy_d), (0, 0, 255), 2)
+            else:
+                cv2.line(disp, (rx, fault_y_glob), (rx + rw, fault_y_glob), (0, 0, 255), 2)
 
             anat = d.get("anatomy")
             ox, oy = d.get("roi_offset", (rx, ry))
@@ -10659,7 +11038,7 @@ class PerVideoIDTrackerApp:
     # CSV, HEATMAP & KINEMATICS EXPORT
     # ==========================================================================
     def finalize_and_export_all(self):
-        if not self.pending_results:
+        if not self.pending_results and not getattr(self, "_pending_overhead_results", []):
             self.reset_ui()
             return
         if threading.current_thread() is threading.main_thread():
@@ -10876,9 +11255,9 @@ class PerVideoIDTrackerApp:
                             snap = decode_frame_compressed(d["frame_buf"])
                             if snap is not None:
                                 ox, oy = d.get("roi_offset", (r_rx, r_ry))
-                                if d.get("fault_curve_poly") is not None and mce is not None:
+                                if d.get("fault_curve_poly") is not None:
                                     sh_snap, sw_snap = snap.shape[:2]
-                                    f_curve = mce.eval_fault_curve_poly(d["fault_curve_poly"], sw_snap, sh_snap)
+                                    f_curve = eval_fault_curve_poly_local(d["fault_curve_poly"], sw_snap, sh_snap)
                                     xs_c = np.linspace(0, sw_snap - 1, 72, dtype=np.int32)
                                     pts_c = np.array([[int(x), int(f_curve[int(x)])] for x in xs_c], dtype=np.int32)
                                     cv2.polylines(snap, [pts_c.reshape(-1, 1, 2)], False, (0, 0, 255), 2, cv2.LINE_AA)
@@ -10933,7 +11312,16 @@ class PerVideoIDTrackerApp:
                         if valid_dips else "None"
                     )
 
-                    run_with_faded_ladder = np.minimum(r_faded, clean_canvas)
+                    if r_faded is not None and clean_canvas is not None:
+                        if clean_canvas.shape[:2] != r_faded.shape[:2]:
+                            clean_canvas = cv2.resize(clean_canvas, (r_faded.shape[1], r_faded.shape[0]))
+                        run_with_faded_ladder = np.minimum(r_faded, clean_canvas)
+                    elif r_faded is not None:
+                        run_with_faded_ladder = r_faded.copy()
+                    elif clean_canvas is not None:
+                        run_with_faded_ladder = clean_canvas.copy()
+                    else:
+                        run_with_faded_ladder = np.full((max(64, int(r_rh)), max(64, int(r_rw)), 3), 255, dtype=np.uint8)
 
                     if z_active:
                         cv2.line(run_with_faded_ladder, (int(r_z1), r_ry), (int(r_z1), r_ry + r_rh), (150, 150, 150), 1, cv2.LINE_AA)
@@ -11023,7 +11411,14 @@ class PerVideoIDTrackerApp:
 
                 saved_runs_for_video = len(runs)
                 if saved_runs_for_video > 0:
-                    master_faded_clean = np.minimum(faded_bg_template, master_white_canvas)
+                    if faded_bg_template is not None and master_white_canvas is not None:
+                        if master_white_canvas.shape[:2] != faded_bg_template.shape[:2]:
+                            master_white_canvas = cv2.resize(master_white_canvas, (faded_bg_template.shape[1], faded_bg_template.shape[0]))
+                        master_faded_clean = np.minimum(faded_bg_template, master_white_canvas)
+                    elif faded_bg_template is not None:
+                        master_faded_clean = faded_bg_template.copy()
+                    else:
+                        master_faded_clean = master_white_canvas.copy() if master_white_canvas is not None else first_frame.copy()
                     master_faded = master_faded_clean.copy()
                     summary_title = f"ID #{animal_id} Summary ({saved_runs_for_video} runs) - {video_name}"
                     cv2.putText(master_faded, summary_title, (25, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 0, 0), 2)
@@ -11058,7 +11453,102 @@ class PerVideoIDTrackerApp:
                 self.update_row_status(uid, f"Saved ({saved_runs_for_video} runs)")
                 self.log(f"✔ Saved: {video_name} -> ID #{animal_id} ({saved_runs_for_video} runs)")
 
+            # Export paired overhead lateral drift & cross-camera summary CSVs if moving-camera overhead recordings were analyzed
+            overhead_snap = list(getattr(self, "_pending_overhead_results", []) or [])
+            if overhead_snap:
+                ov_csv = os.path.join(self.output_base_dir, "felulrol_drift_adatok.csv")
+                ov_headers = [
+                    "Egyed_ID", "Felulrol_Video", "Futas_Sorszam", "Irany",
+                    "Belepesi_Ido_mp", "Kilepesi_Ido_mp", "Athaladasi_Ido_mp",
+                    "Megtett_Ut_cm", "Atlagsebesseg_cm_mp", "Max_Sebesseg_cm_mp",
+                    "Lateral_Drift_Mean_Abs_cm", "Lateral_Drift_SD_cm", "Lateral_Drift_Max_cm",
+                    "Lateral_Bias_cm", "Lateral_Total_Travel_cm", "Straightness_Index",
+                ]
+                with open(ov_csv, "w", newline="", encoding="utf-8-sig") as f_ov:
+                    w_ov = csv.writer(f_ov, delimiter=";")
+                    w_ov.writerow(ov_headers)
+                    for ov_res in overhead_snap:
+                        for r_ov in ov_res.get("runs", []):
+                            w_ov.writerow([
+                                self._sanitize_csv_cell(str(ov_res["subject_id"])),
+                                self._sanitize_csv_cell(str(ov_res["video_name"])),
+                                r_ov["run_num"],
+                                self._sanitize_csv_cell(str(r_ov["direction"])),
+                                f"{r_ov['start_time_s']:.3f}",
+                                f"{r_ov['end_time_s']:.3f}",
+                                f"{r_ov['transit_time_s']:.3f}",
+                                f"{r_ov['path_len_cm']:.2f}",
+                                f"{r_ov['avg_speed_cm_s']:.2f}",
+                                f"{r_ov['max_speed_cm_s']:.2f}",
+                                f"{r_ov['lateral_drift_mean_abs_cm']:.3f}",
+                                f"{r_ov['lateral_drift_sd_cm']:.3f}",
+                                f"{r_ov['lateral_drift_max_cm']:.3f}",
+                                f"{r_ov['lateral_bias_cm']:+.3f}",
+                                f"{r_ov['lateral_total_travel_cm']:.2f}",
+                                f"{r_ov['straightness_index']:.4f}",
+                            ])
+                self.log(f"Overhead Drift CSV: {os.path.abspath(ov_csv)}")
+
+                if results_to_export:
+                    ov_by_id = {str(ov_r["subject_id"]): ov_r for ov_r in overhead_snap}
+                    paired_csv = os.path.join(self.output_base_dir, "parositott_osszesito.csv")
+                    paired_headers = [
+                        "Egyed_ID", "MTS_Video", "MTS_Runs",
+                        "MTS_Mean_Transit_s", "MTS_Mean_Speed_cm_s", "MTS_Total_Paw_Faults",
+                        "MTS_Forepaw_Faults", "MTS_Hindpaw_Faults", "MTS_Nose_Dips", "MTS_Scale_px_per_cm",
+                        "Felulrol_Video", "Felulrol_Runs",
+                        "Felulrol_Mean_Transit_s", "Felulrol_Mean_Speed_cm_s",
+                        "Felulrol_Mean_Drift_SD_cm", "Felulrol_Max_Drift_cm", "Felulrol_Mean_Bias_cm",
+                        "Speed_Diff_Pct",
+                    ]
+                    with open(paired_csv, "w", newline="", encoding="utf-8-sig") as f_pr:
+                        w_pr = csv.writer(f_pr, delimiter=";")
+                        w_pr.writerow(paired_headers)
+                        for res in results_to_export:
+                            sid = str(res["animal_id"])
+                            r_list = res.get("runs", [])
+                            px_cm = res["roi_data"][15] if len(res.get("roi_data", ())) > 15 else 0.0
+                            mts_t = float(np.mean([rx["transit_time"] for rx in r_list])) if r_list else 0.0
+                            mts_v = float(np.mean([rx["avg_speed_cm_s"] for rx in r_list])) if r_list else 0.0
+                            paws = fore = hind = nose = 0
+                            for rx in r_list:
+                                for d in rx.get("dips", []):
+                                    if not d.get("valid", True):
+                                        continue
+                                    code = d.get("dlc_code")
+                                    sub = d.get("dlc_subcode")
+                                    if code == "PAW":
+                                        paws += 1
+                                        if sub == "HINDPAW":
+                                            hind += 1
+                                        else:
+                                            fore += 1
+                                    elif code == "NOSE":
+                                        nose += 1
+                            ov = ov_by_id.get(sid)
+                            ov_runs = ov.get("runs", []) if ov else []
+                            ov_name = ov["video_name"] if ov else ""
+                            ov_t = float(np.mean([rx["transit_time_s"] for rx in ov_runs])) if ov_runs else 0.0
+                            ov_v = float(np.mean([rx["avg_speed_cm_s"] for rx in ov_runs])) if ov_runs else 0.0
+                            ov_sd = float(np.mean([rx["lateral_drift_sd_cm"] for rx in ov_runs])) if ov_runs else 0.0
+                            ov_mx = float(np.max([rx["lateral_drift_max_cm"] for rx in ov_runs])) if ov_runs else 0.0
+                            ov_bias = float(np.mean([rx["lateral_bias_cm"] for rx in ov_runs])) if ov_runs else 0.0
+                            spd_diff_pct = ((mts_v - ov_v) / max(0.1, ov_v) * 100.0) if (mts_v > 0 and ov_v > 0) else 0.0
+                            w_pr.writerow([
+                                self._sanitize_csv_cell(sid), self._sanitize_csv_cell(str(res["video_name"])), len(r_list),
+                                f"{mts_t:.2f}", f"{mts_v:.2f}", paws, fore, hind, nose, f"{px_cm:.2f}",
+                                self._sanitize_csv_cell(str(ov_name)), len(ov_runs),
+                                f"{ov_t:.2f}" if ov_runs else "",
+                                f"{ov_v:.2f}" if ov_runs else "",
+                                f"{ov_sd:.3f}" if ov_runs else "",
+                                f"{ov_mx:.3f}" if ov_runs else "",
+                                f"{ov_bias:+.3f}" if ov_runs else "",
+                                f"{spd_diff_pct:+.1f}%" if (mts_v > 0 and ov_v > 0) else "",
+                            ])
+                    self.log(f"Paired Summary CSV: {os.path.abspath(paired_csv)}")
+
             self.pending_results.clear()
+            self._pending_overhead_results.clear()
             self.log("\n==========================================")
             self.log("ALL EXPORTS COMPLETED SUCCESSFULLY!")
             self.log(f"Master CSV: {os.path.abspath(master_csv)}")

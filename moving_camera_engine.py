@@ -25,6 +25,23 @@ def needs_deinterlace(video_path: str) -> bool:
     return os.path.splitext(str(video_path or ""))[1].lower() in MOVING_VIDEO_EXTS
 
 
+def save_image_unicode(path: str, img: np.ndarray, quality: int = 92) -> bool:
+    """Saves an image safely even when the target path contains accented/non-ASCII characters."""
+    if img is None:
+        return False
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    ext = os.path.splitext(path)[1].lower() or ".jpg"
+    params = [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)] if ext in (".jpg", ".jpeg") else []
+    ok, buf = cv2.imencode(ext, img, params)
+    if not ok:
+        return False
+    with open(path, "wb") as fh:
+        fh.write(buf.tobytes())
+    return True
+
+
 def deinterlace_frame(bgr: np.ndarray) -> np.ndarray:
     """
     Blend-deinterlaces even/odd scanlines to eliminate 1080i combing artifacts
@@ -2879,24 +2896,28 @@ def analyze_moving_camera_video(
             lg_pano = int(round(pw_vis * 0.12))
             rg_pano = int(round(pw_vis * 0.88))
 
-    # Draw subtle global rail curve & Start/Finish gate markers on panorama images
+    # Draw global curved rail & curved red fault line + Start/Finish gate markers on panorama images
     xs_v = np.arange(pw_vis, dtype=np.int32)
     rail_ys_v = np.clip(
         np.round(np.interp(xs_v / max(0.05, vis_scale), xs_u_s, rail_y_s) * vis_scale), 4, ph_vis - 4
     ).astype(np.int32)
+    fault_ys_v = np.clip(np.round(rail_ys_v + 4.0 * vis_scale), 4, ph_vis - 4).astype(np.int32)
     pts_rail_v = np.stack([xs_v, rail_ys_v], axis=1).reshape(-1, 1, 2)
+    pts_fault_v = np.stack([xs_v, fault_ys_v], axis=1).reshape(-1, 1, 2)
     cv2.polylines(pano_vis, [pts_rail_v], False, (255, 200, 0), 1, cv2.LINE_AA)
+    cv2.polylines(pano_vis, [pts_fault_v], False, (0, 0, 255), 2, cv2.LINE_AA)
     cv2.polylines(pano_faded, [pts_rail_v], False, (190, 205, 220), 2, cv2.LINE_AA)
+    cv2.polylines(pano_faded, [pts_fault_v], False, (165, 165, 235), 2, cv2.LINE_AA)
     for img_p in (pano_vis, pano_faded):
         cv2.line(img_p, (lg_pano, int(ph_vis * 0.12)), (lg_pano, int(ph_vis * 0.88)), (60, 190, 60), 2, cv2.LINE_AA)
         cv2.line(img_p, (rg_pano, int(ph_vis * 0.12)), (rg_pano, int(ph_vis * 0.88)), (60, 60, 220), 2, cv2.LINE_AA)
 
     os.makedirs(output_dir, exist_ok=True)
     pano_out_path = os.path.join(output_dir, f"egyed_{safe_id}_panorama.jpg")
-    cv2.imwrite(pano_out_path, pano_vis)
+    save_image_unicode(pano_out_path, pano_vis)
     if audit_dir:
         os.makedirs(audit_dir, exist_ok=True)
-        cv2.imwrite(os.path.join(audit_dir, f"{safe_id}_panorama.jpg"), pano_vis)
+        save_image_unicode(os.path.join(audit_dir, f"{safe_id}_panorama.jpg"), pano_vis)
 
     pano_vis_buf = encode_fn(pano_vis)
     pano_faded_buf = encode_fn(pano_faded)
@@ -3354,7 +3375,7 @@ class OverheadCorridorAnalyzer:
                 cv2.circle(vis_cal, (int(qx), int(qy)), 10, (0, 0, 255), -1)
             cv2.putText(vis_cal, f"ID #{subject_id} Overhead Quad", (30, 55), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 0), 3)
             scale_vis = min(1.0, 1000.0 / max(vis_cal.shape[:2]))
-            cv2.imwrite(
+            save_image_unicode(
                 os.path.join(audit_dir, f"{safe_id}_felulrol_calib.jpg"),
                 cv2.resize(vis_cal, (int(vis_cal.shape[1] * scale_vis), int(vis_cal.shape[0] * scale_vis))),
             )
@@ -3402,7 +3423,7 @@ class OverheadCorridorAnalyzer:
                     (220, 220, 220),
                     1,
                 )
-            cv2.imwrite(os.path.join(audit_dir, f"{safe_id}_felulrol_drift.jpg"), panel)
+            save_image_unicode(os.path.join(audit_dir, f"{safe_id}_felulrol_drift.jpg"), panel)
 
         return {
             "subject_id": str(subject_id),

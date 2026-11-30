@@ -110,6 +110,23 @@ def decode_frame_jpg(buf: Optional[bytes]) -> Optional[np.ndarray]:
     return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
+def save_image_unicode(path: str, img: np.ndarray, quality: int = 92) -> bool:
+    """Saves an image safely even when the target path contains accented/non-ASCII characters."""
+    if img is None:
+        return False
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    ext = os.path.splitext(path)[1].lower() or ".jpg"
+    params = [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)] if ext in (".jpg", ".jpeg") else []
+    ok, buf = cv2.imencode(ext, img, params)
+    if not ok:
+        return False
+    with open(path, "wb") as fh:
+        fh.write(buf.tobytes())
+    return True
+
+
 def compute_clean_hotpad_bg(cap: cv2.VideoCapture, num_samples: int = 30) -> Optional[np.ndarray]:
     """
     Computes a clean empty-plate BGR background image.
@@ -1469,7 +1486,7 @@ def _render_hotpad_contact_sheet(res: dict[str, Any], out_path: str) -> None:
         canvas[y0 : y0 + 480, x0 : x0 + 270] = tile
 
     canvas[64 + grid_h :, :] = timeline_img
-    cv2.imwrite(out_path, canvas)
+    save_image_unicode(out_path, canvas)
 
 
 def _render_hotpad_audit_video(res: dict[str, Any], out_mp4: str) -> None:
@@ -1620,7 +1637,7 @@ def export_hotpad_results(
             vis0 = t0_img.copy()
             draw_topview_skeleton(vis0, res.get("t0_keypoints"))
             cv2.putText(vis0, f"ID #{sid} | t0={t0:.2f}s (Timer 0.00s)", (24, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (16, 255, 160), 2)
-            cv2.imwrite(os.path.join(subj_dir, f"egyed_{safe_id}_t0_start.jpg"), vis0)
+            save_image_unicode(os.path.join(subj_dir, f"egyed_{safe_id}_t0_start.jpg"), vis0)
 
         subj_event_rows = []
         ev_str_parts = []
@@ -1638,7 +1655,7 @@ def export_hotpad_results(
                         f"ID #{sid} | #{idx} {ev['type_label_hu']} | {ev['start_rel_s']:.2f}s - {ev['end_rel_s']:.2f}s",
                         (24, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.85, col, 2,
                     )
-                    cv2.imwrite(
+                    save_image_unicode(
                         os.path.join(subj_dir, f"egyed_{safe_id}_esemeny_{idx}_{ev['type_code'].lower()}_{ev['start_rel_s']:.2f}s.jpg"),
                         vis_e,
                     )

@@ -850,17 +850,17 @@ class TestReviewAndRefactoringImprovements(unittest.TestCase):
             self.assertIn("...", short_txt)
             self.assertLessEqual(len(short_txt), 48)
 
-            # Queue control state toggling must disable/enable the actual UI buttons
+            # Queue control state toggling must disable/enable the clinical queue & mode buttons
             app._set_queue_controls_state("disabled")
             for btn_name in (
+                "btn_add_folder",
                 "btn_add_vid",
-                "btn_add_url",
                 "btn_edit_id",
                 "btn_remove_vid",
                 "btn_clear_vid",
-                "btn_load_prof_main",
-                "btn_save_prof_main",
-                "btn_train_ai",
+                "btn_mode_fixed",
+                "btn_mode_moving",
+                "btn_mode_hotpad",
                 "btn_change_dir",
             ):
                 btn_widget = getattr(app, btn_name, None)
@@ -868,9 +868,10 @@ class TestReviewAndRefactoringImprovements(unittest.TestCase):
                 self.assertIn("disabled", str(btn_widget.cget("state")))
 
             app._set_queue_controls_state("normal")
-            for btn_name in ("btn_add_vid", "btn_add_url", "btn_edit_id", "btn_remove_vid", "btn_clear_vid"):
+            for btn_name in ("btn_add_folder", "btn_add_vid", "btn_edit_id", "btn_remove_vid", "btn_clear_vid", "btn_mode_fixed", "btn_mode_moving", "btn_mode_hotpad"):
                 btn_widget = getattr(app, btn_name)
                 self.assertIn("normal", str(btn_widget.cget("state")))
+            self.assertTrue(hasattr(app, "menubar"))
         finally:
             try:
                 root.destroy()
@@ -1382,6 +1383,168 @@ class TestWindowsPlatformCompatibility(unittest.TestCase):
             self.assertEqual(res_by_uid["u1"][:6], (30, 40, 550, 150, 85, 515))
             self.assertEqual(res_by_uid["u2"][:6], (45, 50, 520, 140, 110, 490))
             self.assertEqual(res_by_uid["u3"][:6], (45, 50, 520, 140, 110, 490))
+
+    def test_curved_static_fault_line_fit_and_1d_dip_detection(self):
+        app = mt.PerVideoIDTrackerApp.__new__(mt.PerVideoIDTrackerApp)
+        app.kernel_small = np.ones((3, 3), np.uint8)
+        app.kernel_grad_3 = np.ones((3, 3), np.uint8)
+        app.kernel_horiz = np.ones((5, 19), np.uint8)
+        app.kernel_upper_bridge = np.ones((5, 29), np.uint8)
+        app.kernel_fill = np.ones((7, 7), np.uint8)
+        app.kernel_blackhat_13 = mt.cv2.getStructuringElement(mt.cv2.MORPH_RECT, (13, 13))
+        app.kernel_torso_open = mt.cv2.getStructuringElement(mt.cv2.MORPH_ELLIPSE, (7, 7))
+        app._run_flags = {"use_yolo_fusion": False, "lock_lr_active": False, "use_comma": True}
+        with unittest.mock.patch.object(mt.ParallelYoloOpenCVEngine, "_init_yolo", return_value=None):
+            app.hybrid_locator = mt.ParallelYoloOpenCVEngine(lambda _: None)
+        app.auto_engine = mt.AutoAdaptiveLadderEngine(lambda _m: None)
+        rh, rw = 160, 320
+        base_gray = np.full((rh, rw), 225, dtype=np.uint8)
+        rung_ys = []
+        rung_pts = []
+        half_w = rw * 0.5
+        for x in range(18, rw - 16, 16):
+            xn = (x - half_w) / half_w
+            ry_x = int(round(92.0 - 16.0 * (1.0 - xn * xn)))  # Arches 16 px higher in middle
+            rung_ys.append(ry_x)
+            rung_pts.append([float(x), float(ry_x)])
+            mt.cv2.line(base_gray, (x, ry_x - 3), (x + 2, ry_x + 3), 42, 3)
+
+        pts_arr = np.asarray(rung_pts, dtype=np.float32).reshape(-1, 1, 2)
+        offsets_3pt = app.auto_engine.fit_static_fault_curve_3pt(base_gray, 84, 130, rung_pts=pts_arr)
+        self.assertGreater(abs(offsets_3pt[1] - offsets_3pt[0]), 6.0)
+
+        fault_curve = mt.build_curved_fault_from_3pt(rw, rh, 98, offsets_3pt)
+        self.assertEqual(fault_curve.shape, (rw,))
+        self.assertLess(int(fault_curve[rw // 2]), int(fault_curve[20]))
+
+        inv_ladder = mt.cv2.bitwise_not(app._create_ladder_mask(base_gray, 130, fault_y_local=fault_curve))
+        elastic = mt.ElasticLadderTracker(base_gray, inv_ladder, pts_arr, fault_curve)
+        self.assertEqual(elastic.cached_fault_curve.shape, (rw,))
+        self.assertLess(int(elastic.cached_fault_curve[rw // 2]), int(elastic.cached_fault_curve[20]))
+
+        # Mouse in middle where curved fault line is ~89px (far higher than straight edges ~105px)
+        crop = mt.cv2.cvtColor(base_gray, mt.cv2.COLOR_GRAY2BGR)
+        mt.cv2.ellipse(crop, (160, 56), (42, 20), 0, 0, 360, (35, 35, 35), -1)
+        f_mid = int(fault_curve[160])
+        crop[70 : f_mid + 16, 157:165] = (112, 116, 220)  # Pink paw dipping below arched curve
+
+        detected, mask, bbox, skin_map = app._detect_mouse_on_crop(
+            crop, base_gray, inv_ladder, rw, rh, dark_t=135, diff_t=22,
+            fault_y_local=fault_curve, return_skin=True, use_yolo=False,
+        )
+        self.assertTrue(detected)
+        is_dip, dip_x, dip_y, _, dip_depth, _ = app._check_real_dip_below_line(
+            mask, fault_curve, crop=crop, bbox=bbox, inv_ladder_mask=inv_ladder,
+            return_meta=True, skin_map=skin_map, gray=mt.cv2.cvtColor(crop, mt.cv2.COLOR_BGR2GRAY),
+        )
+        self.assertTrue(is_dip)
+        self.assertGreater(dip_depth, 6.0)
+
+        # Poly fit roundtrip matches fault_curve within 1.5px across the ROI
+        poly = mt.fit_poly_from_fault_curve(fault_curve, roi_x=20, roi_y=40, frame_w=400)
+        reconstructed = mt.eval_fault_curve_poly_local(poly, 400, 240)[20 : 20 + rw] - 40
+        self.assertLessEqual(float(np.max(np.abs(reconstructed - fault_curve))), 1.5)
+
+    def test_recursive_folder_discovery_disambiguates_ids_and_uids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "0. nap"))
+            os.makedirs(os.path.join(tmp, "07.20"))
+            os.makedirs(os.path.join(tmp, "Egyed_1_eredmenyek"))
+            v1 = os.path.join(tmp, "0. nap", "1.MTS")
+            v2 = os.path.join(tmp, "07.20", "1.MTS")
+            v3 = os.path.join(tmp, "0. nap", "10 felulrol.MOV")
+            ign_dot = os.path.join(tmp, "0. nap", "._1.MTS")
+            ign_out = os.path.join(tmp, "Egyed_1_eredmenyek", "ignored.mp4")
+            for p in (v1, v2, v3, ign_dot, ign_out):
+                with open(p, "wb") as f:
+                    f.write(b"0")
+
+            found = mt.discover_videos_in_folder(tmp)
+            self.assertEqual(len(found), 3)
+            self.assertNotIn(ign_dot, found)
+            self.assertNotIn(ign_out, found)
+
+            try:
+                root = mt.tk.Tk()
+                root.withdraw()
+            except mt.tk.TclError:
+                self.skipTest("Tk display not available")
+                return
+            try:
+                with unittest.mock.patch.object(mt.ParallelYoloOpenCVEngine, "_init_yolo", return_value=None):
+                    app = mt.PerVideoIDTrackerApp(root)
+                added = app._append_video_list(found, root_dir=tmp)
+                self.assertEqual(added, 3)
+                ids = [it["id"] for it in app.video_data]
+                self.assertEqual(len(ids), len(set(ids)))
+                self.assertIn("0_nap__1", ids)
+                self.assertIn("07_20__1", ids)
+
+                # Deleting middle row and adding another file must never collide on Treeview uid
+                first_uid = app.video_data[0]["uid"]
+                app.tree.selection_set(first_uid)
+                app.remove_selected_video()
+                v4 = os.path.join(tmp, "extra.mp4")
+                with open(v4, "wb") as f:
+                    f.write(b"0")
+                app._append_video_list([v4], root_dir=tmp)
+                uids = [it["uid"] for it in app.video_data]
+                self.assertEqual(len(uids), len(set(uids)))
+            finally:
+                root.destroy()
+
+    def test_three_mode_selector_exclusivity_and_clinical_theme(self):
+        try:
+            root = mt.tk.Tk()
+            root.withdraw()
+        except mt.tk.TclError:
+            self.skipTest("Tk display not available")
+            return
+        try:
+            with unittest.mock.patch.object(mt.ParallelYoloOpenCVEngine, "_init_yolo", return_value=None):
+                app = mt.PerVideoIDTrackerApp(root)
+            self.assertEqual(app.PALETTE["bg_main"], "#EEF2F6")
+            self.assertEqual(app.PALETTE["bg_card"], "#FFFFFF")
+
+            app.set_analysis_mode("moving")
+            self.assertTrue(app.var_moving_camera.get())
+            self.assertFalse(app.var_hotpad_mode.get())
+            self.assertEqual(app.btn_mode_moving.cget("style"), "ModeActive.TButton")
+            self.assertEqual(app.btn_mode_fixed.cget("style"), "ModeIdle.TButton")
+
+            app.set_analysis_mode("hotpad")
+            self.assertFalse(app.var_moving_camera.get())
+            self.assertTrue(app.var_hotpad_mode.get())
+            self.assertEqual(app.btn_mode_hotpad.cget("style"), "ModeActive.TButton")
+
+            app.set_analysis_mode("fixed")
+            self.assertFalse(app.var_moving_camera.get())
+            self.assertFalse(app.var_hotpad_mode.get())
+            self.assertEqual(app.btn_mode_fixed.cget("style"), "ModeActive.TButton")
+
+            app.open_advanced_settings_dialog()
+            for w in app.root.winfo_children():
+                if isinstance(w, mt.tk.Toplevel):
+                    w.destroy()
+            app.toggle_language()
+            app.toggle_language()
+        finally:
+            root.destroy()
+
+    def test_unicode_image_export_moving_and_hotpad(self):
+        import hotpad_engine as hpe
+        import moving_camera_engine as mce
+        with tempfile.TemporaryDirectory() as tmp:
+            acc_dir = os.path.join(tmp, "1. kör", "félidő")
+            p_mc = os.path.join(acc_dir, "teszt_őű_pano.jpg")
+            p_hp = os.path.join(acc_dir, "teszt_őű_hotpad.jpg")
+            img = np.full((60, 80, 3), 120, dtype=np.uint8)
+            self.assertTrue(mce.save_image_unicode(p_mc, img))
+            self.assertTrue(hpe.save_image_unicode(p_hp, img))
+            self.assertTrue(os.path.exists(p_mc))
+            self.assertTrue(os.path.exists(p_hp))
+            self.assertIsNotNone(mt.read_image_unicode(p_mc))
+            self.assertIsNotNone(mt.read_image_unicode(p_hp))
 
 
 if __name__ == "__main__":
