@@ -316,6 +316,186 @@ class TestHotpadEngine(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_compute_clean_hotpad_bg_ignores_frame0_exposure_flash(self):
+        bg = _make_synthetic_bg()
+        fps = 20.0
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = os.path.join(tmp, "flash_start.mp4")
+            wr = cv2.VideoWriter(vid, cv2.VideoWriter_fourcc(*"mp4v"), fps, (360, 640))
+            for i in range(100):
+                if i < 5:
+                    fr = np.full_like(bg, 248)  # frame-0 overexposure flash
+                elif i < 40:
+                    fr = bg.copy()
+                else:
+                    fr = bg.copy()
+                    _draw_synthetic_mouse(fr, 180, 320)
+                wr.write(fr)
+            wr.release()
+
+            cap = cv2.VideoCapture(vid)
+            recovered = hpe.compute_clean_hotpad_bg(cap)
+            cap.release()
+            self.assertIsNotNone(recovered)
+            # Recovered dark plate region must reflect bg, not the 248 white flash
+            plate_patch_diff = np.abs(recovered[100:200, 100:260].astype(np.float32) - bg[100:200, 100:260].astype(np.float32))
+            self.assertLess(float(np.mean(plate_patch_diff)), 12.0)
+
+    def test_presence_scan_180deg_bottom_tube_climb_and_camera_pickup(self):
+        bg = _make_synthetic_bg()
+        pi = hpe.detect_hotpad_plate_roi(bg)
+        fps = 20.0
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = os.path.join(tmp, "rotated_180.mp4")
+            wr = cv2.VideoWriter(vid, cv2.VideoWriter_fourcc(*"mp4v"), fps, (360, 640))
+            for i in range(int(10.0 * fps)):
+                t = i / fps
+                fr = bg.copy()
+                if 1.0 <= t < 2.2:
+                    # 180-deg drop-in touching bottom strip
+                    cv2.rectangle(fr, (110, 555), (250, 640), (190, 210, 220), -1)
+                    _draw_synthetic_mouse(fr, 180, 540)
+                elif 2.2 <= t < 5.0:
+                    _draw_synthetic_mouse(fr, 180, 320)
+                elif 5.0 <= t < 8.0:
+                    # Mouse climbs onto bottom border/tube mid-trial -> border_entry must NOT end t_end
+                    _draw_synthetic_mouse(fr, 180, 616, length=80, width=40, angle_deg=0.0)
+                elif t >= 8.0:
+                    # Global camera pickup shifts entire scene luminance/edges
+                    fr[:] = (210, 215, 220)
+                wr.write(fr)
+            wr.release()
+
+            cap = cv2.VideoCapture(vid)
+            pres = hpe.scan_video_presence(cap, bg, pi, cutoff_sec=30.0)
+            cap.release()
+            self.assertGreaterEqual(pres["t0_sec"], 2.0)
+            self.assertLessEqual(pres["t0_sec"], 2.6)
+            self.assertGreaterEqual(pres["t_end_sec"], 7.7)
+            self.assertLessEqual(pres["t_end_sec"], 8.3)
+            self.assertFalse(pres["cutoff_reached"])
+
+    def test_head_scale_enlargement_vs_hidden_head_and_glitched_nose(self):
+        bg = _make_synthetic_bg()
+        pi = hpe.detect_hotpad_plate_roi(bg)
+        fps = 20.0
+        n_frames = int(12.0 * fps)
+        records = []
+        kps = []
+
+        for i in range(n_frames):
+            t = i / fps
+            cx, cy = 180.0, 320.0
+            torso_maj = 110.0
+            torso_asp = 2.0
+            ed = 30.0
+            nose = (cx, cy - 60.0)
+            neck = (cx, cy - 35.0)
+            mid = (cx, cy)
+            mb2 = (cx, cy + 35.0)
+            tail = (cx, cy + 60.0)
+            le = (cx - ed * 0.5, cy - 42.0)
+            re = (cx + ed * 0.5, cy - 42.0)
+            lh = (cx - 18.0, cy + 32.0)
+            rh = (cx + 18.0, cy + 32.0)
+            contour_pts = np.array(
+                [[cx - 20, cy - 64], [cx + 20, cy - 64], [cx + 22, cy + 56], [cx - 22, cy + 56]],
+                dtype=np.int16,
+            )
+            over_wall = 0.0
+
+            if 2.0 <= t < 3.6:
+                # Wall rearing onto left cardboard wall (x=25..55 outside plate_mask) + enlarged ears
+                cx, cy = 72.0, 320.0
+                torso_maj = 76.0
+                torso_asp = 1.35
+                ed = 40.0
+                nose = (34.0, cy)
+                neck = (56.0, cy)
+                mid = (cx, cy)
+                mb2 = (cx + 22.0, cy)
+                tail = (cx + 38.0, cy)
+                le = (50.0, cy - ed * 0.5)
+                re = (50.0, cy + ed * 0.5)
+                lh = (cx + 16.0, cy - 16.0)
+                rh = (cx + 16.0, cy + 16.0)
+                contour_pts = np.array(
+                    [[28, cy - 22], [110, cy - 22], [110, cy + 22], [28, cy + 22]],
+                    dtype=np.int16,
+                )
+                over_wall = 0.28
+            elif 4.5 <= t < 5.5:
+                # Flat 4-paw frame where nose keypoint glitches posteriorly behind neck onto back:
+                # head_midpoint/ears stay anterior so no false paw licking must fire.
+                nose_glitched = (cx, cy + 10.0)
+                row = _make_kp_row(nose_glitched, neck, mid, tail, le, re, lh, rh, mb2)
+                row[hpe.BP_IDX["head_midpoint"]] = [cx, cy - 48.0, 0.92]
+                kps.append(row)
+                records.append({
+                    "frame_idx": i,
+                    "sec": t,
+                    "hand_present": False,
+                    "mouse_present": True,
+                    "bbox": (int(cx - 22), int(cy - 64), 44, 120),
+                    "area": 3600.0,
+                    "centroid": (cx, cy),
+                    "touching_top": False,
+                    "aspect": torso_asp,
+                    "torso_major": torso_maj,
+                    "torso_aspect": torso_asp,
+                    "over_wall_frac": over_wall,
+                    "contour_pts": contour_pts,
+                    "pink_paw_score": 0.02,
+                })
+                continue
+            elif 7.0 <= t < 9.0:
+                # Paw licking: compact rounded body, shrunk anterior silhouette & tucked nose
+                torso_maj = 72.0
+                torso_asp = 1.20
+                mid = (cx, cy)
+                mb2 = (cx, cy + 26.0)
+                tail = (cx, cy + 40.0)
+                lh = (cx - 18.0, cy + 18.0)
+                rh = (cx + 18.0, cy + 18.0)
+                nose = (cx - 10.0, cy - 16.0)
+                neck = (cx, cy - 20.0)
+                le = (cx - 11.0, cy - 18.0)
+                re = (cx + 11.0, cy - 18.0)
+                contour_pts = np.array(
+                    [[cx - 24, cy - 22], [cx + 24, cy - 22], [cx + 26, cy + 40], [cx - 26, cy + 40]],
+                    dtype=np.int16,
+                )
+
+            row = _make_kp_row(nose, neck, mid, tail, le, re, lh, rh, mb2)
+            if 7.0 <= t < 9.0:
+                row[hpe.BP_IDX["head_midpoint"]] = [cx - 5.0, cy - 18.0, 0.85]
+            kps.append(row)
+            records.append({
+                "frame_idx": i,
+                "sec": t,
+                "hand_present": False,
+                "mouse_present": True,
+                "bbox": (int(cx - 22), int(cy - 64), 44, 120),
+                "area": 3600.0,
+                "centroid": (cx, cy),
+                "touching_top": False,
+                "aspect": torso_asp,
+                "torso_major": torso_maj,
+                "torso_aspect": torso_asp,
+                "over_wall_frac": over_wall,
+                "contour_pts": contour_pts,
+                "pink_paw_score": 0.02,
+            })
+
+        feats = hpe.extract_hotpad_features(records, np.stack(kps, axis=0), pi, fps=fps, stride=1)
+        events = hpe.detect_hotpad_events(feats, records, t0_sec=0.0, t_end_sec=11.95)
+        rear_evs = [e for e in events if e["type_code"] == hpe.EVENT_REARING]
+        lick_evs = [e for e in events if e["type_code"] == hpe.EVENT_PAW_LICKING]
+        self.assertTrue(any(1.8 <= e["start_rel_s"] <= 3.5 for e in rear_evs))
+        self.assertTrue(any(6.8 <= e["start_rel_s"] <= 8.5 for e in lick_evs))
+        # Glitched posterior nose during flat 4-paw walking (4.5..5.5s) must NOT trigger PAW_LICKING
+        self.assertFalse(any(4.0 <= e["peak_rel_s"] <= 6.2 for e in lick_evs))
+
 
 if __name__ == "__main__":
     unittest.main()

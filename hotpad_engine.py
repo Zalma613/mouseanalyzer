@@ -130,8 +130,8 @@ def save_image_unicode(path: str, img: np.ndarray, quality: int = 92) -> bool:
 def compute_clean_hotpad_bg(cap: cv2.VideoCapture, num_samples: int = 30) -> Optional[np.ndarray]:
     """
     Computes a clean empty-plate BGR background image.
-    Prefers static empty early frames when available; falls back to temporal median
-    across the full recording if the mouse is already present on frame 0.
+    Skips initial auto-exposure frames, discards luminance outliers (flashes / camera pickup),
+    and prefers quiet early empty frames when available.
     """
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     if total_frames <= 0:
@@ -139,26 +139,38 @@ def compute_clean_hotpad_bg(cap: cv2.VideoCapture, num_samples: int = 30) -> Opt
         ok, fr = cap.read()
         return fr if ok else None
 
-    idxs = np.linspace(0, max(0, total_frames - 2), min(num_samples, total_frames), dtype=int)
+    start_skip = min(20, max(0, total_frames // 15))
+    end_idx = max(start_skip, total_frames - 2)
+    idxs = np.linspace(start_skip, end_idx, min(num_samples, max(1, end_idx - start_skip + 1)), dtype=int)
     samples = []
+    lums = []
     for idx in idxs:
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
         ok, fr = cap.read()
         if ok and fr is not None:
             samples.append(fr)
+            lums.append(float(np.mean(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))))
     if not samples:
         return None
 
-    median_bg = np.median(np.stack(samples, axis=0), axis=0).astype(np.uint8)
+    med_lum = float(np.median(lums))
+    inliers = [s for s, lm in zip(samples, lums, strict=False) if abs(lm - med_lum) <= 18.0]
+    if len(inliers) < 3:
+        inliers = samples
+    median_bg = np.median(np.stack(inliers, axis=0), axis=0).astype(np.uint8)
 
-    # Check if early frames (first ~1.5s or first 5 frames) are empty relative to median_bg
+    # Prefer quiet early empty frames (skipping frame-0 exposure ramp)
     early_frames = []
-    for fi in range(0, min(total_frames, 36), 6):
+    early_end = min(total_frames, start_skip + 48)
+    for fi in range(start_skip, early_end, 6):
         cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
         ok, fr = cap.read()
         if ok and fr is not None:
+            lum = float(np.mean(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)))
+            if abs(lum - med_lum) > 18.0:
+                continue
             diff_pct = float(np.mean(np.max(cv2.absdiff(fr, median_bg), axis=2) > 26))
-            if diff_pct < 0.015:
+            if diff_pct < 0.018:
                 early_frames.append(fr)
 
     if len(early_frames) >= 2:
@@ -168,8 +180,9 @@ def compute_clean_hotpad_bg(cap: cv2.VideoCapture, num_samples: int = 30) -> Opt
 
 def detect_hotpad_plate_roi(bg_bgr: np.ndarray) -> dict[str, Any]:
     """
-    Segments the black hotpad surface from surrounding cardboard walls and top tubes.
-    Fills specular glare holes inside the plate contour and computes wall distance transform.
+    Segments the black hotpad surface from surrounding cardboard walls and tubes.
+    Fills specular glare holes inside the plate contour, computes wall distance transform,
+    and builds an expanded search_mask so rearing heads over walls/tubes are never clipped.
     """
     h, w = bg_bgr.shape[:2]
     hsv = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2HSV)
@@ -196,18 +209,15 @@ def detect_hotpad_plate_roi(bg_bgr: np.ndarray) -> dict[str, Any]:
     if cnts:
         best_c = max(cnts, key=cv2.contourArea)
         if cv2.contourArea(best_c) >= 0.08 * (h * w):
-            # Fill interior holes (specular highlight / debris) cleanly
             cv2.drawContours(plate_mask, [best_c], -1, 255, thickness=-1)
         else:
             cnts = []
 
     if not cnts:
-        # Safe fallback central box if plate segmentation fails on an unusual synthetic frame
         px1, py1 = int(w * 0.14), int(h * 0.03)
         px2, py2 = int(w * 0.86), int(h * 0.93)
         cv2.rectangle(plate_mask, (px1, py1), (px2, py2), 255, -1)
 
-    # Slight inward erosion (4 px) so wall edge reflections do not count as foreground
     plate_mask = cv2.erode(plate_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)), iterations=1)
     ys, xs = np.where(plate_mask > 0)
     if xs.size == 0:
@@ -219,12 +229,23 @@ def detect_hotpad_plate_roi(bg_bgr: np.ndarray) -> dict[str, Any]:
         pw = int(xs.max() - px + 1)
         ph = int(ys.max() - py + 1)
 
+    # Expanded search region (~14% of min dim outward) so rearing heads over walls/tubes stay intact
+    k_exp = max(15, int(round(0.28 * min(h, w))) | 1)
+    search_mask = cv2.dilate(plate_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_exp, k_exp)))
+    margin = min(6, max(2, min(h, w) // 60))
+    search_mask[:margin, :] = 0
+    search_mask[-margin:, :] = 0
+    search_mask[:, :margin] = 0
+    search_mask[:, -margin:] = 0
+
     wall_dist_map = cv2.distanceTransform(plate_mask, cv2.DIST_L2, 5)
     return {
         "bbox": (px, py, pw, ph),
         "plate_mask": plate_mask,
+        "search_mask": search_mask,
         "wall_dist_map": wall_dist_map,
         "plate_area": int(np.count_nonzero(plate_mask)),
+        "bg_gray": gray,
     }
 
 
@@ -232,21 +253,48 @@ def _detect_hand_and_mouse(
     frame_bgr: np.ndarray,
     bg_bgr: np.ndarray,
     plate_info: dict[str, Any],
+    prev_centroid: Optional[tuple[float, float]] = None,
 ) -> dict[str, Any]:
     """
-    Detects experimenter hand/glove intrusion and the dark mouse silhouette on the hotpad.
-    Returns dict with hand_present, mouse_present, bbox, area, centroid, touching_top,
-    top_y, aspect, and pink_paw_score.
+    Detects camera pickup, experimenter hand/glove intrusion, border drop-ins (top or bottom),
+    and the dark mouse silhouette across the expanded plate+wall search arena.
     """
     h, w = frame_bgr.shape[:2]
     plate_mask = plate_info["plate_mask"]
+    search_mask = plate_info.get("search_mask", plate_mask)
+    bg_gray = plate_info.get("bg_gray")
+    if bg_gray is None:
+        bg_gray = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2GRAY)
     plate_area = max(1, plate_info["plate_area"])
-    px, py, pw, ph = plate_info["bbox"]
 
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
     diff_bgr = cv2.absdiff(frame_bgr, bg_bgr)
     max_diff = np.max(diff_bgr, axis=2)
+
+    # 0. Global scene shift / camera pickup detection
+    global_shift_frac = float(np.mean(max_diff > 35))
+    if global_shift_frac > 0.42:
+        return {
+            "hand_present": True,
+            "camera_moved": True,
+            "mouse_present": False,
+            "border_entry": False,
+            "touching_top": False,
+            "bbox": None,
+            "dlc_bbox": None,
+            "area": 0.0,
+            "centroid": None,
+            "top_y": None,
+            "aspect": 1.0,
+            "torso_area": 0.0,
+            "torso_major": 0.0,
+            "torso_minor": 0.0,
+            "torso_aspect": 1.0,
+            "over_wall_frac": 0.0,
+            "pink_paw_score": 0.0,
+            "contour_pts": None,
+        }
 
     # 1. Blue nitrile glove / sleeve / large bright hand intrusion (must differ from static bg!)
     b_ch = frame_bgr[:, :, 0].astype(np.int16)
@@ -254,66 +302,89 @@ def _detect_hand_and_mouse(
     r_ch = frame_bgr[:, :, 2].astype(np.int16)
 
     blue_glove = (max_diff > 24) & (
-        ((hsv[:, :, 0] >= 88) & (hsv[:, :, 0] <= 134) & (hsv[:, :, 1] >= 65) & (hsv[:, :, 2] >= 75))
+        ((hsv[:, :, 0] >= 88) & (hsv[:, :, 0] <= 134) & (hsv[:, :, 1] >= 60) & (hsv[:, :, 2] >= 75))
         | ((b_ch - r_ch >= 24) & (b_ch > g_ch) & (gray >= 85))
     )
+    blue_u8 = cv2.morphologyEx(blue_glove.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    blue_clean = blue_u8 > 0
 
-    # Bright skin / white glove / large foreign occluder inside plate
     bright_intrusion = (max_diff > 32) & (gray > 155) & (plate_mask > 0)
-    blue_area_frac = float(np.count_nonzero(blue_glove)) / float(h * w)
+    blue_area_frac = float(np.count_nonzero(blue_clean)) / float(h * w)
     bright_plate_frac = float(np.count_nonzero(bright_intrusion)) / float(plate_area)
 
-    hand_mask = blue_glove | ((bright_plate_frac > 0.08) & bright_intrusion)
-    hand_present = (blue_area_frac > 0.008) or (bright_plate_frac > 0.085)
+    hand_mask = blue_clean | ((bright_plate_frac > 0.08) & bright_intrusion)
+    hand_present = (blue_area_frac > 0.015) or (bright_plate_frac > 0.085)
 
-    # Top entry drop-in strip (hand/arm lowering mouse by tail from top edge)
-    top_strip_h = max(36, int(round(0.06 * h)))
-    top_fg_frac = float(np.count_nonzero(max_diff[:top_strip_h, :] > 26)) / float(max(1, top_strip_h * w))
+    # Orientation-agnostic entry drop-in strips (top 7% AND bottom 7% for 180-deg rotated videos)
+    strip_h = max(28, int(round(0.07 * h)))
+    top_fg_frac = float(np.count_nonzero(max_diff[:strip_h, :] > 26)) / float(max(1, strip_h * w))
+    bot_fg_frac = float(np.count_nonzero(max_diff[h - strip_h :, :] > 26)) / float(max(1, strip_h * w))
+    border_entry = max(top_fg_frac, bot_fg_frac) > 0.11
 
-    # 2. Mouse foreground detection inside plate (dark fur + pink ears/nose/paws/tail)
+    # 2. Mouse foreground detection inside expanded arena (plate + dark fur over tan walls/tubes)
     lab_fr = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2LAB)
     lab_bg = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2LAB)
     lab_diff = np.max(cv2.absdiff(lab_fr, lab_bg), axis=2)
 
-    # Pink skin chromaticity boosts nose/ears/paws over dark plate
     pink_score = np.maximum(0, r_ch - g_ch) + np.maximum(0, r_ch - b_ch)
-    fg = ((max_diff > 22) | (lab_diff > 17) | ((pink_score > 26) & (max_diff > 12))) & (plate_mask > 0) & (~hand_mask)
+    fg_plate = ((max_diff > 22) | (lab_diff > 16) | ((pink_score > 26) & (max_diff > 12))) & (plate_mask > 0)
+    fg_wall = ((bg_gray.astype(np.int16) - gray.astype(np.int16)) > 26) & (max_diff > 24) & (search_mask > 0) & (plate_mask == 0)
+    fg = (fg_plate | fg_wall) & (~hand_mask)
 
     fg_u8 = fg.astype(np.uint8) * 255
+    # Open first to strip scattered white bedding specks, then moderate close
     fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
 
     cnts, _ = cv2.findContours(fg_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    min_mouse_area = max(180.0, 0.0014 * plate_area)
-    max_mouse_area = 0.22 * plate_area
+    min_mouse_area = max(220.0, 0.003 * plate_area)
+    max_mouse_area = 0.25 * plate_area
 
     best_cnt = None
     best_area = 0.0
+    best_score = -1e9
+    dist_scale = 0.30 * float(min(h, w))
+
     for c in cnts:
         area = float(cv2.contourArea(c))
         if area < min_mouse_area:
             continue
         if area > max_mouse_area:
-            # Giant blob covering >22% of plate is an arm/hand/shadow intrusion
             hand_present = True
             continue
-        if area > best_area:
+        score = area
+        if prev_centroid is not None:
+            m_c = cv2.moments(c)
+            if m_c["m00"] > 0:
+                ccx = float(m_c["m10"] / m_c["m00"])
+                ccy = float(m_c["m01"] / m_c["m00"])
+                d_prev = float(math.hypot(ccx - prev_centroid[0], ccy - prev_centroid[1]))
+                score = area * math.exp(-d_prev / max(40.0, dist_scale))
+        if score > best_score:
+            best_score = score
             best_area = area
             best_cnt = c
 
     if best_cnt is None:
         return {
             "hand_present": hand_present,
+            "camera_moved": False,
             "mouse_present": False,
+            "border_entry": border_entry,
+            "touching_top": border_entry,
             "bbox": None,
+            "dlc_bbox": None,
             "area": 0.0,
             "centroid": None,
-            "touching_top": False,
             "top_y": None,
             "aspect": 1.0,
+            "torso_area": 0.0,
             "torso_major": 0.0,
+            "torso_minor": 0.0,
             "torso_aspect": 1.0,
+            "over_wall_frac": 0.0,
             "pink_paw_score": 0.0,
+            "contour_pts": None,
         }
 
     bx, by, bw, bh = cv2.boundingRect(best_cnt)
@@ -321,8 +392,7 @@ def _detect_hand_and_mouse(
     cx = float(m_mom["m10"] / m_mom["m00"]) if m_mom["m00"] > 0 else float(bx + 0.5 * bw)
     cy = float(m_mom["m01"] / m_mom["m00"]) if m_mom["m00"] > 0 else float(by + 0.5 * bh)
 
-    # Check if the experimenter is still lowering the mouse by the tail from the top edge
-    touching_top = (top_fg_frac > 0.08) or (by <= 6)
+    touching_border = border_entry or ((by <= 6) and (top_fg_frac > 0.03)) or ((by + bh >= h - 6) and (bot_fg_frac > 0.03))
 
     aspect = float(max(bw, bh)) / float(max(1, min(bw, bh)))
     if len(best_cnt) >= 5:
@@ -330,43 +400,82 @@ def _detect_hand_and_mouse(
         if min(ew, eh) > 1.0:
             aspect = float(max(ew, eh) / min(ew, eh))
 
-    # Strip thin tail & paws via morphological OPEN to measure compact core torso geometry
+    # Strip thin tail via morphological OPEN to measure core body+head & tight dlc_bbox
     c_mask = np.zeros((h, w), dtype=np.uint8)
     cv2.drawContours(c_mask, [best_cnt], -1, 255, thickness=-1)
-    k_sz = max(7, int(round(0.024 * min(h, w))) | 1)
+    k_sz = max(9, int(round(0.022 * min(h, w))) | 1)
     torso_mask = cv2.morphologyEx(c_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz)))
     t_cnts, _ = cv2.findContours(torso_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    torso_area = best_area
     torso_major = float(max(bw, bh))
+    torso_minor = float(min(bw, bh))
     torso_aspect = aspect
+    dlc_bbox = (int(bx), int(by), int(bw), int(bh))
+    core_mask = c_mask
+
     if t_cnts:
         t_best = max(t_cnts, key=cv2.contourArea)
-        if cv2.contourArea(t_best) > 0.15 * best_area:
+        t_ar = float(cv2.contourArea(t_best))
+        if t_ar > 0.15 * best_area:
+            torso_area = t_ar
+            tm_mom = cv2.moments(t_best)
+            if tm_mom["m00"] > 0:
+                cx = float(tm_mom["m10"] / tm_mom["m00"])
+                cy = float(tm_mom["m01"] / tm_mom["m00"])
             if len(t_best) >= 5:
                 _, (tew, teh), _ = cv2.fitEllipse(t_best)
                 if min(tew, teh) > 1.0:
                     torso_major = float(max(tew, teh))
-                    torso_aspect = float(max(tew, teh) / min(tew, teh))
+                    torso_minor = float(min(tew, teh))
+                    torso_aspect = torso_major / torso_minor
             else:
                 _, _, tbw, tbh = cv2.boundingRect(t_best)
                 torso_major = float(max(tbw, tbh))
-                torso_aspect = float(max(tbw, tbh)) / float(max(1, min(tbw, tbh)))
+                torso_minor = float(min(tbw, tbh))
+                torso_aspect = torso_major / max(1.0, torso_minor)
 
-    # Pink chromaticity around contour periphery (indicator of splayed paws/nose/ears)
+            # Build core_mask keeping ears/snout/paws near torso while stripping far tail
+            core_only = np.zeros((h, w), dtype=np.uint8)
+            cv2.drawContours(core_only, [t_best], -1, 255, thickness=-1)
+            dil_sz = max(21, int(round(0.45 * torso_major)) | 1)
+            near_torso = cv2.dilate(core_only, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_sz, dil_sz)))
+            head_body_mask = cv2.bitwise_and(c_mask, near_torso)
+            hb_ys, hb_xs = np.where(head_body_mask > 0)
+            if hb_xs.size > 0:
+                hx1, hy1 = int(hb_xs.min()), int(hb_ys.min())
+                hx2, hy2 = int(hb_xs.max()), int(hb_ys.max())
+                dlc_bbox = (hx1, hy1, hx2 - hx1 + 1, hy2 - hy1 + 1)
+            core_mask = core_only
+
+    over_wall_px = int(np.count_nonzero((core_mask > 0) & (plate_mask == 0)))
+    core_px = max(1, int(np.count_nonzero(core_mask)))
+    over_wall_frac = float(over_wall_px) / float(core_px)
+
     pink_vals = pink_score[(c_mask > 0) & (pink_score > 16)]
     pink_paw_score = float(len(pink_vals)) / max(1.0, best_area)
 
+    approx_poly = cv2.approxPolyDP(best_cnt, 2.5, True).reshape(-1, 2).astype(np.int16)
+
     return {
         "hand_present": hand_present,
+        "camera_moved": False,
         "mouse_present": True,
+        "border_entry": touching_border,
+        "touching_top": touching_border,
         "bbox": (int(bx), int(by), int(bw), int(bh)),
+        "dlc_bbox": dlc_bbox,
         "area": best_area,
         "centroid": (cx, cy),
-        "touching_top": touching_top,
         "top_y": int(by),
         "aspect": aspect,
+        "torso_area": torso_area,
         "torso_major": torso_major,
+        "torso_minor": torso_minor,
         "torso_aspect": torso_aspect,
+        "over_wall_frac": over_wall_frac,
         "pink_paw_score": pink_paw_score,
+        "contour_pts": approx_poly,
     }
 
 
@@ -380,9 +489,9 @@ def scan_video_presence(
 ) -> dict[str, Any]:
     """
     Scans the recording to determine:
-    - t0: first stable frame after hand/tail-hold clears and mouse settles on plate
-    - t_end: min(t0 + cutoff_sec, hand re-entry or disappearance, EOF)
-    - per-frame OpenCV bounding boxes & presence telemetry
+    - t0: start of the main settled on-plate trial segment (hand/glove & drop-in cleared)
+    - t_end: min(t0 + cutoff_sec, hand re-entry / camera pickup / disappearance, EOF)
+    - per-frame OpenCV bounding boxes, core torso bboxes, & presence telemetry
     """
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
     if fps <= 1.0 or not np.isfinite(fps):
@@ -393,6 +502,7 @@ def scan_video_presence(
     records: list[dict[str, Any]] = []
     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
     fidx = 0
+    prev_centroid = None
     while True:
         if stop_check and stop_check():
             break
@@ -404,7 +514,11 @@ def scan_video_presence(
         ok, fr = cap.read()
         if not ok or fr is None:
             break
-        det = _detect_hand_and_mouse(fr, bg_bgr, plate_info)
+        det = _detect_hand_and_mouse(fr, bg_bgr, plate_info, prev_centroid=prev_centroid)
+        if det["mouse_present"] and (not det["hand_present"]) and (not det["camera_moved"]):
+            prev_centroid = det["centroid"]
+        elif det["hand_present"] or det["camera_moved"]:
+            prev_centroid = None
         det["frame_idx"] = fidx
         det["sec"] = fidx / fps
         records.append(det)
@@ -423,91 +537,97 @@ def scan_video_presence(
             "records": [],
         }
 
-    duration_s = records[-1]["sec"] + (stride / fps)
     step_dt = stride / fps
-    settled_need = max(3, int(round(0.30 / step_dt)))
+    duration_s = records[-1]["sec"] + step_dt
 
-    # 1. Locate t0: first sustained run where mouse is present, no hand, and not hanging from top border
-    first_mouse_i = next((i for i, r in enumerate(records) if r["mouse_present"]), None)
-    t0_rec_i = 0
-    if first_mouse_i is not None:
-        # Compute median mouse area after initial 1.5s settling for drop-in stability check
-        post_areas = [
-            r["area"] for r in records[first_mouse_i:]
-            if r["mouse_present"] and not r["hand_present"] and not r["touching_top"]
-        ]
-        ref_area = float(np.median(post_areas)) if post_areas else float(records[first_mouse_i]["area"])
+    hand_free_areas = [
+        r["area"] for r in records
+        if r["mouse_present"] and (not r["hand_present"]) and (not r["camera_moved"]) and (not r["border_entry"])
+    ]
+    if not hand_free_areas:
+        hand_free_areas = [r["area"] for r in records if r["mouse_present"]]
+    ref_area = float(np.median(hand_free_areas)) if hand_free_areas else 0.0
 
-        consec = 0
-        found = False
-        for i in range(first_mouse_i, len(records)):
-            r = records[i]
-            # Wait if hand is visible, mouse is still touching top drop-in border, or area is abnormally small/clipped
-            settled_here = (
-                r["mouse_present"]
-                and (not r["hand_present"])
-                and (not r["touching_top"])
-                and (r["area"] >= 0.45 * ref_area)
-            )
-            if settled_here:
-                consec += 1
-                if consec >= settled_need:
-                    t0_rec_i = i - settled_need + 1
-                    found = True
+    n_rec = len(records)
+    clean = np.zeros(n_rec, dtype=bool)
+    for i, r in enumerate(records):
+        # Exclude drop-in hand+mouse shadows/blobs (>1.85x ref_area) while keeping
+        # mid-trial tube climbing (border_entry) inside the active trial.
+        clean[i] = (
+            r["mouse_present"]
+            and (not r["hand_present"])
+            and (not r["camera_moved"])
+            and (0.35 * ref_area <= r["area"] <= 1.85 * ref_area)
+        )
+
+    # Bridge brief internal mid-trial blips (<= 0.45s) where mouse stays visible without hand/camera shift
+    max_bridge = max(1, int(round(0.45 / step_dt)))
+    i = 0
+    while i < n_rec:
+        if not clean[i]:
+            j = i
+            while j < n_rec and (not clean[j]) and (j - i) <= max_bridge:
+                if records[j]["hand_present"] or records[j]["camera_moved"] or (not records[j]["mouse_present"]):
                     break
-            else:
-                consec = 0
+                j += 1
+            if i > 0 and j < n_rec and clean[i - 1] and clean[j] and (j - i) <= max_bridge:
+                clean[i:j] = True
+            i = max(i + 1, j)
+        else:
+            i += 1
 
-        if not found:
-            t0_rec_i = first_mouse_i
+    # Find longest contiguous active trial segment
+    segments: list[tuple[int, int]] = []
+    in_seg = False
+    seg_s = 0
+    for idx_c in range(n_rec):
+        if clean[idx_c] and not in_seg:
+            seg_s = idx_c
+            in_seg = True
+        elif (not clean[idx_c]) and in_seg:
+            segments.append((seg_s, idx_c - 1))
+            in_seg = False
+    if in_seg:
+        segments.append((seg_s, n_rec - 1))
 
-        # If just before t0_rec_i the mouse was suspended/touching top, nudge forward by ~0.15s
-        # past the tail-release drop transient so all 4 paws are flat on the plate.
-        nudge_steps = int(round(0.15 / step_dt))
-        if t0_rec_i > first_mouse_i and t0_rec_i + nudge_steps < len(records):
-            if any(records[j]["touching_top"] or records[j]["hand_present"] for j in range(max(0, t0_rec_i - 4), t0_rec_i)):
-                t0_rec_i += nudge_steps
+    if segments:
+        best_seg = max(segments, key=lambda ab: ab[1] - ab[0] + 1)
+        t0_rec_i, end_rec_i = best_seg
+    else:
+        first_m = next((k for k, r in enumerate(records) if r["mouse_present"] and not r["hand_present"]), 0)
+        t0_rec_i, end_rec_i = first_m, n_rec - 1
+
+    # Trim leading drop-in / border_entry frames at the start of the selected segment
+    seg_start_sec = float(records[t0_rec_i]["sec"])
+    max_trim_steps = max(1, int(round(0.45 * (end_rec_i - t0_rec_i))))
+    trim_end = min(end_rec_i - 1, t0_rec_i + max_trim_steps)
+    init_win_end = min(trim_end, t0_rec_i + max(1, int(round(1.50 / step_dt))))
+    last_init_border = -1
+    for k in range(t0_rec_i, init_win_end + 1):
+        if records[k]["border_entry"]:
+            last_init_border = k
+    if last_init_border >= t0_rec_i and last_init_border + 1 <= trim_end:
+        t0_rec_i = last_init_border + 1
+    while t0_rec_i < trim_end and records[t0_rec_i]["border_entry"] and (float(records[t0_rec_i]["sec"]) - seg_start_sec) <= 3.5:
+        t0_rec_i += 1
+
+    # Nudge past immediate drop-in / hand-release transient if preceded by hand/border entry
+    nudge_steps = int(round(0.15 / step_dt))
+    if t0_rec_i > 0 and t0_rec_i + nudge_steps < end_rec_i:
+        if any(records[j]["hand_present"] or records[j]["border_entry"] for j in range(max(0, t0_rec_i - 4), t0_rec_i)):
+            t0_rec_i += nudge_steps
 
     t0_frame = int(records[t0_rec_i]["frame_idx"])
     t0_sec = float(records[t0_rec_i]["sec"])
 
-    # 2. Locate t_end: hand re-entry or prolonged mouse absence after t0 + 1.0s, capped at t0 + cutoff_sec
-    min_active_i = t0_rec_i + max(1, int(round(1.0 / step_dt)))
-    missing_need = max(3, int(round(0.45 / step_dt)))
-    hand_need = max(2, int(round(0.10 / step_dt)))
-
-    removal_sec = None
-    hand_consec = 0
-    miss_consec = 0
-    for i in range(min(len(records), min_active_i), len(records)):
-        r = records[i]
-        if r["sec"] > t0_sec + cutoff_sec + 0.5:
-            break
-        if r["hand_present"]:
-            hand_consec += 1
-            if hand_consec >= hand_need:
-                removal_sec = records[i - hand_need + 1]["sec"]
-                break
-        else:
-            hand_consec = 0
-
-        if not r["mouse_present"]:
-            miss_consec += 1
-            if miss_consec >= missing_need:
-                removal_sec = records[i - missing_need + 1]["sec"]
-                break
-        else:
-            miss_consec = 0
-
+    seg_end_sec = float(records[end_rec_i]["sec"]) + step_dt
     target_cutoff_sec = t0_sec + float(cutoff_sec)
-    if removal_sec is not None and removal_sec < target_cutoff_sec:
-        t_end_sec = float(removal_sec)
-        cutoff_reached = False
-    elif duration_s >= target_cutoff_sec - 0.15:
+
+    if seg_end_sec >= target_cutoff_sec - 0.15 and duration_s >= target_cutoff_sec - 0.15:
         t_end_sec = min(duration_s, target_cutoff_sec)
         cutoff_reached = True
     else:
-        t_end_sec = duration_s
+        t_end_sec = min(duration_s, seg_end_sec)
         cutoff_reached = False
 
     t_end_frame = int(round(t_end_sec * fps))
@@ -556,6 +676,73 @@ def _get_dlc_topview_runner(model_name: str = DEFAULT_DLC_MODEL):
     return runner, bodyparts
 
 
+_GAMMA_065_LUT = np.array([min(255, int(round(((i / 255.0) ** 0.65) * 255.0))) for i in range(256)], dtype=np.uint8)
+
+
+def _enhance_frame_for_dlc(frame_bgr: np.ndarray, clahe: Any) -> np.ndarray:
+    """Applies gamma=0.65 + mild LAB CLAHE to reveal dark-on-black mouse features for DLC."""
+    gamma_bgr = cv2.LUT(frame_bgr, _GAMMA_065_LUT)
+    lab = cv2.cvtColor(gamma_bgr, cv2.COLOR_BGR2LAB)
+    lab[:, :, 0] = clahe.apply(lab[:, :, 0])
+    enhanced_bgr = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+    return cv2.cvtColor(enhanced_bgr, cv2.COLOR_BGR2RGB)
+
+
+def _sanitize_dlc_keypoints(kps: Optional[np.ndarray], est_bl: float = 220.0) -> Optional[np.ndarray]:
+    """
+    Removes isolated 1-frame nose<->tail 180-deg flips and applies 3-frame median smoothing
+    to confident keypoints so downstream posture metrics stay stable.
+    """
+    if kps is None or kps.ndim != 3 or len(kps) < 3:
+        return kps
+    out = kps.copy()
+    n = len(out)
+    n_idx = BP_IDX["nose"]
+    tb_idx = BP_IDX["tail_base"]
+    flip_ids = [
+        BP_IDX[nm] for nm in ("nose", "head_midpoint", "left_ear", "right_ear", "neck", "tail_base")
+        if nm in BP_IDX
+    ]
+
+    # Estimate median nose->tail distance from confident frames
+    dists = []
+    for i in range(n):
+        if out[i, n_idx, 2] >= 0.30 and out[i, tb_idx, 2] >= 0.30:
+            dists.append(float(math.hypot(out[i, n_idx, 0] - out[i, tb_idx, 0], out[i, n_idx, 1] - out[i, tb_idx, 1])))
+    ref_bl = float(np.percentile(dists, 75)) if dists else est_bl
+    ref_bl = max(40.0, ref_bl)
+
+    for i in range(1, n - 1):
+        if out[i, n_idx, 2] < 0.20 or out[i - 1, n_idx, 2] < 0.30 or out[i - 1, tb_idx, 2] < 0.30:
+            continue
+        nx, ny = float(out[i, n_idx, 0]), float(out[i, n_idx, 1])
+        pnx, pny = float(out[i - 1, n_idx, 0]), float(out[i - 1, n_idx, 1])
+        ptx, pty = float(out[i - 1, tb_idx, 0]), float(out[i - 1, tb_idx, 1])
+        d_nose = math.hypot(nx - pnx, ny - pny)
+        d_prev_tail = math.hypot(nx - ptx, ny - pty)
+        if d_nose > 0.65 * ref_bl and d_prev_tail < 0.45 * ref_bl:
+            for j in flip_ids:
+                if j < out.shape[1]:
+                    out[i, j, 2] = 0.0
+
+    # 3-frame rolling median on confident keypoints
+    smoothed = out.copy()
+    for bp_i in range(out.shape[1]):
+        for i in range(1, n - 1):
+            if out[i, bp_i, 2] < 0.25:
+                continue
+            pts = [
+                out[k, bp_i, :2]
+                for k in (i - 1, i, i + 1)
+                if out[k, bp_i, 2] >= 0.25 and out[k, bp_i, 0] >= 0 and out[k, bp_i, 1] >= 0
+            ]
+            if len(pts) >= 2:
+                med = np.median(np.stack(pts, axis=0), axis=0)
+                smoothed[i, bp_i, 0] = float(med[0])
+                smoothed[i, bp_i, 1] = float(med[1])
+    return smoothed
+
+
 def run_dlc_topview_on_frames(
     frames_bgr: list[np.ndarray],
     bboxes_xywh: list[tuple[int, int, int, int]],
@@ -563,8 +750,8 @@ def run_dlc_topview_on_frames(
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> tuple[Optional[np.ndarray], list[str], str]:
     """
-    Runs DeepLabCut SuperAnimal-TopViewMouse pose estimation on RGB frames paired with
-    OpenCV-detected mouse bounding boxes (avoiding detector misses on black-on-black).
+    Runs DeepLabCut SuperAnimal-TopViewMouse pose estimation on contrast-enhanced RGB frames
+    paired with tail-stripped OpenCV mouse bounding boxes.
 
     Returns:
         keypoints: float32 array of shape (N, 27, 3) with (x, y, likelihood), or None on fallback
@@ -578,14 +765,15 @@ def run_dlc_topview_on_frames(
         with _DLC_LOCK:
             runner, bodyparts = _get_dlc_topview_runner(model_name=model_name)
             fh, fw = frames_bgr[0].shape[:2]
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
             inputs = []
             for fr, (bx, by, bw, bh) in zip(frames_bgr, bboxes_xywh, strict=False):
-                pad = max(24, int(round(0.22 * max(bw, bh))))
+                pad = max(34, int(round(0.32 * max(bw, bh))))
                 x1 = max(0, bx - pad)
                 y1 = max(0, by - pad)
                 w_box = min(fw - x1, bw + 2 * pad)
                 h_box = min(fh - y1, bh + 2 * pad)
-                rgb = cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)
+                rgb = _enhance_frame_for_dlc(fr, clahe)
                 inputs.append((rgb, {"bboxes": np.array([[x1, y1, w_box, h_box]], dtype=np.float32)}))
             preds = runner.inference(images=inputs)
     except Exception as exc:
@@ -601,6 +789,7 @@ def run_dlc_topview_on_frames(
         if bp_arr is not None and bp_arr.ndim == 3 and bp_arr.shape[0] > 0:
             kps[i, : min(n_bp, bp_arr.shape[1]), :] = bp_arr[0, : min(n_bp, bp_arr.shape[1]), :3]
 
+    kps = _sanitize_dlc_keypoints(kps)
     return kps, bodyparts, f"DLC SuperAnimal TopView ({model_name})"
 
 
@@ -664,6 +853,40 @@ def _best_kp_pt(
     return None
 
 
+def _compute_anterior_head_sil_area(
+    contour_pts: Optional[np.ndarray],
+    neck_pt: np.ndarray,
+    u_fwd: np.ndarray,
+    margin_back_px: float,
+) -> float:
+    """
+    Rasterizes the mouse contour locally and counts foreground pixels lying strictly anterior
+    to the shoulder/neck plane along u_fwd. Shrinks/disappears when paw-licking, grows when rearing.
+    """
+    if contour_pts is None or len(contour_pts) < 3:
+        return float("nan")
+    pts = np.asarray(contour_pts, dtype=np.int32)
+    x1, y1 = int(pts[:, 0].min()), int(pts[:, 1].min())
+    x2, y2 = int(pts[:, 0].max()), int(pts[:, 1].max())
+    bw, bh = max(2, x2 - x1 + 1), max(2, y2 - y1 + 1)
+    scale = 0.5 if (bw * bh > 25000) else 1.0
+    sw = max(4, int(round(bw * scale)))
+    sh = max(4, int(round(bh * scale)))
+
+    mask = np.zeros((sh, sw), dtype=np.uint8)
+    shifted = np.round((pts - np.array([[x1, y1]])) * scale).astype(np.int32)
+    cv2.fillPoly(mask, [shifted], 255)
+
+    ys, xs = np.where(mask > 0)
+    if xs.size == 0:
+        return 0.0
+    gx = xs.astype(np.float64) / scale + float(x1)
+    gy = ys.astype(np.float64) / scale + float(y1)
+    proj = (gx - float(neck_pt[0])) * float(u_fwd[0]) + (gy - float(neck_pt[1])) * float(u_fwd[1])
+    cnt = int(np.count_nonzero(proj >= -abs(margin_back_px)))
+    return float(cnt) / (scale * scale)
+
+
 def extract_hotpad_features(
     records: list[dict[str, Any]],
     kps: Optional[np.ndarray],
@@ -672,8 +895,8 @@ def extract_hotpad_features(
     stride: int = 1,
 ) -> dict[str, np.ndarray]:
     """
-    Extracts smoothed per-frame biomechanical & spatial posture features from
-    DeepLabCut top-view keypoints + OpenCV contour metrics + wall distance map.
+    Extracts smoothed per-frame biomechanical, head-size (rearing), head-disappearance
+    (paw licking), and spatial posture features from DeepLabCut top-view keypoints + OpenCV.
     """
     n = len(records)
     dt = max(1e-3, float(stride) / max(1.0, float(fps)))
@@ -682,6 +905,10 @@ def extract_hotpad_features(
 
     body_len = np.full(n, np.nan, dtype=np.float64)
     ear_dist = np.full(n, np.nan, dtype=np.float64)
+    head_tri_size = np.full(n, np.nan, dtype=np.float64)
+    nose_protrusion = np.full(n, np.nan, dtype=np.float64)
+    head_sil_area = np.full(n, np.nan, dtype=np.float64)
+    head_missing_flag = np.zeros(n, dtype=bool)
     nose_hip_dist = np.full(n, np.nan, dtype=np.float64)
     spine_bend_deg = np.full(n, np.nan, dtype=np.float64)
     wall_dist = np.full(n, 999.0, dtype=np.float64)
@@ -694,22 +921,46 @@ def extract_hotpad_features(
     aspect_arr = np.array([float(r.get("aspect") or 1.0) for r in records], dtype=np.float64)
     torso_major_arr = np.array([float(r.get("torso_major") or 0.0) for r in records], dtype=np.float64)
     torso_aspect_arr = np.array([float(r.get("torso_aspect") or r.get("aspect") or 1.0) for r in records], dtype=np.float64)
+    over_wall_arr = np.array([float(r.get("over_wall_frac") or 0.0) for r in records], dtype=np.float64)
     pink_arr = np.array([float(r.get("pink_paw_score") or 0.0) for r in records], dtype=np.float64)
     secs = np.array([float(r["sec"]) for r in records], dtype=np.float64)
 
     for i, r in enumerate(records):
         kr = kps[i] if (kps is not None and i < len(kps)) else None
-        head_pt = _best_kp_pt(kr, ("nose", "head_midpoint"), min_conf=0.35)
+        nose_pt = _kp_pt(kr, "nose", min_conf=0.25)
+        hm_pt = _kp_pt(kr, "head_midpoint", min_conf=0.30)
         neck_pt = _best_kp_pt(kr, ("neck", "head_midpoint"), min_conf=0.25)
         mid_pt = _best_kp_pt(kr, ("mouse_center", "mid_back", "mid_backend"), min_conf=0.25)
-        tail_pt = _best_kp_pt(kr, ("tail_base", "mid_backend3"), min_conf=0.35)
-        le = _kp_pt(kr, "left_ear", min_conf=0.30)
-        re = _kp_pt(kr, "right_ear", min_conf=0.30)
+        tail_pt = _best_kp_pt(kr, ("tail_base", "mid_backend3"), min_conf=0.30)
+        le = _kp_pt(kr, "left_ear", min_conf=0.28)
+        re = _kp_pt(kr, "right_ear", min_conf=0.28)
+        ls = _kp_pt(kr, "left_shoulder", min_conf=0.22)
+        rs = _kp_pt(kr, "right_shoulder", min_conf=0.22)
         lh = _kp_pt(kr, "left_hip", min_conf=0.25)
         rh = _kp_pt(kr, "right_hip", min_conf=0.25)
         mb2 = _kp_pt(kr, "mid_backend2", min_conf=0.25)
 
-        # OpenCV contour centroid for stable, jitter-free translation speed/acceleration
+        ear_mid = 0.5 * (le + re) if (le is not None and re is not None) else None
+        # Reject nose predictions that collapse backward onto neck/mid_back when head_midpoint/ears stay anterior
+        fwd_ref = hm_pt if hm_pt is not None else ear_mid
+        if nose_pt is not None and neck_pt is not None and fwd_ref is not None:
+            v_fn = fwd_ref - neck_pt
+            fn2 = float(np.dot(v_fn, v_fn))
+            if fn2 > 36.0 and float(np.dot(nose_pt - neck_pt, v_fn)) < -0.15 * fn2:
+                nose_pt = None
+
+        head_pt = nose_pt if nose_pt is not None else (hm_pt if hm_pt is not None else ear_mid)
+
+        if (
+            kr is not None
+            and nose_pt is None
+            and head_pt is None
+            and (le is None or re is None)
+            and mid_pt is not None
+            and torso_aspect_arr[i] <= 1.42
+        ):
+            head_missing_flag[i] = True
+
         cent = r.get("centroid")
         if cent is not None:
             ocv_cx[i], ocv_cy[i] = float(cent[0]), float(cent[1])
@@ -721,7 +972,8 @@ def extract_hotpad_features(
         elif cent is not None:
             hx_arr[i], hy_arr[i] = float(cent[0]), float(cent[1])
 
-        ear_mid = 0.5 * (le + re) if (le is not None and re is not None) else None
+        sh_mid = 0.5 * (ls + rs) if (ls is not None and rs is not None) else neck_pt
+
         if head_pt is not None and tail_pt is not None:
             body_len[i] = float(np.linalg.norm(head_pt - tail_pt))
         elif ear_mid is not None and mb2 is not None:
@@ -735,12 +987,39 @@ def extract_hotpad_features(
         if le is not None and re is not None:
             ear_dist[i] = float(np.linalg.norm(le - re))
 
-        # Distance from nose/head to closest hip or mid-backend (small when curled/paw-licking)
+        # Head triangle size sqrt(area) from (nose/head_midpoint, left_ear, right_ear)
+        if le is not None and re is not None and head_pt is not None:
+            tri_area = 0.5 * abs(
+                (le[0] - head_pt[0]) * (re[1] - head_pt[1]) - (re[0] - head_pt[0]) * (le[1] - head_pt[1])
+            )
+            if tri_area > 4.0:
+                head_tri_size[i] = float(math.sqrt(tri_area))
+
+        # Forward body axis u_fwd (mid_back/tail_base -> neck/shoulder/ear_mid)
+        u_fwd = None
+        if sh_mid is not None and mid_pt is not None:
+            dv = sh_mid - mid_pt
+            dn = float(np.linalg.norm(dv))
+            if dn > 4.0:
+                u_fwd = dv / dn
+        elif ear_mid is not None and mid_pt is not None:
+            dv = ear_mid - mid_pt
+            dn = float(np.linalg.norm(dv))
+            if dn > 4.0:
+                u_fwd = dv / dn
+
+        if u_fwd is not None and sh_mid is not None:
+            if head_pt is not None:
+                nose_protrusion[i] = float(np.dot(head_pt - sh_mid, u_fwd))
+            c_pts = r.get("contour_pts")
+            if c_pts is not None:
+                est_m = torso_major_arr[i] if torso_major_arr[i] > 20.0 else 150.0
+                head_sil_area[i] = _compute_anterior_head_sil_area(c_pts, sh_mid, u_fwd, margin_back_px=0.05 * est_m)
+
         ref_pts = [pt for pt in (lh, rh, mb2, tail_pt) if pt is not None]
         if head_pt is not None and ref_pts:
             nose_hip_dist[i] = float(min(np.linalg.norm(head_pt - p) for p in ref_pts))
 
-        # Spine bend angle: angle between (tail_base -> mid_back) and (mid_back -> head)
         if head_pt is not None and mid_pt is not None and tail_pt is not None:
             v1 = mid_pt - tail_pt
             v2 = head_pt - mid_pt
@@ -750,7 +1029,6 @@ def extract_hotpad_features(
                 cos_a = float(np.clip(np.dot(v1, v2) / (n1 * n2), -1.0, 1.0))
                 spine_bend_deg[i] = float(np.degrees(np.arccos(cos_a)))
 
-        # Minimum distance of head/ears/bbox to plate border (walls or top tubes)
         probe_pts = [pt for pt in (head_pt, neck_pt, le, re) if pt is not None]
         if not probe_pts and r.get("bbox") is not None:
             bx, by, bw, bh = r["bbox"]
@@ -768,13 +1046,11 @@ def extract_hotpad_features(
                 dists.append(float(wall_dist_map[py_i, px_i]))
             wall_dist[i] = min(dists)
 
-        # Is head pointing toward nearest wall (+1) or curled back toward body (-1)?
         if head_pt is not None and mid_pt is not None:
             hx_i = int(np.clip(round(head_pt[0]), 1, mw - 2))
             hy_i = int(np.clip(round(head_pt[1]), 1, mh - 2))
             gx = float(wall_dist_map[hy_i, hx_i + 1] - wall_dist_map[hy_i, hx_i - 1])
             gy = float(wall_dist_map[hy_i + 1, hx_i] - wall_dist_map[hy_i - 1, hx_i])
-            # Gradient of wall_dist_map points INWARD; outward wall dir is (-gx, -gy)
             out_v = np.array([-gx, -gy], dtype=np.float64)
             head_v = head_pt - mid_pt
             no, nh = float(np.linalg.norm(out_v)), float(np.linalg.norm(head_v))
@@ -783,32 +1059,81 @@ def extract_hotpad_features(
 
     body_len_s = _rolling_median_1d(_interp_nan_1d(body_len), win=5)
     ear_dist_s = _rolling_median_1d(_interp_nan_1d(ear_dist), win=5)
+    head_tri_s = _rolling_median_1d(_interp_nan_1d(head_tri_size), win=5)
     nose_hip_s = _rolling_median_1d(_interp_nan_1d(nose_hip_dist), win=5)
     spine_bend_s = _rolling_median_1d(_interp_nan_1d(spine_bend_deg), win=5)
     wall_dist_s = _rolling_median_1d(wall_dist, win=3)
     torso_major_valid = np.where(torso_major_arr > 10.0, torso_major_arr, np.nan)
     torso_major_s = _rolling_median_1d(_interp_nan_1d(torso_major_valid), win=5)
 
-    # Self-calibrated baseline from elongated, non-wall-rearing frames
+    # Self-calibrated baseline from elongated, non-wall-rearing 4-paw frames
     valid_bl = body_len_s[body_len_s > 20.0]
     if valid_bl.size > 0:
-        elong_mask = (body_len_s >= np.percentile(valid_bl, 55)) & (torso_aspect_arr >= 1.35)
+        elong_mask = (
+            (body_len_s >= np.percentile(valid_bl, 50))
+            & (torso_aspect_arr >= 1.35)
+            & (over_wall_arr < 0.05)
+        )
+        if int(np.count_nonzero(elong_mask)) < 3:
+            elong_mask = (body_len_s >= np.percentile(valid_bl, 55)) & (torso_aspect_arr >= 1.30)
         baseline_bl = float(np.percentile(body_len_s[elong_mask], 75)) if np.any(elong_mask) else float(np.percentile(valid_bl, 75))
     else:
+        elong_mask = np.ones(n, dtype=bool)
         baseline_bl = 160.0
     baseline_bl = max(40.0, baseline_bl)
 
     valid_tm = torso_major_s[torso_major_s > 20.0]
     if valid_tm.size > 0:
-        tm_elong = (torso_major_s >= np.percentile(valid_tm, 55)) & (torso_aspect_arr >= 1.35)
+        tm_elong = elong_mask & (torso_major_s > 20.0)
         baseline_tm = float(np.percentile(torso_major_s[tm_elong], 75)) if np.any(tm_elong) else float(np.percentile(valid_tm, 75))
     else:
         baseline_tm = baseline_bl
     baseline_tm = max(35.0, baseline_tm)
 
-    valid_ed = ear_dist_s[ear_dist_s > 6.0]
-    baseline_ed = float(np.median(valid_ed)) if valid_ed.size > 0 else 42.0
+    ed_pool = ear_dist_s[elong_mask & (ear_dist_s > 6.0)]
+    if ed_pool.size == 0:
+        ed_pool = ear_dist_s[ear_dist_s > 6.0]
+    baseline_ed = float(np.median(ed_pool)) if ed_pool.size > 0 else 42.0
     baseline_ed = max(8.0, baseline_ed)
+    ear_dist_ratio = ear_dist_s / baseline_ed
+
+    ht_pool = head_tri_s[elong_mask & (head_tri_s > 3.0)]
+    if ht_pool.size == 0:
+        ht_pool = head_tri_s[head_tri_s > 3.0]
+    if ht_pool.size > 0:
+        baseline_ht = max(4.0, float(np.median(ht_pool)))
+        head_tri_ratio = head_tri_s / baseline_ht
+    else:
+        head_tri_ratio = ear_dist_ratio.copy()
+
+    # Anterior head silhouette area & nose protrusion ratios
+    if np.any(np.isfinite(head_sil_area)):
+        hs_s = _rolling_median_1d(_interp_nan_1d(head_sil_area), win=5)
+        hs_pool = hs_s[elong_mask & (hs_s > 10.0)]
+        if hs_pool.size == 0:
+            hs_pool = hs_s[hs_s > 10.0]
+        baseline_hs = max(20.0, float(np.median(hs_pool))) if hs_pool.size > 0 else 1.0
+        head_sil_ratio = hs_s / baseline_hs
+    else:
+        head_sil_ratio = np.ones(n, dtype=np.float64)
+
+    if np.any(np.isfinite(nose_protrusion)):
+        np_s = _rolling_median_1d(_interp_nan_1d(nose_protrusion), win=5)
+        np_pool = np_s[elong_mask & (np_s > 4.0)]
+        if np_pool.size == 0:
+            np_pool = np_s[np_s > 4.0]
+        baseline_np = max(6.0, float(np.median(np_pool))) if np_pool.size > 0 else max(10.0, 0.25 * baseline_bl)
+        nose_protrusion_ratio = np_s / baseline_np
+    else:
+        nose_protrusion_ratio = np.ones(n, dtype=np.float64)
+
+    # Composite head-scale ratio combining ear spread, head triangle, and anterior silhouette scale
+    has_sil = np.any(np.isfinite(head_sil_area))
+    if has_sil:
+        sil_scale = np.sqrt(np.clip(head_sil_ratio, 0.05, 4.0))
+        head_scale_ratio = _rolling_median_1d(0.45 * ear_dist_ratio + 0.30 * head_tri_ratio + 0.25 * sil_scale, win=5)
+    else:
+        head_scale_ratio = _rolling_median_1d(0.60 * ear_dist_ratio + 0.40 * head_tri_ratio, win=5)
 
     valid_area = area_arr[area_arr > 100.0]
     baseline_area = float(np.percentile(valid_area, 65)) if valid_area.size > 0 else 20000.0
@@ -819,7 +1144,6 @@ def extract_hotpad_features(
     hx_s = _rolling_median_1d(_interp_nan_1d(hx_arr), win=3)
     hy_s = _rolling_median_1d(_interp_nan_1d(hy_arr), win=3)
 
-    # Central difference over +/-2 frames for clean velocity & acceleration
     if n >= 5:
         vx = np.gradient(cx_s, dt)
         vy = np.gradient(cy_s, dt)
@@ -841,7 +1165,6 @@ def extract_hotpad_features(
 
     body_accel_bl = np.abs(np.gradient(center_speed_bl, dt)) if n >= 3 else np.zeros(n)
 
-    # 0.20s net displacement in body-length units
     lag_02 = max(1, int(round(0.20 / dt)))
     disp_02s_bl = np.zeros(n, dtype=np.float64)
     if n > lag_02:
@@ -854,7 +1177,13 @@ def extract_hotpad_features(
         "body_len_ratio": body_len_s / baseline_bl,
         "torso_major_ratio": torso_major_s / baseline_tm,
         "torso_aspect": torso_aspect_arr,
-        "ear_dist_ratio": ear_dist_s / baseline_ed,
+        "ear_dist_ratio": ear_dist_ratio,
+        "head_tri_ratio": head_tri_ratio,
+        "head_sil_ratio": head_sil_ratio,
+        "nose_protrusion_ratio": nose_protrusion_ratio,
+        "head_scale_ratio": head_scale_ratio,
+        "head_missing_flag": head_missing_flag.astype(np.float64),
+        "over_wall_frac": over_wall_arr,
         "nose_hip_ratio": nose_hip_s / baseline_bl,
         "spine_bend_deg": spine_bend_s,
         "wall_dist_px": wall_dist_s,
@@ -951,6 +1280,11 @@ def detect_hotpad_events(
     tm_r = features.get("torso_major_ratio", bl_r)
     t_asp = features.get("torso_aspect", features["aspect"])
     ed_r = features["ear_dist_ratio"]
+    hs_r = features.get("head_scale_ratio", ed_r)
+    hsil_r = features.get("head_sil_ratio", np.ones_like(bl_r))
+    nprot_r = features.get("nose_protrusion_ratio", np.ones_like(bl_r))
+    h_miss = features.get("head_missing_flag", np.zeros_like(bl_r)) > 0.5
+    over_wall = features.get("over_wall_frac", np.zeros_like(bl_r))
     nh_r = features["nose_hip_ratio"]
     bend = features["spine_bend_deg"]
     w_bl = features["wall_dist_bl"]
@@ -960,44 +1294,69 @@ def detect_hotpad_events(
     disp_02 = features.get("disp_02s_bl", np.zeros_like(spd))
     out_cos = features["head_outward_cos"]
 
-    # Require geometric posture shortening/compacting before flagging rearing or paw licking
-    compact_geom = (
-        (bl_r <= (0.74 + 0.04 * (sens - 1.0)))
-        | (tm_r <= (0.82 + 0.04 * (sens - 1.0)))
-        | (t_asp <= 1.42)
+    # Normal 4-paw walking/standing guard: elongated body with normal head size inside plate
+    normal_4paw = (
+        (bl_r >= 0.84)
+        & (tm_r >= 0.86)
+        & (hs_r >= 0.78)
+        & (hs_r <= 1.13)
+        & (hsil_r >= 0.68)
+        & (over_wall < 0.04)
     )
 
-    # 1. REARING: compact posture near wall/tube (head facing wall) OR upright free-standing
-    near_wall = w_bl <= (0.25 + 0.04 * (sens - 1.0))
-    rear_wall_climb = near_wall & compact_geom & (spd <= 1.30) & (out_cos >= -0.10)
-    rear_head_up = near_wall & (ed_r >= 1.12) & (bl_r <= 0.78) & (spd <= 1.10)
-    rear_free = (bl_r <= 0.65) & (tm_r <= 0.78) & (ed_r >= 1.12) & (spd <= 0.80)
-    rear_raw = active & (rear_wall_climb | rear_head_up | rear_free)
+    # 1. REARING: head enlarges closer to overhead camera and/or extends onto wall/tube
+    near_wall = w_bl <= (0.15 + 0.03 * (sens - 1.0))
+    head_bigger = (hs_r >= (1.14 - 0.03 * (sens - 1.0))) | (ed_r >= (1.16 - 0.03 * (sens - 1.0)))
+    rear_wall = (
+        (
+            ((over_wall >= 0.055) & (head_bigger | (bl_r <= 0.78) | (tm_r <= 0.82)))
+            | (near_wall & (out_cos >= 0.25) & head_bigger & ((bl_r <= 0.78) | (tm_r <= 0.82)))
+        )
+        & (spd <= 1.45)
+    )
+    rear_free = (
+        (hs_r >= (1.24 - 0.04 * (sens - 1.0)))
+        & (hsil_r >= 1.12)
+        & (bl_r <= 0.68)
+        & (tm_r <= 0.74)
+        & (spd <= 0.85)
+    )
+    rear_raw = active & (~normal_4paw) & (rear_wall | rear_free)
 
     rear_score_raw = np.clip(
-        0.40 * np.clip((0.86 - bl_r) / 0.30, 0.0, 1.0)
-        + 0.25 * np.clip((0.92 - tm_r) / 0.28, 0.0, 1.0)
-        + 0.20 * np.clip((0.32 - w_bl) / 0.32, 0.0, 1.0)
-        + 0.15 * np.clip((ed_r - 0.96) / 0.24, 0.0, 1.0),
+        0.38 * np.clip((hs_r - 0.98) / 0.28, 0.0, 1.0)
+        + 0.24 * np.clip(over_wall / 0.16, 0.0, 1.0)
+        + 0.20 * np.clip((0.30 - w_bl) / 0.30, 0.0, 1.0)
+        + 0.18 * np.clip((0.86 - bl_r) / 0.28, 0.0, 1.0),
         0.0,
         1.0,
     )
 
-    # 2. PAW_LICKING: stationary + strongly curled/hunched posture (head tucked toward hip/paws)
-    stationary = spd <= (0.75 + 0.15 * (sens - 1.0))
-    curled_pose = (
-        ((nh_r <= (0.48 + 0.04 * (sens - 1.0))) & (bl_r <= 0.78))
-        | ((bend >= 58.0) & (bl_r <= 0.80))
-        | ((bl_r <= 0.68) & (tm_r <= 0.82) & (w_bl > 0.22))
+    # 2. PAW_LICKING: stationary + compact/rounded + head shrinks / tucks under / disappears
+    stationary = spd <= (0.68 + 0.14 * (sens - 1.0))
+    compact_body = (t_asp <= 1.48) & ((bl_r <= 0.82) | (tm_r <= 0.86))
+    hidden_head_corroborated = h_miss & (hsil_r <= 0.65) & (t_asp <= 1.42)
+    small_or_hidden_head = (
+        (hsil_r <= (0.60 + 0.04 * (sens - 1.0)))
+        | (nprot_r <= (0.52 + 0.04 * (sens - 1.0)))
+        | (hs_r <= (0.78 + 0.03 * (sens - 1.0)))
+        | hidden_head_corroborated
+        | ((nh_r <= (0.48 + 0.04 * (sens - 1.0))) & (bl_r <= 0.76))
+        | ((bend >= 60.0) & (bl_r <= 0.76))
     )
-    not_wall_rear = (~rear_wall_climb) | (out_cos < -0.15) | (bend >= 68.0)
-    lick_raw = active & stationary & compact_geom & curled_pose & not_wall_rear
+    not_rearing_head = (over_wall < 0.04) & (hs_r < 1.12)
+    lick_raw = active & (~normal_4paw) & stationary & compact_body & small_or_hidden_head & not_rearing_head
 
+    head_hide_term = np.maximum.reduce([
+        np.clip((0.78 - hsil_r) / 0.40, 0.0, 1.0),
+        np.clip((0.70 - nprot_r) / 0.45, 0.0, 1.0),
+        np.where(hidden_head_corroborated, 0.90, 0.0),
+    ])
     lick_score_raw = np.clip(
-        0.38 * np.clip((0.62 - nh_r) / 0.30, 0.0, 1.0)
-        + 0.28 * np.clip((bend - 25.0) / 70.0, 0.0, 1.0)
-        + 0.22 * np.clip((0.82 - bl_r) / 0.28, 0.0, 1.0)
-        + 0.12 * np.clip(h_spd / 1.5, 0.0, 1.0),
+        0.40 * head_hide_term
+        + 0.25 * np.clip((0.62 - nh_r) / 0.30, 0.0, 1.0)
+        + 0.20 * np.clip((bend - 25.0) / 70.0, 0.0, 1.0)
+        + 0.15 * np.clip((0.82 - bl_r) / 0.28 + 0.3 * np.clip(h_spd / 1.5, 0.0, 1.0), 0.0, 1.0),
         0.0,
         1.0,
     )
@@ -1007,15 +1366,17 @@ def detect_hotpad_events(
     rear_score = _rolling_mean_1d(np.where(rear_raw, rear_score_raw, 0.0), win=sm_win)
     lick_score = _rolling_mean_1d(np.where(lick_raw, lick_score_raw, 0.0), win=sm_win)
 
-    score_thresh = max(0.34, 0.48 - 0.08 * (sens - 1.0))
-    rear_mask = active & (rear_raw | (rear_score >= score_thresh)) & (rear_score >= score_thresh * 0.85)
-    lick_mask = active & (lick_raw | (lick_score >= score_thresh)) & (lick_score >= score_thresh * 0.85)
+    score_thresh = max(0.35, 0.50 - 0.08 * (sens - 1.0))
+    post_settle = secs >= (t0_sec + 0.50)
+    rear_mask = active & post_settle & (rear_raw | (rear_score >= score_thresh)) & (rear_score >= score_thresh * 0.85)
+    lick_mask = active & post_settle & (lick_raw | (lick_score >= score_thresh)) & (lick_score >= score_thresh * 0.85)
 
     # 3. JUMP_FLINCH: abrupt physical displacement & acceleration spike from smoothed OpenCV centroid
-    post_settle = secs >= (t0_sec + 0.50)
-    jump_mask = active & post_settle & (
-        ((spd >= (4.5 / sens)) & (disp_02 >= (0.45 / sens)))
-        | ((spd >= (2.8 / sens)) & (acc >= (35.0 / sens)) & (disp_02 >= (0.35 / sens)))
+    # Ignore final 0.25s pickup transient if trial terminated early before EOF
+    pre_pickup = (secs <= (t_end_sec - 0.25)) if (t_end_sec < float(secs[-1]) - 0.25) else np.ones(n, dtype=bool)
+    jump_mask = active & post_settle & pre_pickup & (
+        ((spd >= (4.8 / sens)) & (disp_02 >= (0.48 / sens)))
+        | ((spd >= (3.0 / sens)) & (acc >= (38.0 / sens)) & (disp_02 >= (0.38 / sens)))
     )
     jump_score = np.clip(0.45 * (spd / 5.5) + 0.35 * (acc / 45.0) + 0.20 * (disp_02 / 0.70), 0.0, 1.0)
 
@@ -1028,8 +1389,8 @@ def detect_hotpad_events(
 
     candidates = []
     for code, mask, sc_arr, min_dur in [
-        (EVENT_REARING, rear_mask, rear_score, 0.35),
-        (EVENT_PAW_LICKING, lick_mask, lick_score, 0.45),
+        (EVENT_REARING, rear_mask, rear_score, 0.40),
+        (EVENT_PAW_LICKING, lick_mask, lick_score, 0.50),
         (EVENT_JUMP_FLINCH, jump_mask, jump_score, 0.10),
     ]:
         for s_i, e_i, p_i, conf in _merge_intervals(mask, sc_arr, secs, min_dur_s=min_dur, merge_gap_s=merge_gap_s):
@@ -1265,7 +1626,8 @@ def analyze_hotpad_video(
                 continue
             valid_win_records.append(r)
             win_frames.append(fr)
-            box = r["bbox"] if r.get("bbox") is not None else last_box
+            box = r.get("dlc_bbox") or r.get("bbox")
+            box = box if box is not None else last_box
             last_box = box
             win_bboxes.append(box)
     finally:
@@ -1334,6 +1696,9 @@ def analyze_hotpad_video(
             "secs": features["secs"].tolist(),
             "rel_secs": (features["secs"] - t0_sec).tolist(),
             "body_len_ratio": features["body_len_ratio"].tolist(),
+            "head_scale_ratio": features["head_scale_ratio"].tolist(),
+            "head_sil_ratio": features["head_sil_ratio"].tolist(),
+            "over_wall_frac": features["over_wall_frac"].tolist(),
             "nose_hip_ratio": features["nose_hip_ratio"].tolist(),
             "spine_bend_deg": features["spine_bend_deg"].tolist(),
             "wall_dist_px": features["wall_dist_px"].tolist(),
@@ -1401,11 +1766,12 @@ def _render_timeline_plot(res: dict[str, Any], width: int = 960, height: int = 2
     # Active mask
     active = (rel >= -0.05) & (rel <= (t_end - t0) + 0.05)
     bl = np.asarray(tl.get("body_len_ratio") or [], dtype=np.float64)
-    nh = np.asarray(tl.get("nose_hip_ratio") or [], dtype=np.float64)
-    for arr, col in [(bl, (0, 255, 160)), (nh, (255, 180, 50))]:
+    hs = np.asarray(tl.get("head_scale_ratio") or [], dtype=np.float64)
+    hsil = np.asarray(tl.get("head_sil_ratio") or [], dtype=np.float64)
+    for arr, col in [(bl, (0, 255, 160)), (hs, (0, 180, 255)), (hsil, (255, 220, 40))]:
         if arr.size == rel.size:
             pts = [
-                [x_of(float(rel[i])), y_of(float(arr[i]))]
+                [x_of(float(rel[i])), y_of(float(arr[i]), vmax=1.6)]
                 for i in range(rel.size) if active[i]
             ]
             if len(pts) >= 2:
@@ -1413,8 +1779,8 @@ def _render_timeline_plot(res: dict[str, Any], width: int = 960, height: int = 2
 
     cv2.putText(
         img,
-        "Zold: Testhossz arany | Kek: Orr-Csipo arany | Savok: Anomaliak",
-        (pad_l, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 240, 245), 1,
+        "Zold: Testhossz | Narancs: Fejmeret | Cian: Elulso fejterulet | Savok: Anomaliak",
+        (pad_l, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (235, 240, 245), 1,
     )
     return img
 

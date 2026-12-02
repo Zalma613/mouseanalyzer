@@ -116,7 +116,17 @@ ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py hotpad_engine
 
 ---
 
-## 📦 Release Notes (`v1.6.0`)
+## 📦 Release Notes (`v1.6.1`)
+
+* **🔥 Improved Hotpad Tracking & DLC Top-View Pose Accuracy (`hotpad_engine.py`):**
+  * Rejected initial auto-exposure flash frames in `compute_clean_hotpad_bg`, expanded `search_mask` across cardboard walls/tubes so rearing heads are not clipped, fed tail-stripped core bounding boxes (`dlc_bbox`, `0.45 * torso_major` dilation) with gamma `0.65` + CLAHE contrast enhancement into DeepLabCut `SuperAnimal-TopViewMouse` (`hrnet_w32`), and added a posterior-glitched `nose` fallback to `head_midpoint`/`ears`.
+* **🧠 Physical Overhead Behavioral Classification:**
+  * Quantified **Rearing** via enlarged overhead head scale (`head_scale_ratio`: ear distance, head triangle area, and anterior silhouette growth) and wall/tube extension (`over_wall_frac`), while tightening flat center-walking exclusions.
+  * Quantified **Paw Licking** via compacted stationary posture coupled with shrinking or disappearing anterior head silhouette (`head_sil_ratio`, `nose_protrusion_ratio`, corroborated `head_missing_flag`), and excluded final `0.25s` pickup transients from `JUMP_FLINCH`.
+* **⏱️ Orientation-Agnostic `t0` / `t_end` & Verification (`65` unit tests):**
+  * Handled both standard and `180°`-rotated hotplate videos, filtered out drop-in hand/arm shadows (`area > 1.85 * ref_area` and leading border entries), prevented mid-trial cardboard tube exploration from prematurely ending `t_end`, and expanded `tests/test_hotpad.py` (`65/65` passing tests across the repository).
+
+### Previous Release (`v1.6.0`)
 
 * **Curved Fault Line Everywhere:**
   * Added automatic 3-point quadratic rail/fault curve fitting (`AutoAdaptiveLadderEngine.fit_static_fault_curve_3pt`) plus interactive 3-handle bending in the calibration preview (`[C]` auto-fit, `[0]` flatten) via `build_curved_fault_from_3pt`.

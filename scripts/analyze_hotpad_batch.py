@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import os
 import re
 import sys
@@ -74,9 +75,49 @@ def discover_hotpad_videos(input_root: str) -> list[dict[str, str]]:
     return items
 
 
+def rebuild_hotpad_master_csvs(out_dir: str) -> tuple[str, str]:
+    """Deterministically rebuilds Hotpad_Osszesito.csv and Hotpad_Osszes_Esemeny.csv from per-subject CSVs."""
+    summary_csv = os.path.join(out_dir, "Hotpad_Osszesito.csv")
+    events_csv = os.path.join(out_dir, "Hotpad_Osszes_Esemeny.csv")
+    sum_header = None
+    sum_rows = []
+    ev_header = None
+    ev_rows = []
+
+    for dname in sorted(os.listdir(out_dir)):
+        sdir = os.path.join(out_dir, dname)
+        if not (dname.startswith("Egyed_") and dname.endswith("_hotpad") and os.path.isdir(sdir)):
+            continue
+        for fn in sorted(os.listdir(sdir)):
+            if fn.endswith("_hotpad_osszesito.csv"):
+                with open(os.path.join(sdir, fn), encoding="utf-8-sig") as f:
+                    lst = list(csv.reader(f, delimiter=";"))
+                if lst:
+                    sum_header = sum_header or lst[0]
+                    sum_rows.extend(r for r in lst[1:] if r)
+            elif fn.endswith("_hotpad_esemenyek.csv"):
+                with open(os.path.join(sdir, fn), encoding="utf-8-sig") as f:
+                    lst = list(csv.reader(f, delimiter=";"))
+                if lst:
+                    ev_header = ev_header or lst[0]
+                    ev_rows.extend(r for r in lst[1:] if r)
+
+    if sum_header:
+        with open(summary_csv, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";")
+            w.writerow(sum_header)
+            w.writerows(sum_rows)
+    if ev_header:
+        with open(events_csv, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";")
+            w.writerow(ev_header)
+            w.writerows(ev_rows)
+    return summary_csv, events_csv
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Headless Hotpad behavioral analyzer")
-    parser.add_argument("--videos", required=True, help="Video file or directory")
+    parser.add_argument("--videos", default="", help="Video file or directory")
     parser.add_argument("--out", required=True, help="Output directory")
     parser.add_argument("--only", nargs="*", default=None, help="Filter by filename or stem")
     parser.add_argument("--cutoff", type=float, default=hpe.DEFAULT_CUTOFF_SEC, help="Cutoff duration in seconds (default 30.0)")
@@ -88,7 +129,16 @@ def main() -> int:
     parser.add_argument("--audit-video", dest="audit_video", action="store_true", default=True, help="Write annotated audit MP4 (default)")
     parser.add_argument("--no-audit-video", dest="audit_video", action="store_false", help="Skip audit MP4 generation")
     parser.add_argument("--decimal", default=".", choices=[".", ","], help="CSV decimal separator")
+    parser.add_argument("--merge-only", action="store_true", help="Only rebuild master CSVs from existing Egyed_*_hotpad dirs")
     args = parser.parse_args()
+
+    if args.merge_only:
+        sum_csv, ev_csv = rebuild_hotpad_master_csvs(args.out)
+        print(f"Merged Summary CSV: {sum_csv}")
+        print(f"Merged Events CSV:  {ev_csv}")
+        return 0
+    if not args.videos:
+        parser.error("--videos is required unless --merge-only is set")
 
     items = discover_hotpad_videos(args.videos)
     if args.only:
@@ -135,6 +185,8 @@ def main() -> int:
         save_audit_video=args.audit_video,
         log_cb=print,
     )
+    if args.only:
+        sum_csv, ev_csv = rebuild_hotpad_master_csvs(args.out)
     print(f"\nDone in {time.time() - t_start:.1f}s")
     print(f"Summary CSV: {sum_csv}")
     print(f"Events CSV:  {ev_csv}")
