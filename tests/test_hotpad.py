@@ -496,6 +496,251 @@ class TestHotpadEngine(unittest.TestCase):
         # Glitched posterior nose during flat 4-paw walking (4.5..5.5s) must NOT trigger PAW_LICKING
         self.assertFalse(any(4.0 <= e["peak_rel_s"] <= 6.2 for e in lick_evs))
 
+    def test_vertical_rearing_vs_flat_wall_sniff_and_dlc_dropout(self):
+        bg = _make_synthetic_bg()
+        pi = hpe.detect_hotpad_plate_roi(bg)
+        fps = 20.0
+        n_frames = int(12.0 * fps)
+        records = []
+        kps = []
+
+        for i in range(n_frames):
+            t = i / fps
+            cx, cy = 180.0, 320.0
+            area = 4000.0
+            torso_maj = 110.0
+            torso_asp = 2.4
+            ed = 30.0
+            over_wall = 0.0
+            bright_head_frac = 0.10
+            nose = (cx, cy - 60.0)
+            neck = (cx, cy - 35.0)
+            mid = (cx, cy)
+            mb2 = (cx, cy + 35.0)
+            tail = (cx, cy + 60.0)
+            le = (cx - ed * 0.5, cy - 42.0)
+            re = (cx + ed * 0.5, cy - 42.0)
+            lh = (cx - 18.0, cy + 32.0)
+            rh = (cx + 18.0, cy + 32.0)
+            contour_pts = np.array(
+                [[cx - 20, cy - 64], [cx + 20, cy - 64], [cx + 22, cy + 56], [cx - 22, cy + 56]],
+                dtype=np.int16,
+            )
+
+            if 2.0 <= t < 3.5:
+                # (a) Upright vertical free-standing rearing in center: compact body + 3x bright upward ears
+                area = 2300.0
+                torso_maj = 50.0
+                torso_asp = 1.20
+                bright_head_frac = 0.34
+                nose = (cx, cy - 16.0)
+                neck = (cx, cy - 18.0)
+                le = (cx - 10.0, cy - 16.0)
+                re = (cx + 10.0, cy - 16.0)
+                contour_pts = np.array(
+                    [[cx - 22, cy - 22], [cx + 22, cy - 22], [cx + 22, cy + 38], [cx - 22, cy + 38]],
+                    dtype=np.int16,
+                )
+            elif 5.0 <= t < 6.5:
+                # (b) Flat elongated wall sniff (over_wall_frac=0.12 but torso_aspect=2.5, bl_r=1.0) -> NO rearing
+                cx, cy = 75.0, 320.0
+                torso_maj = 110.0
+                torso_asp = 2.5
+                over_wall = 0.12
+                nose = (40.0, cy)
+                neck = (65.0, cy)
+                mid = (100.0, cy)
+                mb2 = (135.0, cy)
+                tail = (160.0, cy)
+                le = (58.0, cy - 15.0)
+                re = (58.0, cy + 15.0)
+                lh = (132.0, cy - 18.0)
+                rh = (132.0, cy + 18.0)
+                contour_pts = np.array(
+                    [[38, cy - 20], [160, cy - 20], [160, cy + 20], [38, cy + 20]],
+                    dtype=np.int16,
+                )
+            elif 8.0 <= t < 9.5:
+                # (c) DLC head dropout with visible bright ears (bright_head_frac >= baseline) -> NO false paw licking
+                area = 3600.0
+                torso_maj = 78.0
+                torso_asp = 1.32
+                bright_head_frac = 0.11
+                row = np.full((len(hpe.HOTPAD_BODYPARTS), 3), -1.0, dtype=np.float32)
+                row[hpe.BP_IDX["mid_back"]] = [cx, cy, 0.9]
+                row[hpe.BP_IDX["tail_base"]] = [cx, cy + 38.0, 0.9]
+                kps.append(row)
+                records.append({
+                    "frame_idx": i,
+                    "sec": t,
+                    "hand_present": False,
+                    "mouse_present": True,
+                    "bbox": (int(cx - 22), int(cy - 40), 44, 80),
+                    "area": area,
+                    "centroid": (cx, cy),
+                    "touching_top": False,
+                    "aspect": torso_asp,
+                    "torso_major": torso_maj,
+                    "torso_aspect": torso_asp,
+                    "over_wall_frac": over_wall,
+                    "bright_head_frac": bright_head_frac,
+                    "contour_pts": contour_pts,
+                    "pink_paw_score": 0.02,
+                })
+                continue
+
+            row = _make_kp_row(nose, neck, mid, tail, le, re, lh, rh, mb2)
+            kps.append(row)
+            records.append({
+                "frame_idx": i,
+                "sec": t,
+                "hand_present": False,
+                "mouse_present": True,
+                "bbox": (int(cx - 22), int(cy - 64), 44, 120),
+                "area": area,
+                "centroid": (cx, cy),
+                "touching_top": False,
+                "aspect": torso_asp,
+                "torso_major": torso_maj,
+                "torso_aspect": torso_asp,
+                "over_wall_frac": over_wall,
+                "bright_head_frac": bright_head_frac,
+                "contour_pts": contour_pts,
+                "pink_paw_score": 0.02,
+            })
+
+        feats = hpe.extract_hotpad_features(records, np.stack(kps, axis=0), pi, fps=fps, stride=1)
+        events = hpe.detect_hotpad_events(feats, records, t0_sec=0.0, t_end_sec=11.95)
+        rear_evs = [e for e in events if e["type_code"] == hpe.EVENT_REARING]
+        lick_evs = [e for e in events if e["type_code"] == hpe.EVENT_PAW_LICKING]
+        self.assertTrue(any(1.8 <= e["start_rel_s"] <= 3.5 for e in rear_evs))
+        self.assertFalse(any(4.5 <= e["peak_rel_s"] <= 6.8 for e in rear_evs))
+        self.assertEqual(len(lick_evs), 0)
+
+    def test_hysteresis_segmentation_tail_head_anchors_and_light_bg_composite(self):
+        bg = _make_synthetic_bg()
+        pi = hpe.detect_hotpad_plate_roi(bg)
+        fr = bg.copy()
+        # Draw strong dark torso inside black plate (38, 38, 40) -> strong delta > 40
+        cv2.ellipse(fr, (180, 320), (16, 38), 0.0, 0, 360, (125, 125, 130), -1)
+        # Attached tail downward
+        cv2.line(fr, (180, 355), (180, 415), (185, 170, 190), 5)
+        # Connected faint dark-brown snout tip extending upward (delta ~16..18: weak threshold only)
+        cv2.ellipse(fr, (180, 272), (10, 14), 0.0, 0, 360, (55, 55, 56), -1)
+        # Isolated weak noise speck elsewhere on plate that must NOT join mouse
+        cv2.rectangle(fr, (90, 120), (102, 132), (55, 55, 56), -1)
+
+        det = hpe._detect_hand_and_mouse(fr, bg, pi)
+        self.assertTrue(det["mouse_present"])
+        self.assertIsNotNone(det["contour_pts"])
+        self.assertIsNotNone(det["tail_base_ocv"])
+        self.assertIsNotNone(det["head_tip_ocv"])
+        # Hysteresis should include the dim connected snout (top_y < 275) while ignoring (90, 120)
+        self.assertLess(det["top_y"], 275)
+        self.assertGreater(det["bbox"][0], 130)
+        # Tail attachment near y~355, opposite head tip near upper end y<305
+        self.assertGreater(det["tail_base_ocv"][1], det["head_tip_ocv"][1] + 40.0)
+
+        rgb = hpe._composite_mouse_on_light_bg(fr, det["contour_pts"], bg_val=215)
+        self.assertEqual(rgb.shape, fr.shape)
+        # Corner background outside mouse contour must become uniform light gray (~215)
+        self.assertGreater(int(rgb[20, 20, 0]), 205)
+        # Torso interior retains mouse appearance (much darker than 215)
+        self.assertLess(int(rgb[320, 180, 0]), 185)
+
+    def test_refine_skeleton_anatomical_flow_repairs_spikes_and_lk_gap(self):
+        n = 10
+        h, w = 240, 320
+        frames = []
+        records = []
+        kps = np.full((n, len(hpe.HOTPAD_BODYPARTS), 3), -1.0, dtype=np.float32)
+
+        for i in range(n):
+            fr = np.full((h, w, 3), 40, dtype=np.uint8)
+            cx = 90 + i * 6
+            cy = 120
+            # Textured body + ears + bright nose patch for realistic optical flow
+            cv2.ellipse(fr, (cx, cy), (34, 18), 0.0, 0, 360, (120, 120, 125), -1)
+            cv2.circle(fr, (cx + 22, cy - 10), 6, (215, 200, 205), -1)
+            cv2.circle(fr, (cx + 22, cy + 10), 6, (215, 200, 205), -1)
+            cv2.circle(fr, (cx + 34, cy), 4, (200, 190, 195), -1)
+            frames.append(fr)
+
+            nose = (float(cx + 34), float(cy))
+            neck = (float(cx + 16), float(cy))
+            mid = (float(cx), float(cy))
+            tail = (float(cx - 32), float(cy))
+            le = (float(cx + 22), float(cy - 10))
+            re = (float(cx + 22), float(cy + 10))
+            lh = (float(cx - 18), float(cy - 12))
+            rh = (float(cx - 18), float(cy + 12))
+            mb2 = (float(cx - 16), float(cy))
+            kps[i] = _make_kp_row(nose, neck, mid, tail, le, re, lh, rh, mb2)
+            records.append({
+                "bbox": (cx - 40, cy - 26, 82, 52),
+                "centroid": (float(cx), float(cy)),
+                "torso_aspect": 1.9,
+                "torso_major": 68.0,
+                "tail_base_ocv": tail,
+                "head_tip_ocv": nose,
+            })
+
+        # Frame 2: outlier ear jump (200 px away outside body) + Frame 4..6: nose swapped/flipped backward
+        kps[2, hpe.BP_IDX["left_ear"]] = [float(w - 10), 10.0, 0.90]
+        for g in (4, 5, 6):
+            true_tail = kps[g, hpe.BP_IDX["tail_base"], :2].copy()
+            kps[g, hpe.BP_IDX["nose"]] = [true_tail[0] - 5.0, true_tail[1], 0.85]
+
+        ref = hpe._refine_skeleton_anatomical_flow(kps, frames, records)
+        self.assertIsNotNone(ref)
+        # Frame 2 outlier left_ear repaired back near cy - 10
+        self.assertLess(abs(float(ref[2, hpe.BP_IDX["left_ear"], 1]) - 110.0), 8.0)
+        # Frames 4..6 flipped nose repaired via LK flow within 6 px of true nose
+        for g in (4, 5, 6):
+            true_nx = 90 + g * 6 + 34
+            err = float(np.hypot(ref[g, hpe.BP_IDX["nose"], 0] - true_nx, ref[g, hpe.BP_IDX["nose"], 1] - 120.0))
+            self.assertLess(err, 6.0)
+
+    def test_refine_records_with_sam_fallback_and_shadow_trim(self):
+        bg = _make_synthetic_bg()
+        pi = hpe.detect_hotpad_plate_roi(bg)
+        fr = bg.copy()
+        _draw_synthetic_mouse(fr, 180, 320, length=80, width=36, angle_deg=0.0)
+        det = hpe._detect_hand_and_mouse(fr, bg, pi)
+        # Expand OpenCV contour with an artificial shadow band on top
+        pts_shadow = np.array([[135, 290], [225, 290], [225, 345], [135, 345]], dtype=np.int16)
+        det_shadow = dict(det)
+        det_shadow["contour_pts"] = pts_shadow
+        det_shadow["bbox"] = (135, 290, 90, 55)
+        det_shadow["area"] = float(90 * 55)
+
+        # 1. Unavailable SAM returns records untouched
+        out_none = hpe.refine_records_with_sam([fr], [det_shadow], pi, _model_override=(None, "cpu"))
+        self.assertEqual(len(out_none), 1)
+        self.assertAlmostEqual(out_none[0]["area"], float(90 * 55))
+
+        # 2. Mocked SAM returning shadow-free tight mask inside crop refines contour & shrinks area
+        class _FakeMasks:
+            def __init__(self, arr):
+                self.data = [arr]
+
+        class _FakeRes:
+            def __init__(self, arr):
+                self.masks = _FakeMasks(arr)
+
+        class _FakeSAM:
+            def predict(self, crop, bboxes=None, points=None, labels=None, verbose=False, device="cpu"):
+                ch, cw = crop.shape[:2]
+                m = np.zeros((ch, cw), dtype=np.float32)
+                # Smaller tight centered oval (~46% of det_shadow area) representing shadow removal
+                cv2.ellipse(m, (cw // 2, ch // 2 + 5), (38, 19), 0.0, 0, 360, 1.0, -1)
+                return [_FakeRes(m)]
+
+        out_ref = hpe.refine_records_with_sam([fr], [det_shadow], pi, _model_override=(_FakeSAM(), "cpu"))
+        self.assertEqual(len(out_ref), 1)
+        self.assertLess(out_ref[0]["area"], det_shadow["area"] * 0.75)
+        self.assertGreater(out_ref[0]["area"], det_shadow["area"] * 0.40)
+
 
 if __name__ == "__main__":
     unittest.main()

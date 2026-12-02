@@ -116,7 +116,16 @@ ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py hotpad_engine
 
 ---
 
-## 📦 Release Notes (`v1.6.1`)
+## 📦 Release Notes (`v1.6.2`)
+
+* **✂️ Hotpad SAM2.1 Segmentation & Light-Background DLC Input (`hotpad_engine.py`, `scripts/analyze_hotpad_batch.py`):**
+  * Replaced single-threshold body masking with strong/weak `lab_l2` hysteresis region-growing (`_extract_mask_geometry`), added Ultralytics `sam2.1_t.pt` mask refinement (`refine_records_with_sam`, `use_sam=True`, plus `--sam` / `--no-sam` CLI flags) to trim shadow halos on black plates without leaking onto cardboard tubes, and composited contours onto a studio light-gray background (`_composite_mouse_on_light_bg`, `bg_val=215`, `gamma=0.80`) before DeepLabCut `SuperAnimal-TopViewMouse` inference.
+* **🦴 Anatomical Skeleton Constraints & Bidirectional LK Optical Flow (`hotpad_engine.py`):**
+  * Added `_refine_skeleton_anatomical_flow` with body-contour margin filtering, ear-spread outlier rejection, OpenCV `tail_base_ocv -> head_tip_ocv` elongation orientation verification, bidirectional `cv2.calcOpticalFlowPyrLK` gap repair (`< 6.0` px forward-backward error), and confidence-weighted temporal smoothing, alongside refined vertical-rearing & `bright_head_frac` posture calibration.
+* **✅ Expanded Verification (`tests/test_hotpad.py` — `69` unit tests):**
+  * Added unit tests covering hysteresis anchors & light-background compositing, SAM2.1 fallback/shadow trimming, and anatomical + optical-flow spike/gap repair (`11` Hotpad tests, `69/69` passing tests across the repository).
+
+### Previous Release (`v1.6.1`)
 
 * **🔥 Improved Hotpad Tracking & DLC Top-View Pose Accuracy (`hotpad_engine.py`):**
   * Rejected initial auto-exposure flash frames in `compute_clean_hotpad_bg`, expanded `search_mask` across cardboard walls/tubes so rearing heads are not clipped, fed tail-stripped core bounding boxes (`dlc_bbox`, `0.45 * torso_major` dilation) with gamma `0.65` + CLAHE contrast enhancement into DeepLabCut `SuperAnimal-TopViewMouse` (`hrnet_w32`), and added a posterior-glitched `nose` fallback to `head_midpoint`/`ears`.

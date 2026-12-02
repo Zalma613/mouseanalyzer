@@ -124,6 +124,8 @@ def main() -> int:
     parser.add_argument("--dlc", dest="use_dlc", action="store_true", default=True, help="Enable DeepLabCut TopViewMouse (default)")
     parser.add_argument("--no-dlc", dest="use_dlc", action="store_false", help="Disable DLC and use OpenCV fallback")
     parser.add_argument("--model", default=hpe.DEFAULT_DLC_MODEL, choices=["hrnet_w32", "resnet_50"], help="DLC SuperAnimal TopView model")
+    parser.add_argument("--sam", dest="use_sam", action="store_true", default=True, help="Enable SAM mask refinement (default)")
+    parser.add_argument("--no-sam", dest="use_sam", action="store_false", help="Disable SAM refinement and keep pure OpenCV mask")
     parser.add_argument("--sensitivity", type=float, default=1.0, help="Detection sensitivity multiplier (0.5..1.6)")
     parser.add_argument("--stride", type=int, default=1, help="Frame stride (default 1)")
     parser.add_argument("--audit-video", dest="audit_video", action="store_true", default=True, help="Write annotated audit MP4 (default)")
@@ -155,7 +157,7 @@ def main() -> int:
         return 1
 
     t_start = time.time()
-    print(f"Found {len(items)} video(s). Cutoff={args.cutoff:.1f}s | DLC={args.use_dlc} ({args.model}) | Stride={args.stride}")
+    print(f"Found {len(items)} video(s). Cutoff={args.cutoff:.1f}s | DLC={args.use_dlc} ({args.model}) | SAM={args.use_sam} | Stride={args.stride}")
 
     results = []
     for idx, it in enumerate(items, start=1):
@@ -167,6 +169,7 @@ def main() -> int:
             cutoff_sec=args.cutoff,
             use_dlc=args.use_dlc,
             dlc_model=args.model,
+            use_sam=args.use_sam,
             sensitivity=args.sensitivity,
             stride=args.stride,
             log_cb=print,
