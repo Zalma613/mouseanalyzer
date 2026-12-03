@@ -8,12 +8,18 @@ and the 42-column Minden_Egyed_Meresi_Adatai.csv schema.
 
 from __future__ import annotations
 
-import os
+import json
 import logging
+import os
 from typing import Callable, Optional
 
 import cv2
 import numpy as np
+
+try:
+    import ladder_geometry as lg_mod
+except ImportError:
+    lg_mod = None
 
 logger = logging.getLogger("MouseTracker.MovingCamera")
 
@@ -630,7 +636,7 @@ class CylindricalPanoramaBuilder:
         self.ps = float(ps)
         self.hs = max(32, int(round(self.fh * self.ps)))
         self.ws = max(32, int(round(self.fw * self.ps)))
-        self.focal_1x = float(focal_px) if focal_px is not None else 1450.0 * (self.fw / 1440.0)
+        self.focal_1x = float(focal_px) if focal_px is not None else 1850.0 * (self.fw / 1440.0)
         self.focal_s = self.focal_1x * self.ps
 
         self.map_x_1x, self.map_y_1x, self.valid_1x = build_cylindrical_maps(self.fh, self.fw, self.focal_1x)
@@ -668,13 +674,32 @@ class CylindricalPanoramaBuilder:
         self,
         cyl_s: np.ndarray,
         mouse_bbox_1x: Optional[tuple] = None,
-        pad_x: int = 36,
-        pad_y_top: int = 32,
-        pad_y_bot: int = 55,
+        pad_x: int = 46,
+        pad_y_top: int = 42,
+        pad_y_bot: int = 68,
     ) -> np.ndarray:
         hsv_s = cv2.cvtColor(cyl_s, cv2.COLOR_BGR2HSV)
+        gray_s = cv2.cvtColor(cyl_s, cv2.COLOR_BGR2GRAY)
         mask = self.valid_s.copy()
         mask[hsv_s[:, :, 1] > 80] = 0
+
+        # Black-mouse fallback guard inside the central ladder band (above holding boxes & bedding)
+        y_band0 = int(round(self.hs * 0.22))
+        y_band1 = int(round(self.hs * 0.62))
+        if y_band1 > y_band0 + 20:
+            dark_body = cv2.morphologyEx(
+                (gray_s[y_band0:y_band1, :] < 75).astype(np.uint8),
+                cv2.MORPH_OPEN,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)),
+            )
+            if np.any(dark_body):
+                dark_dil = cv2.dilate(
+                    dark_body,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
+                    iterations=1,
+                )
+                mask[y_band0:y_band1, :][dark_dil > 0] = 0
+
         if mouse_bbox_1x is not None:
             mx, my, mw, mh = mouse_bbox_1x
             x1 = max(0, int(np.floor((mx - pad_x) * self.ps)))
@@ -818,8 +843,8 @@ class CylindricalPanoramaBuilder:
                 self.last_sift_y = self.cur_y_s
                 self.prev_sift_state = (self.cur_x_s, self.cur_y_s, kp, des)
 
-        # Keep diverse mouse-masked samples per spatial X bin (45 px @0.5x)
-        b_id = int(round(self.cur_x_s / 45.0))
+        # Keep diverse mouse-masked samples per spatial X bin (30 px @0.5x)
+        b_id = int(round(self.cur_x_s / 30.0))
         bucket = self.bg_buckets.setdefault(b_id, [])
         if len(bucket) < 4:
             bucket.append({
@@ -848,14 +873,75 @@ class CylindricalPanoramaBuilder:
         self.frame_counter += 1
         return float(self.cur_x_s), float(self.cur_y_s)
 
+    def _refine_sample_offset(
+        self,
+        patch_gray: np.ndarray,
+        patch_valid: np.ndarray,
+        running_gray: np.ndarray,
+        running_valid: np.ndarray,
+        ox: int,
+        oy: int,
+        pw_s: int,
+        ph_s: int,
+    ) -> tuple[int, int]:
+        """Refine integer (ox, oy) by +/- 3 px prioritizing the central ladder band."""
+        band_y0 = int(round(self.hs * 0.24))
+        band_y1 = int(round(self.hs * 0.78))
+        best_dx, best_dy = 0, 0
+        best_sad = 1e18
+
+        def _score_shift(dx: int, dy: int) -> float:
+            cx, cy = ox + dx, oy + dy
+            y0 = max(0, cy)
+            x0 = max(0, cx)
+            y1 = min(ph_s, cy + self.hs)
+            x1 = min(pw_s, cx + self.ws)
+            if y1 <= y0 + 16 or x1 <= x0 + 16:
+                return 1e18
+            sy0, sx0 = y0 - cy, x0 - cx
+            sy1, sx1 = sy0 + (y1 - y0), sx0 + (x1 - x0)
+
+            ov = (patch_valid[sy0:sy1, sx0:sx1] > 0) & running_valid[y0:y1, x0:x1]
+            # Focus alignment on the central ladder strip when enough overlap exists there
+            if band_y1 > band_y0 + 10:
+                sub_y0 = max(0, band_y0 - sy0)
+                sub_y1 = min(ov.shape[0], band_y1 - sy0)
+                if sub_y1 > sub_y0 + 8 and int(np.count_nonzero(ov[sub_y0:sub_y1, :])) >= 400:
+                    pg = patch_gray[sy0 + sub_y0 : sy0 + sub_y1, sx0:sx1][ov[sub_y0:sub_y1, :]]
+                    rg = running_gray[y0 + sub_y0 : y0 + sub_y1, x0:x1][ov[sub_y0:sub_y1, :]]
+                    return float(np.mean(np.abs(pg - rg)))
+            if int(np.count_nonzero(ov)) < 400:
+                return 1e18
+            return float(np.mean(np.abs(patch_gray[sy0:sy1, sx0:sx1][ov] - running_gray[y0:y1, x0:x1][ov])))
+
+        # Coarse +/-2 step, then fine +/-1 around best
+        for ddx in (-2, 0, 2):
+            for ddy in (-2, 0, 2):
+                sc = _score_shift(ddx, ddy)
+                if sc < best_sad:
+                    best_sad = sc
+                    best_dx, best_dy = ddx, ddy
+
+        base_dx, base_dy = best_dx, best_dy
+        for ddx in range(base_dx - 1, base_dx + 2):
+            for ddy in range(base_dy - 1, base_dy + 2):
+                if abs(ddx) > 3 or abs(ddy) > 3:
+                    continue
+                sc = _score_shift(ddx, ddy)
+                if sc < best_sad:
+                    best_sad = sc
+                    best_dx, best_dy = ddx, ddy
+
+        return ox + best_dx, oy + best_dy
+
     def build_panorama(
         self,
         positions_05: list[tuple[float, float]],
         rail_world_hints: Optional[list[tuple[float, float]]] = None,
     ) -> dict:
         """
-        Stitches all collected mouse-free cylindrical samples into a seamless median panorama,
-        normalizing inter-frame luminance offsets and fitting the global curved rail line.
+        Stitches all collected mouse-free cylindrical samples into a seamless, ghost-free
+        center-proximity-weighted median panorama and fits the global curved rail line.
         """
         all_samples = []
         for b_id in sorted(self.bg_buckets.keys()):
@@ -874,20 +960,37 @@ class CylindricalPanoramaBuilder:
         pw_s = max(self.ws + 4, max_x - min_x + self.ws + 2)
         ph_s = max(self.hs + 4, max_y - min_y + self.hs + 2)
 
-        K = 19
-        buf = np.zeros((K, ph_s, pw_s, 3), dtype=np.uint8)
-        cnt = np.zeros((ph_s, pw_s), dtype=np.uint8)
-
-        # Anchor from middle X outward so overlap luminance normalization chains smoothly across the wall
+        # Anchor from middle X outward so overlap alignment & luminance match chain smoothly
         if all_samples:
             mid_anchor_x = float(np.median([s["pos_x"] for s in all_samples]))
             all_samples.sort(key=lambda s: abs(s["pos_x"] - mid_anchor_x))
 
-        running_gray = np.zeros((ph_s, pw_s), dtype=np.float32)
+        # Horizontal normalized distance from camera optical center [0..1] per sample column
+        half_ws = max(1.0, 0.5 * float(self.ws))
+        d_center_1d = np.abs(np.arange(self.ws, dtype=np.float32) - half_ws) / half_ws
 
+        running_gray = np.zeros((ph_s, pw_s), dtype=np.float32)
+        running_valid = np.zeros((ph_s, pw_s), dtype=bool)
+        in_fov = np.zeros((ph_s, pw_s), dtype=bool)
+        min_d_center = np.full((ph_s, pw_s), 2.0, dtype=np.float32)
+        prepared_samples: list[dict] = []
+
+        # Pass A: Refine sample alignment on the ladder band, normalize luminance, track best center proximity
         for smp in all_samples:
-            ox = int(round(smp["pos_x"] - min_x))
-            oy = int(round(smp["pos_y"] - min_y))
+            ox_init = int(round(smp["pos_x"] - min_x))
+            oy_init = int(round(smp["pos_y"] - min_y))
+            patch_gray_full = cv2.cvtColor(smp["cyl_s"], cv2.COLOR_BGR2GRAY).astype(np.float32)
+            ox, oy = self._refine_sample_offset(
+                patch_gray_full,
+                smp["mask_s"],
+                running_gray,
+                running_valid,
+                ox_init,
+                oy_init,
+                pw_s,
+                ph_s,
+            )
+
             y0 = max(0, oy)
             x0 = max(0, ox)
             y1 = min(ph_s, oy + self.hs)
@@ -899,27 +1002,77 @@ class CylindricalPanoramaBuilder:
 
             cs_patch = smp["cyl_s"][sy0:sy1, sx0:sx1]
             v_sub = smp["mask_s"][sy0:sy1, sx0:sx1] > 0
-            c_sub = cnt[y0:y1, x0:x1]
-            ov = v_sub & (c_sub > 0)
-            if int(np.count_nonzero(ov)) >= 500:
-                patch_g = cv2.cvtColor(cs_patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
-                lum_off = float(np.clip(np.median(running_gray[y0:y1, x0:x1][ov] - patch_g[ov]), -20.0, 20.0))
+            fov_sub = self.valid_s[sy0:sy1, sx0:sx1] > 0
+            in_fov[y0:y1, x0:x1] |= fov_sub
+            ov = v_sub & running_valid[y0:y1, x0:x1]
+            if int(np.count_nonzero(ov)) >= 400:
+                pg_sub = patch_gray_full[sy0:sy1, sx0:sx1]
+                lum_off = float(np.clip(np.median(running_gray[y0:y1, x0:x1][ov] - pg_sub[ov]), -20.0, 20.0))
                 if abs(lum_off) >= 0.6:
                     cs_patch = np.clip(cs_patch.astype(np.float32) + lum_off, 0.0, 255.0).astype(np.uint8)
+                    pg_sub = np.clip(pg_sub + lum_off, 0.0, 255.0)
+            else:
+                pg_sub = patch_gray_full[sy0:sy1, sx0:sx1]
 
-            can_add = v_sub & (c_sub < K)
+            # Update running reference & center-proximity map
+            new_pix = v_sub & (~running_valid[y0:y1, x0:x1])
+            if np.any(new_pix):
+                running_gray[y0:y1, x0:x1][new_pix] = pg_sub[new_pix]
+                running_valid[y0:y1, x0:x1][new_pix] = True
+
+            d_row = d_center_1d[sx0:sx1][None, :]
+            d_sub = np.broadcast_to(d_row, (y1 - y0, x1 - x0))
+            min_d_center[y0:y1, x0:x1] = np.where(v_sub, np.minimum(min_d_center[y0:y1, x0:x1], d_sub), min_d_center[y0:y1, x0:x1])
+
+            prepared_samples.append({
+                "y0": y0,
+                "y1": y1,
+                "x0": x0,
+                "x1": x1,
+                "cs_patch": cs_patch,
+                "v_sub": v_sub,
+                "fov_sub": fov_sub,
+                "d_sub": d_sub,
+            })
+
+        # Pass B: Center-proximity-weighted median compositing (eliminates parallax rung ghosting)
+        K = 11
+        buf = np.zeros((K, ph_s, pw_s, 3), dtype=np.uint8)
+        cnt = np.zeros((ph_s, pw_s), dtype=np.uint8)
+
+        for psmp in prepared_samples:
+            y0, y1, x0, x1 = psmp["y0"], psmp["y1"], psmp["x0"], psmp["x1"]
+            c_sub = cnt[y0:y1, x0:x1]
+            near_center = psmp["d_sub"] <= (min_d_center[y0:y1, x0:x1] + 0.30)
+            can_add = psmp["v_sub"] & near_center & (c_sub < K)
             ys_a, xs_a = np.where(can_add)
             if ys_a.size > 0:
                 slot = c_sub[ys_a, xs_a]
-                buf[slot, y0 + ys_a, x0 + xs_a] = cs_patch[ys_a, xs_a]
+                buf[slot, y0 + ys_a, x0 + xs_a] = psmp["cs_patch"][ys_a, xs_a]
                 cnt[y0 + ys_a, x0 + xs_a] = slot + 1
-                # Incremental gray estimate for overlap gain matching
-                new_pix = slot == 0
-                if np.any(new_pix):
-                    gy = y0 + ys_a[new_pix]
-                    gx = x0 + xs_a[new_pix]
-                    bgr_n = cs_patch[ys_a[new_pix], xs_a[new_pix]].astype(np.float32)
-                    running_gray[gy, gx] = 0.114 * bgr_n[:, 0] + 0.587 * bgr_n[:, 1] + 0.299 * bgr_n[:, 2]
+
+        # Top up any valid pixel with < 3 samples so median reliably rejects any missed mouse frame
+        if np.any(running_valid & (cnt < 3)):
+            for psmp in prepared_samples:
+                y0, y1, x0, x1 = psmp["y0"], psmp["y1"], psmp["x0"], psmp["x1"]
+                c_sub = cnt[y0:y1, x0:x1]
+                outside_tol = psmp["d_sub"] > (min_d_center[y0:y1, x0:x1] + 0.30)
+                need = psmp["v_sub"] & outside_tol & (c_sub < 3)
+                ys_a, xs_a = np.where(need)
+                if ys_a.size > 0:
+                    slot = c_sub[ys_a, xs_a]
+                    buf[slot, y0 + ys_a, x0 + xs_a] = psmp["cs_patch"][ys_a, xs_a]
+                    cnt[y0 + ys_a, x0 + xs_a] = slot + 1
+
+        # Unmasked FOV fallback so static dark objects (cardboard tube mouths, bedding) never leave white holes
+        if np.any(in_fov & (cnt == 0)):
+            for psmp in prepared_samples:
+                y0, y1, x0, x1 = psmp["y0"], psmp["y1"], psmp["x0"], psmp["x1"]
+                need = psmp["fov_sub"] & (cnt[y0:y1, x0:x1] == 0)
+                ys_a, xs_a = np.where(need)
+                if ys_a.size > 0:
+                    buf[0, y0 + ys_a, x0 + xs_a] = psmp["cs_patch"][ys_a, xs_a]
+                    cnt[y0 + ys_a, x0 + xs_a] = 1
 
         pano_bg_s = np.zeros((ph_s, pw_s, 3), dtype=np.uint8)
         for k_val in range(1, K + 1):
@@ -1609,6 +1762,116 @@ def detect_panorama_bg_dip(
 
     candidates = []
 
+    def _verify_dip_candidate(gx: int, gy: int, fy_ref: float, bw_hint: int | None = None) -> tuple[bool, float]:
+        """Verify live paw/nose protrusion into bright background and reject acrylic box rims & dangling tails."""
+        skin_sc = _local_skin_at(gx, gy, 6)
+        dd_v, dc_v, dr_v = _local_diff_at(gx, gy, 5)
+        ty1_v, ty2_v = max(0, gy - 5), min(fh, gy + 4)
+        tx1_v, tx2_v = max(0, gx - 5), min(fw, gx + 6)
+        tip_g_v = gray[ty1_v:ty2_v, tx1_v:tx2_v]
+        p20_g_v = float(np.percentile(tip_g_v, 20)) if tip_g_v.size > 0 else 255.0
+        ty1_lv = max(0, ty1_v - crop_y1)
+        ty2_lv = min(bg_min_7.shape[0], ty2_v - crop_y1)
+        tx1_lv = max(0, tx1_v - crop_x1)
+        tx2_lv = min(bg_min_7.shape[1], tx2_v - crop_x1)
+        tip_bg7_v = bg_min_7[ty1_lv:ty2_lv, tx1_lv:tx2_lv]
+        bg_tip_min7_v = float(np.percentile(tip_bg7_v, 65)) if tip_bg7_v.size > 0 else 0.0
+
+        # Dark fur tip must protrude into a genuinely bright clean wall background (rejects acrylic box rims),
+        # OR show clear pink paw/nose skin contrast.
+        dark_ok = dd_v >= 22.0 and dr_v >= 18.0 and p20_g_v <= 100.0 and bg_tip_min7_v >= 138.0
+        skin_ok = dc_v >= 22.0 and skin_sc >= 11.0 and bg_tip_min7_v >= 122.0
+        if not (dark_ok or skin_ok):
+            return False, skin_sc
+
+        tip_hsv_v = cv2.cvtColor(frame_bgr[ty1_v:ty2_v, tx1_v:tx2_v], cv2.COLOR_BGR2HSV)
+        if float(np.median(tip_hsv_v[:, :, 1])) > 70.0 and skin_sc < 10.5:
+            return False, skin_sc
+
+        # Require live dark fur / foreground density directly above the fault line so shifted steel rungs & box rims don't trigger
+        yf_int = int(round(fy_ref))
+        ay1 = max(0, yf_int - 22)
+        ay2 = max(ay1 + 1, min(fh, yf_int))
+        ax1 = max(0, gx - 10)
+        ax2 = min(fw, gx + 11)
+        a_g = gray[ay1:ay2, ax1:ax2]
+        ay1_l = max(0, ay1 - crop_y1)
+        ay2_l = min(diff_dark.shape[0], ay2 - crop_y1)
+        ax1_l = max(0, ax1 - crop_x1)
+        ax2_l = min(diff_dark.shape[1], ax2 - crop_x1)
+        a_dd = diff_dark[ay1_l:ay2_l, ax1_l:ax2_l]
+        above_dark_frac = float(np.mean(a_g <= 115)) if a_g.size > 0 else 0.0
+        above_diff_frac = float(np.mean(a_dd >= 18.0)) if a_dd.size > 0 else 0.0
+        if skin_sc < 10.5 and (above_dark_frac < 0.36 or above_diff_frac < 0.25):
+            return False, skin_sc
+
+        # Unconditional live dark mouse torso/belly presence directly above the fault line
+        # so warm cardboard/acrylic reflections triggering skin_sc >= 10.5 never bypass mouse verification.
+        ty1_t = max(0, yf_int - 52)
+        ty2_t = max(ty1_t + 1, min(fh, yf_int - 12))
+        tx1_t = max(0, gx - 18)
+        tx2_t = min(fw, gx + 19)
+        t_g = gray[ty1_t:ty2_t, tx1_t:tx2_t]
+        ty1_tl = max(0, ty1_t - crop_y1)
+        ty2_tl = min(diff_dark.shape[0], ty2_t - crop_y1)
+        tx1_tl = max(0, tx1_t - crop_x1)
+        tx2_tl = min(diff_dark.shape[1], tx2_t - crop_x1)
+        t_dd = diff_dark[ty1_tl:ty2_tl, tx1_tl:tx2_tl]
+        torso_dark_frac = float(np.mean(t_g <= 108)) if t_g.size > 0 else 0.0
+        torso_diff_frac = float(np.mean(t_dd >= 16.0)) if t_dd.size > 0 else 0.0
+        if torso_dark_frac < 0.22 or torso_diff_frac < 0.14:
+            return False, skin_sc
+
+        # Reject trailing tail overhang behind hip unless clearly pink paw skin.
+        if move_dir >= 0:
+            rel_tmp = float(np.clip((gx - float(anatomy["torso_left_x"])) / max(24.0, float(anatomy["torso_width"])), 0.0, 1.0))
+        else:
+            rel_tmp = float(np.clip(((float(anatomy["torso_left_x"]) + float(anatomy["torso_width"])) - gx) / max(24.0, float(anatomy["torso_width"])), 0.0, 1.0))
+        if skin_sc < 9.5:
+            if rel_tmp < 0.22 and (bw_hint is None or bw_hint <= 16):
+                return False, skin_sc
+            if rel_tmp < 0.35:
+                hy1 = max(0, yf_int - 42)
+                hy2 = max(hy1 + 1, min(fh, yf_int - 8))
+                hx1 = max(0, gx - 10)
+                hx2 = min(fw, gx + 11)
+                h_g = gray[hy1:hy2, hx1:hx2]
+                hy1_l = max(0, hy1 - crop_y1)
+                hy2_l = min(diff_dark.shape[0], hy2 - crop_y1)
+                hx1_l = max(0, hx1 - crop_x1)
+                hx2_l = min(diff_dark.shape[1], hx2 - crop_x1)
+                h_dd = diff_dark[hy1_l:hy2_l, hx1_l:hx2_l]
+                if h_g.size > 0 and h_dd.shape == h_g.shape:
+                    haunch_fg = (h_dd >= 18.0) | (h_g <= 115)
+                    if float(np.mean(haunch_fg)) < 0.24:
+                        return False, skin_sc
+
+        # Reject static overhanging steel ladder rungs on upward-tilted close-up cameras:
+        # if BOTH left and right flanking bands at the exact same relative depth have dark rung tips
+        # and tip shows no pink skin chroma, the protrusion matches surrounding rung overhang.
+        depth_v = float(gy) - float(fy_ref)
+        if skin_sc < 9.5 and 6.0 <= depth_v <= 24.0:
+            flank_ok = 0
+            for fx1, fx2 in (
+                (max(0, gx - 125), max(0, gx - 28)),
+                (min(fw, gx + 28), min(fw, gx + 125)),
+            ):
+                if (fx2 - fx1) < 25:
+                    continue
+                xm = 0.5 * float(fx1 + fx2)
+                yf_k = int(round(float(rail_y_fn(xm)) + float(fault_offset_px) + depth_v))
+                fy1 = max(0, yf_k - 2)
+                fy2 = min(fh, yf_k + 3)
+                if fy2 <= fy1:
+                    continue
+                f_band = gray[fy1:fy2, fx1:fx2]
+                if f_band.size > 0 and float(np.percentile(f_band, 5)) <= 95.0:
+                    flank_ok += 1
+            if flank_ok == 2:
+                return False, skin_sc
+
+        return True, skin_sc
+
     # Signal 1: Pose keypoints dropping below curved fault line + verified against parallax-immune bg diff
     for k_name in ("fore_paw_pt", "hind_paw_pt", "nose_pt"):
         if k_name not in kpts:
@@ -1621,17 +1884,8 @@ def detect_panorama_bg_dip(
         depth = float(ky) - fy
         if depth < min_depth_px or depth > min(68.0, max(48.0, 0.62 * float(bh))):
             continue
-        py1, py2 = max(0, ky - 5), min(fh, ky + 6)
-        px1, px2 = max(0, kx - 5), min(fw, kx + 6)
-        patch_g = gray[py1:py2, px1:px2]
-        if patch_g.size == 0:
-            continue
-        skin_sc = _local_skin_at(kx, ky, 6)
-        dd_k, dc_k, dr_k = _local_diff_at(kx, ky, 6)
-        if not ((dd_k >= 16.0 and dr_k >= 12.0) or (skin_sc >= 10.0 and dc_k >= 15.0)):
-            continue
-        patch_hsv = cv2.cvtColor(frame_bgr[py1:py2, px1:px2], cv2.COLOR_BGR2HSV)
-        if float(np.median(patch_hsv[:, :, 1])) > 70.0 and skin_sc < 10.5:
+        ok_v, skin_sc = _verify_dip_candidate(kx, ky, fy, bw_hint=None)
+        if not ok_v:
             continue
         candidates.append((kx, ky, depth, skin_sc, 1.0, k_name))
 
@@ -1714,49 +1968,12 @@ def detect_panorama_bg_dip(
                 if abs(dip_gx - near_kp[0]) > 34:
                     continue
 
-            ty1_b, ty2_b = max(0, dip_gy - 5), min(fh, dip_gy + 4)
-            tx1_b, tx2_b = max(0, dip_gx - 5), min(fw, dip_gx + 6)
-            tip_hsv = cv2.cvtColor(frame_bgr[ty1_b:ty2_b, tx1_b:tx2_b], cv2.COLOR_BGR2HSV)
-            skin_sc = _local_skin_at(dip_gx, dip_gy, 6)
-            dd_b, dc_b, dr_b = _local_diff_at(dip_gx, dip_gy, 5)
-            tip_g = gray[ty1_b:ty2_b, tx1_b:tx2_b]
-            p20_g = float(np.percentile(tip_g, 20)) if tip_g.size > 0 else 255.0
-            ty1_l, ty2_l = max(0, ty1_b - crop_y1), min(bg_min_7.shape[0], ty2_b - crop_y1)
-            tx1_l, tx2_l = max(0, tx1_b - crop_x1), min(bg_min_7.shape[1], tx2_b - crop_x1)
-            tip_bg7_patch = bg_min_7[ty1_l:ty2_l, tx1_l:tx2_l]
-            bg_tip_min7 = float(np.percentile(tip_bg7_patch, 65)) if tip_bg7_patch.size > 0 else 0.0
-
-            if tip_hsv.size > 0 and float(np.median(tip_hsv[:, :, 1])) > 68.0 and skin_sc < 10.5:
-                continue
-            # Require live dark fur / foreground density directly above the fault line so shifted steel rungs don't trigger
-            y_ref_f = int(round(float(rail_y_fn(float(dip_gx))) + float(fault_offset_px)))
-            ay1_g = max(0, y_ref_f - 22)
-            ay2_g = max(ay1_g + 1, min(fh, y_ref_f))
-            ax1_g = max(0, dip_gx - 10)
-            ax2_g = min(fw, dip_gx + 11)
-            above_g = gray[ay1_g:ay2_g, ax1_g:ax2_g]
-            ay1_l = max(0, ay1_g - crop_y1)
-            ay2_l = min(ch, ay2_g - crop_y1)
-            ax1_l = max(0, ax1_g - crop_x1)
-            ax2_l = min(cw, ax2_g - crop_x1)
-            above_dd = diff_dark[ay1_l:ay2_l, ax1_l:ax2_l]
-            above_dark_frac = float(np.mean(above_g <= 115)) if above_g.size > 0 else 0.0
-            above_diff_frac = float(np.mean(above_dd >= 18.0)) if above_dd.size > 0 else 0.0
-            if skin_sc < 10.5 and (above_dark_frac < 0.36 or above_diff_frac < 0.25):
-                continue
-            # Tip must be dark fur protruding into bright wall bg_min_7 (kills shifted steel rung tips) or pink skin
-            if not ((dd_b >= 22.0 and dr_b >= 18.0 and p20_g <= 105.0 and bg_tip_min7 >= 125.0) or (dc_b >= 20.0 and skin_sc >= 10.5)):
+            y_ref_f = float(rail_y_fn(float(dip_gx))) + float(fault_offset_px)
+            ok_v, skin_sc = _verify_dip_candidate(dip_gx, dip_gy, y_ref_f, bw_hint=bw_b)
+            if not ok_v:
                 continue
 
             aspect_b = float(bw_b) / float(bh_b)
-            # Suppress trailing tail overhang behind hip unless clearly pink paw skin
-            if move_dir >= 0:
-                rel_tmp = float(np.clip((dip_gx - float(anatomy["torso_left_x"])) / max(24.0, float(anatomy["torso_width"])), 0.0, 1.0))
-            else:
-                rel_tmp = float(np.clip(((float(anatomy["torso_left_x"]) + float(anatomy["torso_width"])) - dip_gx) / max(24.0, float(anatomy["torso_width"])), 0.0, 1.0))
-            if rel_tmp < 0.14 and bw_b <= 15 and skin_sc < 8.5:
-                continue
-
             candidates.append((dip_gx, dip_gy, depth_b, skin_sc, aspect_b, "pano_blob"))
 
     if not candidates:
@@ -2121,7 +2338,7 @@ def segment_and_score_runs(
     max_cam_in_seg = -1e12
     min_cam_in_seg = 1e12
 
-    for rec in det_recs:
+    for idx_r, rec in enumerate(det_recs):
         cx_cam = float(rec["cam_x"])
         sec = float(rec["sec"])
         if not cur_seg:
@@ -2134,8 +2351,14 @@ def segment_and_score_runs(
         dt = sec - float(prev_rec["sec"])
         d_cam = cx_cam - float(prev_rec["cam_x"])
 
-        # Detect camera rewind opposite to travel direction (or very long inter-run gap)
-        rewound_lr = cx_cam < (max_cam_in_seg - 550.0)
+        # Detect camera rewind opposite to travel direction (requiring sustained rewind so single-frame pan glitches don't split runs)
+        raw_rewound_lr = cx_cam < (max_cam_in_seg - 550.0)
+        sustained_lr = dt > 1.5 or sum(
+            1 for nxt in det_recs[idx_r : idx_r + 4] if float(nxt["cam_x"]) < (max_cam_in_seg - 550.0)
+        ) >= 3
+        if raw_rewound_lr and not sustained_lr:
+            continue
+        rewound_lr = raw_rewound_lr and sustained_lr
         rewound_rl = (not lock_lr and bidirectional) and (cx_cam > (min_cam_in_seg + 550.0)) and ((cur_seg[-1]["cam_x"] - cur_seg[0]["cam_x"]) < -400.0)
         long_gap_rewind = (dt > 6.5 and abs(d_cam) > 250.0 and d_cam * (prev_rec["cam_x"] - cur_seg[0]["cam_x"] + 1e-6) < 0)
         very_long_gap = dt > 12.0
@@ -2303,6 +2526,10 @@ def segment_and_score_runs(
                 for k in range(len(cam_xs_tr))
             ]
             t_wxs = [med_cam_xs[k] + float(trimmed[k]["det"]["center"][0]) for k in range(len(trimmed))]
+            trim_dur = float(trimmed[-1]["sec"]) - float(trimmed[0]["sec"])
+            trim_span = max(t_wxs) - min(t_wxs)
+            if trim_dur < 1.0 or trim_span < 650.0:
+                continue
             # Perspective-compensated cumulative progress s_norm = sum(d_world_x / local_pitch_px)
             pitches = [float(r["pitch_px"]) for r in trimmed if r.get("pitch_px") is not None and 20.0 <= float(r["pitch_px"]) <= 95.0]
             fallback_pitch = float(np.median(pitches)) if pitches else 45.0
@@ -2317,7 +2544,7 @@ def segment_and_score_runs(
             s_span = max(0.5, max(s_norm) - min(s_norm))
             valid_segments.append({
                 "seg": trimmed,
-                "wx_span": max(t_wxs) - min(t_wxs),
+                "wx_span": trim_span,
                 "forward": forward,
                 "start_red_wx": start_red_wx,
                 "finish_red_wx": finish_red_wx,
@@ -2327,17 +2554,28 @@ def segment_and_score_runs(
                 "med_pitch": fallback_pitch,
             })
 
+    if target_runs and len(valid_segments) > int(target_runs):
+        max_wx_span = max(float(v["wx_span"]) for v in valid_segments)
+        full_spans = [v for v in valid_segments if float(v["wx_span"]) >= 0.65 * max_wx_span]
+        pool = full_spans if len(full_spans) >= int(target_runs) else valid_segments
+        pool_sorted = sorted(
+            pool,
+            key=lambda v: (1 if v["gate_source"] == "RED_START+FINISH" else 0, float(v["wx_span"])),
+            reverse=True,
+        )
+        valid_segments = pool_sorted[: int(target_runs)]
     valid_segments.sort(key=lambda item: float(item["seg"][0]["sec"]))
-    if target_runs and target_runs > 0:
-        valid_segments = valid_segments[: int(target_runs)]
 
     # 3. Self-calibrate physical scale (prefer red-gate runs when available)
     if valid_segments:
         red_both = [v for v in valid_segments if v["gate_source"] == "RED_START+FINISH"]
         ref_list = red_both if red_both else valid_segments
-        med_wx_span = float(np.median([v["wx_span"] for v in ref_list]))
+        max_ref_span = max(float(v["wx_span"]) for v in ref_list)
+        full_ref = [v for v in ref_list if float(v["wx_span"]) >= 0.70 * max_ref_span]
+        scale_pool = full_ref if full_ref else ref_list
+        med_wx_span = float(np.median([v["wx_span"] for v in scale_pool]))
         px_per_cm = float(np.clip(med_wx_span / max(1.0, float(gate_dist_cm)), 10.0, 120.0))
-        med_pitch_global = float(np.median([v["med_pitch"] for v in ref_list]))
+        med_pitch_global = float(np.median([v["med_pitch"] for v in scale_pool]))
         eff_s_px_per_cm = px_per_cm
     else:
         px_per_cm = 40.0
@@ -2495,6 +2733,7 @@ def analyze_moving_camera_video(
     skin_fn: Optional[Callable[[np.ndarray], Optional[np.ndarray]]] = None,
     classify_fn: Optional[Callable] = None,
     encode_fn: Optional[Callable[[np.ndarray], object]] = None,
+    ladder_model_path: Optional[str] = None,
 ) -> Optional[dict]:
     """
     Two-pass panorama moving-camera pipeline for panning side-view videos (.MTS/.MOV):
@@ -2533,6 +2772,12 @@ def analyze_moving_camera_video(
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     do_deinterlace = needs_deinterlace(video_path)
 
+    est_focal_px = None
+    if lg_mod is not None:
+        est_focal_px = lg_mod.estimate_video_focal_length(video_path, do_deinterlace=do_deinterlace)
+        if est_focal_px is not None:
+            log_cb(f"   [MovingCam] Auto-estimated camcorder focal length: f1x={est_focal_px:.1f} px")
+
     detector = MovingCameraMouseDetector(yolo_engine=yolo_engine)
     rail_est: Optional[DynamicLadderLineEstimator] = None
     pano_builder: Optional[CylindricalPanoramaBuilder] = None
@@ -2569,7 +2814,7 @@ def analyze_moving_camera_video(
                 first_frame = frame.copy()
                 fh, fw = frame.shape[:2]
                 rail_est = DynamicLadderLineEstimator(fh, fw)
-                pano_builder = CylindricalPanoramaBuilder(fh, fw, ps=0.5)
+                pano_builder = CylindricalPanoramaBuilder(fh, fw, focal_px=est_focal_px, ps=0.5)
 
             cyl = pano_builder.warp_frame_1x(frame)
             gray_c = cv2.cvtColor(cyl, cv2.COLOR_BGR2GRAY)
@@ -2675,6 +2920,36 @@ def analyze_moving_camera_video(
     runs = scored["runs"]
     px_per_cm = scored["px_per_cm"]
 
+    # Register calibrated ladder_model.json onto the stitched panorama (using detected red-gate span hint when available)
+    ladder_reg = None
+    cfg_model_path = ladder_model_path or (getattr(roi_cfg, "ladder_model_path", None) if roi_cfg is not None else None)
+    if lg_mod is not None:
+        ladder_model = lg_mod.load_ladder_model(cfg_model_path)
+        if ladder_model is not None:
+            rs_vals = [float(r["start_red_wx"]) for r in runs if r.get("start_red_wx") is not None]
+            rf_vals = [float(r["finish_red_wx"]) for r in runs if r.get("finish_red_wx") is not None]
+            gate_hint = None
+            if rs_vals and rf_vals:
+                g_lo = 0.5 * min(float(np.median(rs_vals)), float(np.median(rf_vals)))
+                g_hi = 0.5 * max(float(np.median(rs_vals)), float(np.median(rf_vals)))
+                if g_hi - g_lo >= 0.25 * pw_s:
+                    gate_hint = (g_lo, g_hi)
+            ladder_reg = lg_mod.register_ladder_model_to_panorama(
+                pano_info["pano_gray_s"],
+                pano_info["pano_valid_s"],
+                rail_y_s,
+                pano_builder.focal_s,
+                ladder_model,
+                ps=0.5,
+                gate_hint_u_s=gate_hint,
+            )
+            log_cb(
+                f"   [LadderModel] valid={ladder_reg['valid']} | rungs={ladder_reg.get('matched_rungs', 0)}/{ladder_reg.get('total_rungs', 0)} | "
+                f"empty={ladder_reg.get('clean_empties', 0)}/{ladder_reg.get('total_empties', 0)} | "
+                f"flipped={ladder_reg.get('flipped', False)} | res={ladder_reg.get('median_residual_mm', 99.9):.2f}mm | "
+                f"conf={ladder_reg.get('confidence', 0.0):.3f}"
+            )
+
     # Map active-run frame indices for fast Pass 2 background-subtracted paw-slip analysis
     fidx_to_run = {}
     for r in runs:
@@ -2687,13 +2962,10 @@ def analyze_moving_camera_video(
     if fidx_to_run:
         if status_cb:
             status_cb("MovingCam Pass 2 (Panorama BG-Diff Paw Faults)...")
-        min_active_f = min(fidx_to_run.keys())
         max_active_f = max(fidx_to_run.keys())
         cap2 = cv2.VideoCapture(video_path)
         audit_writer = None
         if cap2.isOpened():
-            if min_active_f > 8:
-                cap2.set(cv2.CAP_PROP_POS_FRAMES, max(0, min_active_f - 4))
             try:
                 pano_bg_s = pano_info["pano_bg_s"]
                 pano_gray_s = pano_info["pano_gray_s"]
@@ -2703,23 +2975,24 @@ def analyze_moving_camera_video(
                 xs_poly_sample = np.linspace(0.0, float(fw - 1), 32, dtype=np.float64)
                 xn_poly_sample = (xs_poly_sample - 0.5 * fw) / max(1.0, 0.5 * fw)
 
-                while True:
+                cur_f = 0
+                while cur_f <= max_active_f:
                     if stop_check is not None and stop_check():
-                        break
-                    cur_f = int(cap2.get(cv2.CAP_PROP_POS_FRAMES))
-                    if cur_f > max_active_f:
                         break
                     if cur_f not in fidx_to_run:
                         if not cap2.grab():
                             break
+                        cur_f += 1
                         continue
 
                     ret2, raw2 = cap2.read()
                     if not ret2 or raw2 is None:
                         break
 
-                    rec2 = rec_by_fidx.get(cur_f)
-                    run_obj = fidx_to_run[cur_f]
+                    frame_f = cur_f
+                    cur_f += 1
+                    rec2 = rec_by_fidx.get(frame_f)
+                    run_obj = fidx_to_run[frame_f]
                     if rec2 is None or rec2.get("det") is None:
                         continue
 
@@ -2744,7 +3017,9 @@ def analyze_moving_camera_video(
                     # Local quadratic approximation of the global panorama rail for snapshot/audit rendering
                     ys_poly_sample = np.array([_rail_y_frame(float(xp)) for xp in xs_poly_sample], dtype=np.float64)
                     c_frame = np.polyfit(xn_poly_sample, ys_poly_sample, 2)
-                    fault_offset_pano = 4.0
+                    scale_mult = float(np.clip(px_per_cm / 24.0, 1.0, 1.5))
+                    fault_offset_pano = 4.0 * scale_mult
+                    min_depth_pano = 8.0 * scale_mult
                     poly_approx = [float(c_frame[0]), float(c_frame[1]), float(c_frame[2]), 0.0, fault_offset_pano, float(fw)]
 
                     # Upsample ONLY the mouse local crop + clean border margin from panorama background
@@ -2787,7 +3062,7 @@ def analyze_moving_camera_video(
                             _rail_y_frame,
                             skin_fn=skin_fn,
                             fault_offset_px=fault_offset_pano,
-                            min_depth_px=8.0,
+                            min_depth_px=min_depth_pano,
                             classify_fn=classify_fn,
                             poly_approx=poly_approx,
                         )
@@ -2799,11 +3074,46 @@ def analyze_moving_camera_video(
                         wy_d = 2.0 * oy_ref + float(dy)
                         sr_wx = run_obj.get("start_red_wx")
                         fr_wx = run_obj.get("finish_red_wx")
+                        wtraj = run_obj.get("world_trajectory") or []
                         in_gates = True
-                        if sr_wx is not None and wx_d < float(sr_wx) + 15.0:
-                            in_gates = False
-                        if fr_wx is not None and wx_d > float(fr_wx) - 15.0:
-                            in_gates = False
+                        if sr_wx is not None:
+                            if wx_d < float(sr_wx) + 25.0:
+                                in_gates = False
+                        elif wtraj:
+                            min_run_wx = min(float(pt[0]) for pt in wtraj)
+                            if wx_d < min_run_wx + 45.0 * scale_mult:
+                                in_gates = False
+                        if fr_wx is not None:
+                            if wx_d > float(fr_wx) - 25.0:
+                                in_gates = False
+                        elif wtraj:
+                            max_run_wx = max(float(pt[0]) for pt in wtraj)
+                            if wx_d > max_run_wx - 45.0 * scale_mult:
+                                in_gates = False
+
+                        # Suppress static overhanging metal rung tips & tag exact millimeter rung metadata
+                        rung_tag = {}
+                        if in_gates and ladder_reg is not None and ladder_reg.get("valid") and lg_mod is not None:
+                            u_d_s = 0.5 * wx_d
+                            x_mm_d = float(lg_mod.u_s_to_x_mm(ladder_reg, u_d_s))
+                            r_info = lg_mod.nearest_rung_info(ladder_reg, x_mm_d)
+                            frame_rungs = lg_mod.project_rungs_to_frame(ladder_reg, ox_ref, oy_ref, fw, fh, rail_y_s)
+                            dy_below = max(0.0, float(dy) - float(_rail_y_frame(dx)))
+                            near_overhang = any(
+                                abs(float(dx) - (fr["frame_x_1x"] - fr["slant_dx_per_px"] * dy_below)) <= 5.0
+                                for fr in frame_rungs
+                            )
+                            if near_overhang and float(meta.get("paw_skin_score", 0.0)) < 0.08 and float(depth) < 14.0:
+                                in_gates = False
+                            elif r_info is not None:
+                                rung_tag = {
+                                    "x_mm": round(x_mm_d, 2),
+                                    "rung_id": r_info["rung_id"],
+                                    "rung_x_mm": r_info["rung_x_mm"],
+                                    "gap_from_prev_mm": r_info["gap_from_prev_mm"],
+                                    "dist_to_rung_mm": r_info["dist_mm"],
+                                }
+
                         if in_gates:
                             dip_cand = {
                                 "x": int(dx),
@@ -2831,6 +3141,7 @@ def analyze_moving_camera_video(
                                 "dlc_part": meta.get("dlc_part", "MELLSŐ LÁB (Lábhiba)"),
                                 "dlc_code": meta.get("dlc_code", "PAW"),
                                 "dlc_subcode": meta.get("dlc_subcode", "FOREPAW"),
+                                **rung_tag,
                             }
                             run_raw_dips[run_obj["run_num"]].append(dip_cand)
 
@@ -2841,6 +3152,13 @@ def analyze_moving_camera_video(
                         fault_pts = np.array([[int(x), int(round(_rail_y_frame(float(x)) + fault_offset_pano))] for x in xs_ov], dtype=np.int32)
                         cv2.polylines(vis, [rail_pts.reshape(-1, 1, 2)], False, (255, 190, 0), 2, cv2.LINE_AA)
                         cv2.polylines(vis, [fault_pts.reshape(-1, 1, 2)], False, (0, 0, 255), 2, cv2.LINE_AA)
+                        if ladder_reg is not None and ladder_reg.get("valid") and lg_mod is not None:
+                            for fr in lg_mod.project_rungs_to_frame(ladder_reg, ox_ref, oy_ref, fw, fh, rail_y_s):
+                                rx_i = int(round(fr["frame_x_1x"]))
+                                ry_i = int(round(fr["rail_y_1x"]))
+                                if 4 <= rx_i < fw - 4:
+                                    cv2.line(vis, (rx_i, ry_i - 16), (rx_i, ry_i + 6), (255, 220, 60), 1, cv2.LINE_AA)
+                                    cv2.putText(vis, f"{fr['id']}", (rx_i - 8, ry_i + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 220, 60), 1)
                         red_x = rec2.get("red_x")
                         if red_x is not None:
                             cv2.line(vis, (int(red_x), int(fh * 0.08)), (int(red_x), int(fh * 0.72)), (0, 255, 255), 2)
@@ -2878,12 +3196,22 @@ def analyze_moving_camera_video(
     pano_vis = pano_info["pano_vis"].copy()
     pano_faded = pano_info["pano_faded"].copy()
 
-    # Determine panoramic Start/Finish gate columns from red gates (or median span)
+    # Determine panoramic Start/Finish gate columns (preserve red tape gates when detected; apply calibrated px_per_cm)
     red_starts = [float(r["start_red_wx"]) for r in runs if r.get("start_red_wx") is not None]
     red_finishes = [float(r["finish_red_wx"]) for r in runs if r.get("finish_red_wx") is not None]
+    if ladder_reg is not None and ladder_reg.get("valid"):
+        cal_span_1x = abs(float(ladder_reg["end_gate_u_s"]) - float(ladder_reg["start_gate_u_s"])) * 2.0
+        cal_len_cm = max(1.0, abs(float(ladder_reg["end_gate_x_mm"]) - float(ladder_reg["start_gate_x_mm"])) / 10.0)
+        px_per_cm = cal_span_1x / cal_len_cm
+
     if red_starts and red_finishes:
         lg_pano = int(np.clip(round(float(np.median(red_starts)) * s_w2v), 12, pw_vis - 60))
         rg_pano = int(np.clip(round(float(np.median(red_finishes)) * s_w2v), lg_pano + 45, pw_vis - 12))
+    elif ladder_reg is not None and ladder_reg.get("valid"):
+        u_sg_vis = float(ladder_reg["start_gate_u_s"]) * vis_scale
+        u_eg_vis = float(ladder_reg["end_gate_u_s"]) * vis_scale
+        lg_pano = int(np.clip(round(min(u_sg_vis, u_eg_vis)), 12, pw_vis - 60))
+        rg_pano = int(np.clip(round(max(u_sg_vis, u_eg_vis)), lg_pano + 45, pw_vis - 12))
     else:
         all_wx_starts = [r["world_trajectory"][0][0] for r in runs if r.get("world_trajectory")]
         all_wx_ends = [r["world_trajectory"][-1][0] for r in runs if r.get("world_trajectory")]
@@ -2896,7 +3224,7 @@ def analyze_moving_camera_video(
             lg_pano = int(round(pw_vis * 0.12))
             rg_pano = int(round(pw_vis * 0.88))
 
-    # Draw global curved rail & curved red fault line + Start/Finish gate markers on panorama images
+    # Draw global curved rail & curved red fault line + calibrated rungs + Start/Finish gate markers
     xs_v = np.arange(pw_vis, dtype=np.int32)
     rail_ys_v = np.clip(
         np.round(np.interp(xs_v / max(0.05, vis_scale), xs_u_s, rail_y_s) * vis_scale), 4, ph_vis - 4
@@ -2908,6 +3236,17 @@ def analyze_moving_camera_video(
     cv2.polylines(pano_vis, [pts_fault_v], False, (0, 0, 255), 2, cv2.LINE_AA)
     cv2.polylines(pano_faded, [pts_rail_v], False, (190, 205, 220), 2, cv2.LINE_AA)
     cv2.polylines(pano_faded, [pts_fault_v], False, (165, 165, 235), 2, cv2.LINE_AA)
+
+    if ladder_reg is not None and ladder_reg.get("valid"):
+        for rg in ladder_reg["rungs"]:
+            vx_r = int(np.clip(round(float(rg["u_s"]) * vis_scale), 2, pw_vis - 3))
+            vy_r = int(rail_ys_v[vx_r])
+            tick_col = (0, 225, 255) if float(rg["hit_score"]) >= 0.22 else (140, 150, 170)
+            cv2.line(pano_vis, (vx_r, max(4, vy_r - int(18 * vis_scale))), (vx_r, min(ph_vis - 4, vy_r + 6)), tick_col, 1, cv2.LINE_AA)
+            lbl_y = min(ph_vis - 8, vy_r + (18 if (rg["id"] % 2 == 1) else 30))
+            cv2.putText(pano_vis, f"{rg['id']}", (vx_r - 7, lbl_y), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (15, 35, 65), 1, cv2.LINE_AA)
+            cv2.line(pano_faded, (vx_r, max(4, vy_r - int(12 * vis_scale))), (vx_r, min(ph_vis - 4, vy_r + 4)), (195, 210, 225), 1, cv2.LINE_AA)
+
     for img_p in (pano_vis, pano_faded):
         cv2.line(img_p, (lg_pano, int(ph_vis * 0.12)), (lg_pano, int(ph_vis * 0.88)), (60, 190, 60), 2, cv2.LINE_AA)
         cv2.line(img_p, (rg_pano, int(ph_vis * 0.12)), (rg_pano, int(ph_vis * 0.88)), (60, 60, 220), 2, cv2.LINE_AA)
@@ -2918,6 +3257,21 @@ def analyze_moving_camera_video(
     if audit_dir:
         os.makedirs(audit_dir, exist_ok=True)
         save_image_unicode(os.path.join(audit_dir, f"{safe_id}_panorama.jpg"), pano_vis)
+
+    ortho_out_path = None
+    ortho_info = None
+    if ladder_reg is not None and ladder_reg.get("valid") and lg_mod is not None:
+        ortho_info = lg_mod.build_orthographic_ladder_panorama(
+            pano_info["pano_bg_s"],
+            pano_info["pano_valid_s"],
+            rail_y_s,
+            ladder_reg,
+            px_per_mm=4.0,
+        )
+        ortho_out_path = os.path.join(output_dir, f"egyed_{safe_id}_ladder_ortho.jpg")
+        reg_json_path = os.path.join(output_dir, f"egyed_{safe_id}_ladder_registration.json")
+        with open(reg_json_path, "w", encoding="utf-8") as rfh:
+            json.dump(ladder_reg, rfh, indent=2, ensure_ascii=False)
 
     pano_vis_buf = encode_fn(pano_vis)
     pano_faded_buf = encode_fn(pano_faded)
@@ -3011,6 +3365,31 @@ def analyze_moving_camera_video(
             f"Speed={r['avg_speed_cm_s']:.1f} cm/s | PawFaults={paw_n} | Nose={nose_n} | Scale={px_per_cm:.2f} px/cm"
         )
 
+    if ortho_info is not None and ortho_out_path is not None:
+        ortho_vis_out = ortho_info["ortho_vis"].copy()
+        oh, ow = ortho_vis_out.shape[:2]
+        o_rail_y = float(ortho_info["rail_y_px"])
+        for r in runs:
+            for d in r.get("dips", []):
+                if d.get("x_mm") is not None:
+                    ox_d = int(np.clip(round(lg_mod.x_mm_to_ortho_x(ortho_info, float(d["x_mm"]))), 4, ow - 5))
+                    oy_d = int(np.clip(round(o_rail_y + max(10.0, float(d.get("dip_depth", 12.0))) * 0.65), 10, oh - 32))
+                    cv2.circle(ortho_vis_out, (ox_d, oy_d), 7, (0, 0, 255), 2, cv2.LINE_AA)
+                    if d.get("rung_id") is not None:
+                        cv2.putText(
+                            ortho_vis_out,
+                            f"R{r['run_num']}:#{d['rung_id']}",
+                            (max(4, ox_d - 20), min(oh - 34, oy_d + 16)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.38,
+                            (0, 0, 210),
+                            1,
+                            cv2.LINE_AA,
+                        )
+        save_image_unicode(ortho_out_path, ortho_vis_out)
+        if audit_dir:
+            save_image_unicode(os.path.join(audit_dir, f"{safe_id}_ladder_ortho.jpg"), ortho_vis_out)
+
     return {
         "uid": uid,
         "video_name": video_name,
@@ -3019,6 +3398,8 @@ def analyze_moving_camera_video(
         "output_dir": output_dir,
         "moving_camera": True,
         "panorama_path": pano_out_path,
+        "ortho_panorama_path": ortho_out_path,
+        "ladder_registration": ladder_reg,
         "first_frame_buf": pano_vis_buf,
         "faded_bg_buf": pano_faded_buf,
         "master_white_buf": encode_fn(master_white),
@@ -3109,60 +3490,117 @@ class OverheadCorridorAnalyzer:
                 m, b = float(poly[0]), float(poly[1])
             return m, b
 
+        def _refine_y_top(tl_x_in: float, tr_x_in: float, bl_x_in: float, br_x_in: float) -> np.ndarray:
+            """Pushes y_top down past yellow wall cards and beige cardboard tunnel exits, or up on close-up views."""
+            ml = (bl_x_in - tl_x_in) / max(1.0, float(y_bot - y_top))
+            mr = (br_x_in - tr_x_in) / max(1.0, float(y_bot - y_top))
+            y_top_new = y_top
+            if bg_bgr.ndim == 3 and bg_bgr.shape[2] >= 3:
+                b_c = bg_bgr[:, :, 0].astype(np.float32)
+                g_c = bg_bgr[:, :, 1].astype(np.float32)
+                r_c = bg_bgr[:, :, 2].astype(np.float32)
+                warm = 0.5 * (r_c + g_c) - b_c
+
+                def _warm_med_at(yy: int) -> float:
+                    xl = int(np.clip(tl_x_in + ml * (yy - y_top), 0, w - 2))
+                    xr = int(np.clip(tr_x_in + mr * (yy - y_top), xl + 2, w - 1))
+                    cw = xr - xl
+                    xl_in = xl + int(0.15 * cw)
+                    xr_in = max(xl_in + 2, xr - int(0.15 * cw))
+                    strip_w = warm[max(0, yy - 6) : min(h, yy + 7), xl_in:xr_in]
+                    return float(np.median(strip_w)) if strip_w.size > 0 else 0.0
+
+                warm_end = y_top
+                found_mid_warm = False
+                for frac in np.linspace(0.20, 0.48, 29):
+                    yy = int(round(float(frac) * h))
+                    if _warm_med_at(yy) > 16.0:
+                        warm_end = max(warm_end, yy)
+                        found_mid_warm = True
+                if found_mid_warm:
+                    cand_top = int(np.clip(max(y_top, warm_end + 8), int(round(0.22 * h)), int(round(0.48 * h))))
+                else:
+                    # Zoomed-in framing: cardboard exit sits high near top edge (0.03..0.20*h)
+                    warm_hi = int(round(0.03 * h))
+                    found_hi_warm = False
+                    for frac in np.linspace(0.03, 0.20, 18):
+                        yy = int(round(float(frac) * h))
+                        if _warm_med_at(yy) > 12.0:
+                            warm_hi = max(warm_hi, yy)
+                            found_hi_warm = True
+                    if found_hi_warm:
+                        cand_top = int(np.clip(warm_hi + 6, int(round(0.05 * h)), y_top))
+                    else:
+                        cand_top = y_top
+                if (y_bot - cand_top) >= int(0.25 * h):
+                    y_top_new = cand_top
+            tl_out = float(np.clip(tl_x_in + ml * (y_top_new - y_top), 0.0, w - 1.0))
+            tr_out = float(np.clip(tr_x_in + mr * (y_top_new - y_top), 0.0, w - 1.0))
+            if (tr_out - tl_out) < 0.035 * w or (br_x_in - bl_x_in) <= (tr_out - tl_out):
+                y_top_new = y_top
+                tl_out, tr_out = tl_x_in, tr_x_in
+            return np.array(
+                [
+                    [tl_out, float(y_top_new)],
+                    [tr_out, float(y_top_new)],
+                    [br_x_in, float(y_bot)],
+                    [bl_x_in, float(y_bot)],
+                ],
+                dtype=np.float32,
+            )
+
         if bg_bgr.ndim == 3 and bg_bgr.shape[2] >= 3:
             b_ch = bg_bgr[:, :, 0].astype(np.float32)
             g_ch = bg_bgr[:, :, 1].astype(np.float32)
             r_ch = bg_bgr[:, :, 2].astype(np.float32)
             blue_tint = np.maximum(0.0, b_ch - 0.5 * (g_ch + r_ch))
-            y_lo = int(round(h * 0.34))
-            y_hi = min(y_bot - 12, int(round(h * 0.68)))
-            if y_hi > y_lo + 60:
-                strip_ys = np.linspace(y_lo, y_hi, 12, dtype=int)
-                k15 = np.ones(15, dtype=np.float32) / 15.0
+            k15 = np.ones(15, dtype=np.float32) / 15.0
+
+            def _scan_blue_rails(y_lo_s: int, y_hi_s: int, n_strips: int, peak_min: float) -> Optional[np.ndarray]:
+                if y_hi_s <= y_lo_s + 50:
+                    return None
+                strip_ys = np.linspace(y_lo_s, y_hi_s, n_strips, dtype=int)
                 pair_ys, pair_lxs, pair_rxs = [], [], []
                 for sy in strip_ys:
                     sy1, sy2 = max(0, sy - 10), min(h, sy + 11)
                     col_bt = np.mean(blue_tint[sy1:sy2, :], axis=0)
                     col_sm = np.convolve(col_bt, k15, mode="same")
                     p1 = int(np.argmax(col_sm))
-                    if float(col_sm[p1]) < 4.0:
+                    if float(col_sm[p1]) < peak_min:
                         continue
                     tmp = col_sm.copy()
                     tmp[max(0, p1 - 90) : min(w, p1 + 91)] = 0.0
                     p2 = int(np.argmax(tmp))
-                    if float(tmp[p2]) < 4.0:
+                    if float(tmp[p2]) < peak_min:
                         continue
                     if abs(p2 - p1) < 0.14 * w:
                         continue
                     pair_ys.append(float(sy))
                     pair_lxs.append(float(min(p1, p2)))
                     pair_rxs.append(float(max(p1, p2)))
+                if len(pair_ys) < 5:
+                    return None
+                ys_a = np.asarray(pair_ys, dtype=np.float64)
+                fit_l = _fit_line_x_of_y(ys_a, np.asarray(pair_lxs, dtype=np.float64))
+                fit_r = _fit_line_x_of_y(ys_a, np.asarray(pair_rxs, dtype=np.float64))
+                if fit_l is None or fit_r is None:
+                    return None
+                m_l, b_l = fit_l
+                m_r, b_r = fit_r
+                tl_bt = float(np.clip(m_l * y_top + b_l, 0.0, w - 1.0))
+                tr_bt = float(np.clip(m_r * y_top + b_r, 0.0, w - 1.0))
+                bl_bt = float(np.clip(m_l * y_bot + b_l, 0.0, w - 1.0))
+                br_bt = float(np.clip(m_r * y_bot + b_r, 0.0, w - 1.0))
+                if (tr_bt - tl_bt) >= 0.04 * w and (br_bt - bl_bt) >= 0.28 * w and (br_bt - bl_bt) > (tr_bt - tl_bt):
+                    return _refine_y_top(tl_bt, tr_bt, bl_bt, br_bt)
+                return None
 
-                if len(pair_ys) >= 5:
-                    ys_a = np.asarray(pair_ys, dtype=np.float64)
-                    fit_l = _fit_line_x_of_y(ys_a, np.asarray(pair_lxs, dtype=np.float64))
-                    fit_r = _fit_line_x_of_y(ys_a, np.asarray(pair_rxs, dtype=np.float64))
-                    if fit_l is not None and fit_r is not None:
-                        m_l, b_l = fit_l
-                        m_r, b_r = fit_r
-                        tl_bt = float(np.clip(m_l * y_top + b_l, 0.0, w - 1.0))
-                        tr_bt = float(np.clip(m_r * y_top + b_r, 0.0, w - 1.0))
-                        bl_bt = float(np.clip(m_l * y_bot + b_l, 0.0, w - 1.0))
-                        br_bt = float(np.clip(m_r * y_bot + b_r, 0.0, w - 1.0))
-                        if (
-                            (tr_bt - tl_bt) >= 0.04 * w
-                            and (br_bt - bl_bt) >= 0.28 * w
-                            and (br_bt - bl_bt) > (tr_bt - tl_bt)
-                        ):
-                            return np.array(
-                                [
-                                    [tl_bt, float(y_top)],
-                                    [tr_bt, float(y_top)],
-                                    [br_bt, float(y_bot)],
-                                    [bl_bt, float(y_bot)],
-                                ],
-                                dtype=np.float32,
-                            )
+            quad_bt = _scan_blue_rails(int(round(h * 0.34)), min(y_bot - 12, int(round(h * 0.68))), 12, 4.0)
+            if quad_bt is None:
+                # Close-up tripod fallback: left lavender rail may exit frame above 0.35*h
+                quad_bt = _scan_blue_rails(int(round(h * 0.08)), min(y_bot - 12, int(round(h * 0.72))), 18, 3.2)
+            if quad_bt is not None:
+                return quad_bt
 
         # 2. Fallback: Detect straight rail edges via Canny + HoughLinesP inside [y_top, y_bot]
         roi = gray[y_top:y_bot, :]
@@ -3258,15 +3696,7 @@ class OverheadCorridorAnalyzer:
         if (tr_x - tl_x) < 0.035 * w or (br_x - bl_x) < 0.28 * w or (br_x - bl_x) <= (tr_x - tl_x):
             tl_x, tr_x, br_x, bl_x = fallback_tl_x, fallback_tr_x, fallback_br_x, fallback_bl_x
 
-        return np.array(
-            [
-                [tl_x, float(y_top)],
-                [tr_x, float(y_top)],
-                [br_x, float(y_bot)],
-                [bl_x, float(y_bot)],
-            ],
-            dtype=np.float32,
-        )
+        return _refine_y_top(tl_x, tr_x, bl_x, br_x)
 
     def analyze_overhead_video(
         self,
@@ -3436,20 +3866,42 @@ class OverheadCorridorAnalyzer:
         if len(samples) < 10:
             return []
 
-        # Group contiguous presence (gap < 2.0s)
+        def _speed_cm_s(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+            dt_ab = max(1e-3, b[0] - a[0])
+            dist_cm = float(np.hypot((b[1] - a[1]) / self.px_per_cm_x, (b[2] - a[2]) / self.px_per_cm_y))
+            return dist_cm / dt_ab
+
+        # Suppress single-frame contour teleport spikes (shadow/hand reflections)
+        cleaned: list[tuple[float, float, float]] = []
+        for idx_s, smp in enumerate(samples):
+            if not cleaned:
+                cleaned.append(smp)
+                continue
+            spd_prev = _speed_cm_s(cleaned[-1], smp)
+            if spd_prev > 65.0:
+                nxt_ok = any(
+                    _speed_cm_s(cleaned[-1], nxt) <= 45.0
+                    for nxt in samples[idx_s + 1 : idx_s + 3]
+                )
+                if nxt_ok:
+                    continue
+            cleaned.append(smp)
+        if len(cleaned) < 10:
+            return []
+
+        # Group contiguous presence (gap < 2.0s and no huge teleport discontinuity > 85 cm/s)
         segs = []
-        cur = [samples[0]]
-        for s in samples[1:]:
-            if (s[0] - cur[-1][0]) > 2.0:
+        cur = [cleaned[0]]
+        for s in cleaned[1:]:
+            if (s[0] - cur[-1][0]) > 2.0 or _speed_cm_s(cur[-1], s) > 85.0:
                 segs.append(cur)
                 cur = [s]
             else:
                 cur.append(s)
         segs.append(cur)
 
-        # Also split any long segment if mouse returns back after completing a crossing
+        # Score candidate runs and filter out non-crossing / reflection / return artifacts
         runs = []
-        run_num = 0
         v_lo_thresh = 0.25 * self.rect_h
         v_hi_thresh = 0.78 * self.rect_h
         min_v_span = 0.45 * self.rect_h
@@ -3489,7 +3941,6 @@ class OverheadCorridorAnalyzer:
             if min(sub_vs) > v_lo_thresh + 0.12 * self.rect_h or max(sub_vs) < v_hi_thresh - 0.14 * self.rect_h:
                 continue
 
-            run_num += 1
             t0, t1 = float(sub[0][0]), float(sub[-1][0])
             dur = max(0.01, t1 - t0)
 
@@ -3525,8 +3976,11 @@ class OverheadCorridorAnalyzer:
             net_disp_cm = float(np.hypot(x_cm[-1] - x_cm[0], y_cm[-1] - y_cm[0]))
             straightness = float(np.clip(net_disp_cm / max(1e-3, path_len_cm), 0.0, 1.0))
 
+            if dur < 1.8 or avg_speed_cm_s > 28.0 or path_len_cm > 150.0 or straightness < 0.35:
+                continue
+
             runs.append({
-                "run_num": run_num,
+                "run_num": 0,
                 "direction": "FORWARD" if forward else "REVERSE",
                 "start_time_s": t0,
                 "end_time_s": t1,
@@ -3543,4 +3997,9 @@ class OverheadCorridorAnalyzer:
                 "rect_pts": list(zip(sm_u.tolist(), sm_v.tolist(), strict=False)),
             })
 
+        fwd_runs = [r for r in runs if r["direction"] == "FORWARD"]
+        if fwd_runs:
+            runs = fwd_runs
+        for i_rn, r_obj in enumerate(runs, start=1):
+            r_obj["run_num"] = i_rn
         return runs

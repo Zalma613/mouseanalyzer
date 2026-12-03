@@ -116,7 +116,17 @@ ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py hotpad_engine
 
 ---
 
-## 📦 Release Notes (`v1.6.2`)
+## 📦 Release Notes (`v1.6.3`)
+
+* **📏 Calibrated `ladder_model.json` Rung Registration (`ladder_geometry.py`, `moving_camera_engine.py`):**
+  * Automatically loads calibrated `ladder_model.json` layouts and registers the asymmetric millimeter rung-spacing "barcode" onto panning side-view panoramas (`register_ladder_model_to_panorama`), supporting both standard and flipped ladder orientations (`flipped`), projecting exact `rung_id` / `x_mm` / `gap_from_prev_mm` tags onto every frame and paw-slip event, and suppressing static overhanging metal-rung false positives.
+* **📷 Auto Focal-Length Estimation & Ghost-Free Panorama Stitching (`ladder_geometry.py`, `moving_camera_engine.py`):**
+  * Added SIFT homography focal-length estimation (`estimate_video_focal_length`) replacing the fixed `1450 px` assumption, upgraded `CylindricalPanoramaBuilder` with ladder-band sub-pixel overlap alignment (`_refine_sample_offset`), center-proximity-weighted median compositing, corridor black-mouse guard, and unmasked FOV fallback to eliminate rung ghosting and mouse remnants.
+  * Exported straightened, millimeter-scaled `4.0 px/mm` orthographic ladder panoramas (`egyed_<id>_ladder_ortho.jpg`) and calibration metadata (`egyed_<id>_ladder_registration.json`).
+* **✅ Self-Contained Verification (`tests/test_ladder_geometry.py`):**
+  * Added automated unit tests for calibrated model loading, normal/flipped cylindrical registration, `x_mm ↔ u_s` round-trip invertibility, and orthographic panorama remap dimensions.
+
+### Previous Release (`v1.6.2`)
 
 * **✂️ Hotpad SAM2.1 Segmentation & Light-Background DLC Input (`hotpad_engine.py`, `scripts/analyze_hotpad_batch.py`):**
   * Replaced single-threshold body masking with strong/weak `lab_l2` hysteresis region-growing (`_extract_mask_geometry`), added Ultralytics `sam2.1_t.pt` mask refinement (`refine_records_with_sam`, `use_sam=True`, plus `--sam` / `--no-sam` CLI flags) to trim shadow halos on black plates without leaking onto cardboard tubes, and composited contours onto a studio light-gray background (`_composite_mouse_on_light_bg`, `bg_val=215`, `gamma=0.80`) before DeepLabCut `SuperAnimal-TopViewMouse` inference.
