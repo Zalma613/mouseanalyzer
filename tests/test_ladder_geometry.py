@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -134,6 +135,27 @@ class TestLadderGeometry(unittest.TestCase):
                 ortho = lg.build_orthographic_ladder_panorama(pano, valid, rail_y_s, reg, px_per_mm=4.0)
                 self.assertEqual(ortho["ortho_bg"].shape[1], int(round((model.length_mm + 130.0) * 4.0)))
                 self.assertEqual(ortho["ortho_bg"].shape[0], int(round(160.0 * 4.0)))
+
+    def test_load_ladder_model_video_ancestors_and_bundled_default(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            nested_vid = root / "round1" / "day0" / "mouse10" / "10.MTS"
+            nested_vid.parent.mkdir(parents=True, exist_ok=True)
+            nested_vid.write_bytes(b"")
+            model_path = _write_sample_ladder_model(str(root / "round1"))
+
+            loaded = lg.load_ladder_model(None, video_path=str(nested_vid))
+            self.assertIsNotNone(loaded)
+            self.assertEqual(Path(loaded.source_path).resolve(), Path(model_path).resolve())
+
+            self.assertIsNone(lg.load_ladder_model(str(root / "does_not_exist.json")))
+
+        bundled_path = Path(lg.__file__).resolve().parent / "assets" / "ladder_model.json"
+        self.assertTrue(bundled_path.is_file())
+        bundled = lg.load_ladder_model(str(bundled_path))
+        self.assertIsNotNone(bundled)
+        self.assertEqual(len(bundled.rungs_mm), 30)
+        self.assertAlmostEqual(bundled.length_mm, 530.0, delta=0.5)
 
 
 if __name__ == "__main__":

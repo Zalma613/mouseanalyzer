@@ -41,6 +41,7 @@ A high-performance, multi-threaded scientific desktop workstation for automated 
 ├── assets/
 │   ├── icon.icns                      # macOS application bundle icon
 │   ├── icon.ico                       # Windows executable & window icon
+│   ├── ladder_model.json              # Default calibrated 30-rung (530 mm) ladder geometry
 │   └── mouse_pose_ai.pt               # Pre-trained 9-keypoint Rodent Pose YOLOv8 model
 ├── docs/
 │   ├── AUTOMATA_FUTTATAS.md           # Headless batch automation guide
@@ -55,9 +56,11 @@ A high-performance, multi-threaded scientific desktop workstation for automated 
 │   └── verify_exports.py              # Export consistency & image integrity checker
 ├── tests/
 │   ├── test_hotpad.py                 # Hotpad top-view engine & CSV/review tests
+│   ├── test_ladder_geometry.py        # Ladder geometry, registration & ortho panorama tests
 │   ├── test_mousetracker.py           # Automated core unit & security test suite
 │   └── test_moving_camera.py          # Moving-camera panorama, drift & dip tests
 ├── hotpad_engine.py                   # Top-view Hotpad (hotplate) detection & review engine
+├── ladder_geometry.py                 # Calibrated ladder geometry & orthographic panorama engine
 ├── moving_camera_engine.py            # Panning ladder cylindrical panorama & drift engine
 ├── LICENSE                            # MIT License
 ├── MouseTracker.py                    # Main GUI workstation & core tracking engine
@@ -111,12 +114,22 @@ python -m unittest discover -s tests -v
 Run static analysis / linting (`ruff`):
 
 ```bash
-ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py
+ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py
 ```
 
 ---
 
-## 📦 Release Notes (`v1.6.3`)
+## 📦 Release Notes (`v1.6.4`)
+
+* **🧭 GUI Ladder Model JSON Loader & Profile Persistence (`MouseTracker.py`):**
+  * Added **File → Load Ladder Model (JSON)...** (`load_ladder_model_json`) and **Reset Ladder Model (Auto)** (`clear_ladder_model_json`), alongside a live selector row in **Advanced Settings**, so calibrated `ladder_model.json` files can be selected or cleared directly in the GUI with automatic rung-count/length validation.
+  * Persisted `ladder_model_path` inside JSON calibration profiles (`_build_profile_dict` / `_apply_profile_dict`), displayed the active model filename in the Moving-Camera KPI card, and forwarded it thread-safely to worker threads via `self._run_flags`.
+* **📂 Automatic Video-Folder Discovery & Bundled Default (`ladder_geometry.py`, `moving_camera_engine.py`, `.github/workflows/build.yml`):**
+  * Updated `load_ladder_model(path, video_path=...)` to automatically walk up to 3 ancestor directories of each input video looking for `ladder_model.json`, falling back to the bundled calibrated 30-rung (`530.0 mm`) `assets/ladder_model.json` packaged into both Windows `.exe` and macOS `.dmg` builds (`sys._MEIPASS/assets`).
+* **✅ Expanded Unit Coverage (`tests/test_ladder_geometry.py`, `tests/test_moving_camera.py`):**
+  * Added tests verifying ancestor-folder `ladder_model.json` discovery, invalid-path handling, bundled default `assets/ladder_model.json` loading, and `ladder_model_path` calibration profile round-trip persistence.
+
+### Previous Release (`v1.6.3`)
 
 * **📏 Calibrated `ladder_model.json` Rung Registration (`ladder_geometry.py`, `moving_camera_engine.py`):**
   * Automatically loads calibrated `ladder_model.json` layouts and registers the asymmetric millimeter rung-spacing "barcode" onto panning side-view panoramas (`register_ladder_model_to_panorama`), supporting both standard and flipped ladder orientations (`flipped`), projecting exact `rung_id` / `x_mm` / `gap_from_prev_mm` tags onto every frame and paw-slip event, and suppressing static overhanging metal-rung false positives.

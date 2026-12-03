@@ -2924,8 +2924,12 @@ def analyze_moving_camera_video(
     ladder_reg = None
     cfg_model_path = ladder_model_path or (getattr(roi_cfg, "ladder_model_path", None) if roi_cfg is not None else None)
     if lg_mod is not None:
-        ladder_model = lg_mod.load_ladder_model(cfg_model_path)
+        ladder_model = lg_mod.load_ladder_model(cfg_model_path, video_path=video_path)
         if ladder_model is not None:
+            log_cb(
+                f"   [LadderModel] Source: {os.path.basename(ladder_model.source_path)} "
+                f"({len(ladder_model.rungs_mm)} rungs, {ladder_model.length_mm:.1f} mm)"
+            )
             rs_vals = [float(r["start_red_wx"]) for r in runs if r.get("start_red_wx") is not None]
             rf_vals = [float(r["finish_red_wx"]) for r in runs if r.get("finish_red_wx") is not None]
             gate_hint = None

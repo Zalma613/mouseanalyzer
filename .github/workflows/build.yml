@@ -55,6 +55,7 @@ jobs:
             --add-data "assets/icon.ico;assets" `
             --add-data "assets/icon.icns;assets" `
             --add-data "assets/mouse_pose_ai.pt;assets" `
+            --add-data "assets/ladder_model.json;assets" `
             --collect-all cv2 `
             --collect-all ultralytics `
             --collect-all torchvision `
@@ -112,6 +113,7 @@ jobs:
             --add-data "assets/icon.icns:assets" \
             --add-data "assets/icon.ico:assets" \
             --add-data "assets/mouse_pose_ai.pt:assets" \
+            --add-data "assets/ladder_model.json:assets" \
             --collect-all cv2 \
             --collect-all ultralytics \
             --collect-all torchvision \

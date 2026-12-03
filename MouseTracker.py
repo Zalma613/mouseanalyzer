@@ -32,6 +32,11 @@ try:
 except ImportError:
     hpe = None
 
+try:
+    import ladder_geometry as lg_mod
+except ImportError:
+    lg_mod = None
+
 # Configure standard application logger without clobbering existing test/host handlers
 if not logging.getLogger().handlers:
     logging.basicConfig(
@@ -571,6 +576,12 @@ TRANSLATIONS = {
         "lbl_dec": "CSV tizedesjel:",
         "btn_load_prof": "Profil betöltése...",
         "btn_save_prof": "Profil mentése...",
+        "btn_load_ladder_model": "Létra modell (JSON) betöltése...",
+        "btn_clear_ladder_model": "Létra modell alaphelyzetbe (Auto)",
+        "lbl_ladder_model": "Létra modell (JSON):",
+        "ladder_model_auto": "Automatikus (videó mappa / beépített alapértelmezett)",
+        "ladder_model_invalid_title": "Érvénytelen létra modell",
+        "ladder_model_invalid_body": "A kiválasztott fájl nem érvényes Ladder Calibrator JSON modell (legalább 4 fok szükséges).",
         "btn_train_ai": "AI Tanítás és Előnézet...",
         "tt_train_ai": "Interaktív előnézeti ablak megnyitása: egérminták ellenőrzése, kizárása és az AI modell betanítása.",
         "train_preview_title": "Rodent AI Tanítás és Adathalmaz Előnézet",
@@ -822,6 +833,12 @@ TRANSLATIONS = {
         "lbl_dec": "CSV decimal:",
         "btn_load_prof": "Load Profile...",
         "btn_save_prof": "Save Profile...",
+        "btn_load_ladder_model": "Load Ladder Model (JSON)...",
+        "btn_clear_ladder_model": "Reset Ladder Model (Auto)",
+        "lbl_ladder_model": "Ladder Model (JSON):",
+        "ladder_model_auto": "Auto (video folder / bundled default)",
+        "ladder_model_invalid_title": "Invalid Ladder Model",
+        "ladder_model_invalid_body": "The selected file is not a valid Ladder Calibrator JSON model (at least 4 rungs required).",
         "btn_train_ai": "AI Training & Preview...",
         "tt_train_ai": "Open interactive preview window: inspect harvested rodent frames, exclude bad samples, and train AI model.",
         "train_preview_title": "Rodent AI Training & Dataset Preview",
@@ -4191,6 +4208,7 @@ class PerVideoIDTrackerApp:
         self.var_auto_calib = tk.BooleanVar(value=True)
         self.var_per_video_calib = tk.BooleanVar(value=False)
         self.var_moving_camera = tk.BooleanVar(value=False)
+        self.var_ladder_model_path = tk.StringVar(value="")
         self.var_hotpad_mode = tk.BooleanVar(value=False)
         self.var_hotpad_cutoff = tk.StringVar(value="30.0")
         self.var_hotpad_use_dlc = tk.BooleanVar(value=True)
@@ -4460,6 +4478,9 @@ class PerVideoIDTrackerApp:
         m_file.add_separator()
         m_file.add_command(label=self.tr("btn_load_prof"), command=self.load_calibration_json)
         m_file.add_command(label=self.tr("btn_save_prof"), command=self.save_calibration_json)
+        m_file.add_separator()
+        m_file.add_command(label=self.tr("btn_load_ladder_model"), command=self.load_ladder_model_json)
+        m_file.add_command(label=self.tr("btn_clear_ladder_model"), command=self.clear_ladder_model_json)
         m_file.add_separator()
         m_file.add_command(label=self.tr("menu_exit"), command=self.root.quit)
         self.menubar.add_cascade(label=self.tr("menu_file"), menu=m_file)
@@ -4982,8 +5003,8 @@ class PerVideoIDTrackerApp:
         P = self.PALETTE
         win = tk.Toplevel(self.root)
         win.title(self.tr("settings_title"))
-        win.geometry("700x580")
-        win.minsize(520, 460)
+        win.geometry("700x630")
+        win.minsize(520, 480)
         win.configure(bg=P["bg_card"])
         win.resizable(True, True)
         win.transient(self.root)
@@ -5062,6 +5083,36 @@ class PerVideoIDTrackerApp:
         combo_dec = ttk.Combobox(dec_box, textvariable=self.var_decimal, values=[". (OriginPro)", ", (HU Excel)"], width=13, state="readonly")
         combo_dec.pack(anchor="w", pady=(2, 0))
 
+        ladder_panel = tk.Frame(container, bg=P["bg_panel"], padx=14, pady=8, highlightthickness=1, highlightbackground=P["border"])
+        ladder_panel.pack(side="top", fill="x", pady=(6, 6))
+        tk.Label(
+            ladder_panel, text=self.tr("lbl_ladder_model"),
+            bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")
+        ).pack(side="left", padx=(0, 8))
+        lbl_lm_val = tk.Label(
+            ladder_panel, text="", bg=P["bg_card"], fg=P["text_main"],
+            font=(self.mono_font, 8), anchor="w", padx=8, pady=3, relief="solid", bd=1
+        )
+        lbl_lm_val.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        def _sync_lm_label():
+            if not win.winfo_exists():
+                return
+            p_val = self.var_ladder_model_path.get().strip()
+            lbl_lm_val.config(text=os.path.basename(p_val) if p_val else self.tr("ladder_model_auto"))
+
+        def _pick_lm():
+            self.load_ladder_model_json()
+            _sync_lm_label()
+
+        def _reset_lm():
+            self.clear_ladder_model_json()
+            _sync_lm_label()
+
+        _sync_lm_label()
+        ttk.Button(ladder_panel, text="Auto", command=_reset_lm, style="Ghost.TButton").pack(side="right")
+        ttk.Button(ladder_panel, text="...", command=_pick_lm, width=4, style="Ghost.TButton").pack(side="right", padx=(0, 6))
+
     def _update_ui_texts(self):
         self.root.title(self.tr("app_window_title", app_name=APP_NAME, version=APP_VERSION))
         self.lbl_subtitle.config(text=self.tr("subtitle"))
@@ -5125,7 +5176,12 @@ class PerVideoIDTrackerApp:
                 "Hotpad (DLC TopView)" if self.var_hotpad_use_dlc.get() else "Hotpad (OpenCV)"
             )
         elif self.var_moving_camera.get():
-            self.kpi_vars["calib"].set("Mozgó kamera (.MTS)" if self.lang == "hu" else "Moving Camera (.MTS)")
+            lm_path = self.var_ladder_model_path.get().strip() if getattr(self, "var_ladder_model_path", None) is not None else ""
+            if lm_path:
+                lm_name = os.path.basename(lm_path)
+                self.kpi_vars["calib"].set(f"Mozgó kamera ({lm_name})" if self.lang == "hu" else f"Moving Camera ({lm_name})")
+            else:
+                self.kpi_vars["calib"].set("Mozgó kamera (.MTS)" if self.lang == "hu" else "Moving Camera (.MTS)")
             self.kpi_vars["engine"].set("Panorama + Overhead Drift")
         else:
             if self.saved_geometry:
@@ -6338,6 +6394,7 @@ class PerVideoIDTrackerApp:
             "dlc_export_train": self.var_dlc_export_train.get(),
             "lock_lr_direction": self.var_lock_lr_direction.get(),
             "protocol_runs": self.var_protocol_runs.get(),
+            "ladder_model_path": self.var_ladder_model_path.get().strip(),
             "geometry": self.saved_geometry
         }
 
@@ -6388,6 +6445,8 @@ class PerVideoIDTrackerApp:
 
         if "protocol_runs" in data and str(data["protocol_runs"]).strip():
             self.var_protocol_runs.set(str(data["protocol_runs"]))
+        if "ladder_model_path" in data:
+            self.var_ladder_model_path.set(str(data["ladder_model_path"] or "").strip())
 
         geom = data.get("geometry")
         if isinstance(geom, dict) and all(k in geom for k in ("rx", "ry", "rw", "rh", "left_gate_x", "right_gate_x")):
@@ -6437,6 +6496,37 @@ class PerVideoIDTrackerApp:
             self.log(f"📂 Profile loaded: {os.path.basename(fpath)}")
         except Exception as e:
             messagebox.showerror("Error", str(e))
+
+    def load_ladder_model_json(self):
+        if self.is_running:
+            return
+        cur_path = self.var_ladder_model_path.get().strip()
+        init_dir = os.path.dirname(cur_path) if cur_path and os.path.isdir(os.path.dirname(cur_path)) else self.output_base_dir
+        fpath = filedialog.askopenfilename(
+            initialdir=init_dir,
+            filetypes=[("Ladder Model JSON", "*.json"), ("All files", "*.*")]
+        )
+        if not fpath:
+            return
+        if lg_mod is not None:
+            model = lg_mod.load_ladder_model(fpath)
+            if model is None:
+                messagebox.showerror(self.tr("ladder_model_invalid_title"), self.tr("ladder_model_invalid_body"))
+                return
+            self.var_ladder_model_path.set(fpath)
+            self._refresh_kpi_cards()
+            self.log(f"📏 Ladder model loaded: {os.path.basename(fpath)} ({len(model.rungs_mm)} rungs, {model.length_mm:.1f} mm)")
+        else:
+            self.var_ladder_model_path.set(fpath)
+            self._refresh_kpi_cards()
+            self.log(f"📏 Ladder model loaded: {os.path.basename(fpath)}")
+
+    def clear_ladder_model_json(self):
+        if self.is_running:
+            return
+        self.var_ladder_model_path.set("")
+        self._refresh_kpi_cards()
+        self.log("📏 Ladder model reset to auto-detect / bundled default.")
 
     def log(self, message):
         def _append():
@@ -9047,6 +9137,7 @@ class PerVideoIDTrackerApp:
             "enable_review": bool(self.var_enable_review.get()),
             "lock_lr_active": bool(self.var_lock_lr_direction.get()) and not bool(self.var_bidirectional.get()),
             "use_comma": bool(self.var_decimal.get().startswith(",")),
+            "ladder_model_path": (self.var_ladder_model_path.get().strip() or None) if getattr(self, "var_ladder_model_path", None) is not None else None,
         }
 
         threading.Thread(
@@ -9292,6 +9383,7 @@ class PerVideoIDTrackerApp:
                     output_dir=output_dir,
                     roi_cfg=roi_cfg,
                     yolo_engine=self.hybrid_locator,
+                    ladder_model_path=self._run_flags.get("ladder_model_path"),
                     uid=uid,
                     log_cb=self.log,
                     status_cb=lambda st, u=uid: self.update_row_status(u, st),

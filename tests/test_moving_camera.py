@@ -201,12 +201,17 @@ class TestMovingCameraEngine(unittest.TestCase):
         try:
             app = mt.PerVideoIDTrackerApp(root)
             self.assertFalse(app.var_moving_camera.get())
+            self.assertEqual(app.var_ladder_model_path.get(), "")
             app.var_moving_camera.set(True)
+            app.var_ladder_model_path.set("/tmp/custom_ladder_model.json")
             prof = app._build_profile_dict()
             self.assertTrue(prof["moving_camera"])
+            self.assertEqual(prof["ladder_model_path"], "/tmp/custom_ladder_model.json")
             app.var_moving_camera.set(False)
+            app.var_ladder_model_path.set("")
             app._apply_profile_dict(prof)
             self.assertTrue(app.var_moving_camera.get())
+            self.assertEqual(app.var_ladder_model_path.get(), "/tmp/custom_ladder_model.json")
         finally:
             app.hybrid_locator.stop()
             root.destroy()

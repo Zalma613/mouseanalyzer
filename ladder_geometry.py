@@ -7,6 +7,7 @@ onto moving-camera side-view panoramas and individual video frames.
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -34,40 +35,53 @@ class LadderModel:
     source_path: str
 
 
-def load_ladder_model(path: Optional[str] = None) -> Optional[LadderModel]:
-    """Load calibrated ladder_model.json from explicit path or default AOK locations."""
+def load_ladder_model(path: Optional[str] = None, video_path: Optional[str] = None) -> Optional[LadderModel]:
+    """Load calibrated ladder_model.json from explicit path, video ancestors, or bundled default."""
     candidates: list[Path] = []
-    if path:
-        candidates.append(Path(path))
+    explicit = path.strip() if isinstance(path, str) else path
+    if explicit:
+        candidates.append(Path(explicit))
     else:
-        here = Path(__file__).resolve()
-        candidates.extend(
-            [
-                here.parents[1] / "ladder_model.json",
-                here.parent / "ladder_model.json",
-                Path.cwd() / "ladder_model.json",
-            ]
-        )
+        if video_path:
+            v_dir = Path(video_path).resolve().parent
+            for anc in (v_dir, *list(v_dir.parents)[:3]):
+                candidates.append(anc / "ladder_model.json")
 
+        here = Path(__file__).resolve()
+        candidates.append(Path.cwd() / "ladder_model.json")
+        candidates.append(here.parent / "ladder_model.json")
+        if len(here.parents) > 1:
+            candidates.append(here.parents[1] / "ladder_model.json")
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "assets" / "ladder_model.json")
+        candidates.append(here.parent / "assets" / "ladder_model.json")
+
+    seen: set[Path] = set()
     chosen: Optional[Path] = None
     for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
         if cand.is_file():
             chosen = cand
             break
     if chosen is None:
         return None
 
-    with chosen.open("r", encoding="utf-8") as fh:
-        data = json.load(fh)
+    try:
+        with chosen.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        meta = data.get("metadata") or {}
+        rungs = sorted(data.get("rungs") or [], key=lambda r: float(r["x_mm"]))
+        if len(rungs) < 4:
+            return None
 
-    meta = data.get("metadata") or {}
-    rungs = sorted(data.get("rungs") or [], key=lambda r: float(r["x_mm"]))
-    if len(rungs) < 4:
+        rung_ids = np.array([int(r["id"]) for r in rungs], dtype=np.int32)
+        rungs_mm = np.array([float(r["x_mm"]) for r in rungs], dtype=np.float64)
+        gaps_mm = np.array([float(r.get("gap_from_prev_mm", 0.0)) for r in rungs], dtype=np.float64)
+    except (OSError, ValueError, KeyError, TypeError):
         return None
-
-    rung_ids = np.array([int(r["id"]) for r in rungs], dtype=np.int32)
-    rungs_mm = np.array([float(r["x_mm"]) for r in rungs], dtype=np.float64)
-    gaps_mm = np.array([float(r.get("gap_from_prev_mm", 0.0)) for r in rungs], dtype=np.float64)
 
     # Empty 10 mm holes lie at the midpoint of >= 15 mm gaps (20 mm double-step spacings)
     empties = [
