@@ -119,7 +119,16 @@ ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geomet
 
 ---
 
-## 📦 Release Notes (`v1.6.7`)
+## 📦 Release Notes (`v1.6.8`)
+
+* **🪜 Calibrated, uniform ladder timing (`moving_camera_engine.py` · `compute_ladder_gate_timing`):**
+  * When the `ladder_model.json` registration is valid, every run is timed the same way: **start = last nose crossing of the start gate before the goal**, **goal = first nose crossing of the goal gate** (pose nose keypoint, else leading bbox edge; linear interpolation between samples; works for both directions and flipped registrations). Replaces the red-tape / 3 % plateau heuristics (kept as `start_time_heuristic` / `end_time_heuristic`).
+  * Example: `0. nap/10` run 1 was 19.84 s (the mouse lingering at the goal was counted) → 7.25 s nose-to-nose.
+* **⏱ Every fault time-stamped:** Pass 2 gates faults with the calibrated gate columns and keeps only faults between the start and goal crossings; new `egyed_<ID>_letra_hibak.csv` (START / HIBA / CEL rows with video time, time since start, type, rung id, position mm, distance to rung, depth, timing source and detection gap around each crossing).
+* **🖼 Audit frames:** `egyed_<ID>_futas_<n>_start_cel.jpg` shows the exact START and GOAL frames with the calibrated gate line and the nose (frames captured during sequential decoding — `.MTS` seeking is unreliable).
+* **✅ Tests:** 5 new tests in `tests/test_moving_camera.py`. Change report: `docs/MouseAnalyzer_v1.6.8_valtozasnaplo.pdf`.
+
+### Previous Release (`v1.6.7`)
 
 * **🔥 Hotpad accuracy fixes validated against hand-timed measurements (`hotpad_engine.py`):**
   * **Plate mask:** `detect_hotpad_plate_roi` now takes the convex hull of the dark plate and carves back only warm cardboard (wall flaps / tube notches), and also accepts cool-tinted (blue white-balance) plates. The central glare that leaked to the plate edge used to be excluded as "wall", halving the mouse silhouette and raising `over_wall_frac` to ~0.6 (false rearing); `27 egér.mov` fell back to a rectangle that included a wall.

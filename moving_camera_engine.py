@@ -2300,6 +2300,132 @@ def _merge_dips_in_run(
     return merged
 
 
+def _det_nose_x(det: dict, move_sign: float, min_conf: float = 0.30) -> Optional[float]:
+    """Nose x (1x cylindrical frame px): pose keypoint when confident, else the leading bbox edge."""
+    if det is None:
+        return None
+    kp = det.get("keypoints") or {}
+    pt = kp.get("nose_pt")
+    if pt is not None and float(kp.get("nose_pt_conf", 1.0)) >= min_conf:
+        return float(pt[0])
+    bx, _by, bw, _bh = det["bbox"]
+    return float(bx + bw) if move_sign >= 0 else float(bx)
+
+
+def compute_ladder_gate_timing(
+    frame_records: list[dict],
+    reg: dict,
+    run: dict,
+    pad_s: float = 4.0,
+) -> Optional[dict]:
+    """
+    Uniform, calibrated crossing timing from ladder_model.json:
+      start  = last time the NOSE crosses the start gate (x = start_gate_x_mm) before the finish,
+      finish = first time the NOSE crosses the goal gate (x = end_gate_x_mm).
+    Crossing times are linearly interpolated between sampled frames. Works for either travel
+    direction in ladder millimetres (the registration already handles a flipped panorama).
+    Returns None when the registration is invalid or the nose never covers the gate span.
+    """
+    if lg_mod is None or not reg or not reg.get("valid"):
+        return None
+    t_lo = float(run["start_time"]) - pad_s
+    t_hi = float(run["end_time"]) + pad_s
+    recs = [r for r in frame_records if r.get("det") is not None and t_lo <= float(r["sec"]) <= t_hi]
+    if len(recs) < 6:
+        return None
+
+    # Travel direction in ladder millimetres from body centres
+    def _x_mm(rec: dict, x_frame: float) -> float:
+        return float(lg_mod.u_s_to_x_mm(reg, float(rec["ox_s"]) + 0.5 * float(x_frame)))
+
+    c_mm = np.array([_x_mm(r, r["det"]["center"][0]) for r in recs], dtype=np.float64)
+    n_q = max(2, len(c_mm) // 5)
+    dir_mm = 1.0 if float(np.median(c_mm[-n_q:])) >= float(np.median(c_mm[:n_q])) else -1.0
+    # Frame-x direction that corresponds to +mm travel (nose is the leading edge)
+    probe = recs[len(recs) // 2]
+    dx_sign = 1.0 if _x_mm(probe, 800.0) >= _x_mm(probe, 600.0) else -1.0
+    move_sign_frame = dir_mm * dx_sign
+
+    secs = np.array([float(r["sec"]) for r in recs], dtype=np.float64)
+    nose_mm = np.array(
+        [_x_mm(r, _det_nose_x(r["det"], move_sign_frame)) for r in recs], dtype=np.float64
+    )
+    # 3-sample median removes single-frame detector/localisation teleports
+    if len(nose_mm) >= 3:
+        med = nose_mm.copy()
+        med[1:-1] = np.median(np.stack([nose_mm[:-2], nose_mm[1:-1], nose_mm[2:]]), axis=0)
+        nose_mm = med
+
+    g_a = float(reg["start_gate_x_mm"])
+    g_b = float(reg["end_gate_x_mm"])
+    near_g, far_g = (g_a, g_b) if dir_mm > 0 else (g_b, g_a)
+    prog = (nose_mm - near_g) * dir_mm          # >= 0 : past the start gate
+    goal = (nose_mm - far_g) * dir_mm           # >= 0 : past the goal gate
+
+    def _interp_cross(vals: np.ndarray, k: int) -> float:
+        # Linear crossing between k-1 (<0) and k (>=0). Across a detection gap (mouse hidden at the
+        # start-box exit) this is an estimate; the gap length is reported as start/finish_bracket_s.
+        # (Speed-based extrapolation was tested on real runs and was less accurate.)
+        v0, v1 = float(vals[k - 1]), float(vals[k])
+        t0, t1 = float(secs[k - 1]), float(secs[k])
+        w = 0.0 if v1 == v0 else float(np.clip(-v0 / (v1 - v0), 0.0, 1.0))
+        return float(t0 + w * (t1 - t0))
+
+    fin_k = next((k for k in range(1, len(goal)) if goal[k] >= 0.0 and goal[k - 1] < 0.0), None)
+    finish_src = "NOSE_GOAL"
+    if fin_k is None:
+        # Goal line never crossed inside the window (e.g. the mouse stops at the goal box edge)
+        if float(np.max(goal)) >= -15.0:
+            fin_k = int(np.argmax(goal))
+            finish_src = "NOSE_MAX_NEAR_GOAL"
+        else:
+            return None
+    t_finish = _interp_cross(goal, fin_k) if finish_src == "NOSE_GOAL" else float(secs[fin_k])
+
+    st_k = None
+    for k in range(min(fin_k, len(prog) - 1), 0, -1):
+        if prog[k] >= 0.0 and prog[k - 1] < 0.0:
+            st_k = k
+            break
+    start_src = "NOSE_START"
+    if st_k is None:
+        if prog[0] >= 0.0 and float(secs[0]) > t_lo + 0.5:
+            return None  # mouse already past the start when first detected: undefined
+        if prog[0] >= 0.0:
+            st_k, start_src = 0, "NOSE_FIRST_SEEN"
+        else:
+            return None
+    t_start = _interp_cross(prog, st_k) if start_src == "NOSE_START" else float(secs[0])
+    if t_finish <= t_start + 0.3:
+        return None
+
+    all_win = [r for r in frame_records if t_lo <= float(r["sec"]) <= t_hi] or recs
+    frame_of = lambda t: int(min(all_win, key=lambda r: abs(float(r["sec"]) - t))["frame_idx"])
+    st_gap = float(secs[st_k] - secs[st_k - 1]) if (start_src == "NOSE_START" and st_k > 0) else 0.0
+    fin_gap = float(secs[fin_k] - secs[fin_k - 1]) if (finish_src == "NOSE_GOAL" and fin_k > 0) else 0.0
+    return {
+        "start_time": t_start,
+        "end_time": t_finish,
+        "transit_time": t_finish - t_start,
+        "start_frame": frame_of(t_start),
+        "end_frame": frame_of(t_finish),
+        "direction_mm": "+" if dir_mm > 0 else "-",
+        "timing_source": f"LADDER_{start_src}+{finish_src}",
+        "gate_span_mm": abs(g_b - g_a),
+        "start_gate_wx": 2.0 * float(lg_mod.x_mm_to_u_s(reg, near_g)),
+        "finish_gate_wx": 2.0 * float(lg_mod.x_mm_to_u_s(reg, far_g)),
+        "nose_track": [(round(float(t), 3), round(float(x), 1)) for t, x in zip(secs, nose_mm, strict=False)],
+        # Detection gap bracketing each crossing: > ~0.3 s means the crossing time is interpolated
+        # across frames where the mouse was not detected (lower timing precision).
+        "start_bracket_s": round(st_gap, 3),
+        "finish_bracket_s": round(fin_gap, 3),
+        "window_frames": sorted(
+            {int(r["frame_idx"]) for r in recs if t_start - 0.2 <= float(r["sec"]) <= t_finish + 0.2}
+            | {frame_of(t_start), frame_of(t_finish)}
+        ),
+    }
+
+
 def segment_and_score_runs(
     frame_records: list[dict],
     fps: float,
@@ -2718,6 +2844,77 @@ def segment_and_score_runs(
     }
 
 
+def _save_gate_crossing_snapshots(run: dict, out_path: str) -> bool:
+    """Side-by-side START / CEL audit frames: calibrated gate line (green/red) + nose position."""
+    tiles = []
+    for label, t_key, snap_key, g_key, col in (
+        ("START", "start_time", "_gate_snap_start", "start_red_wx", (40, 200, 40)),
+        ("CEL", "end_time", "_gate_snap_end", "finish_red_wx", (40, 40, 230)),
+    ):
+        snap = run.get(snap_key)
+        if snap is None:
+            continue
+        cyl, ox_s, det = snap
+        cyl = cyl.copy()
+        h, w = cyl.shape[:2]
+        if run.get(g_key) is not None:
+            gx = int(round(float(run[g_key]) - 2.0 * float(ox_s)))
+            if 0 <= gx < w:
+                cv2.line(cyl, (gx, int(0.05 * h)), (gx, int(0.95 * h)), col, 3, cv2.LINE_AA)
+        if det is not None:
+            kp = det.get("keypoints") or {}
+            if kp.get("nose_pt") is not None:
+                cv2.circle(cyl, tuple(int(v) for v in kp["nose_pt"]), 9, (0, 255, 255), 2, cv2.LINE_AA)
+            bx, by, bw, bh = det["bbox"]
+            cv2.rectangle(cyl, (int(bx), int(by)), (int(bx + bw), int(by + bh)), (255, 200, 0), 2)
+        cv2.putText(cyl, f"R{run['run_num']} {label} t={float(run[t_key]):.2f}s", (24, 52),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.3, col, 3, cv2.LINE_AA)
+        tiles.append(cv2.resize(cyl, (w // 2, h // 2), interpolation=cv2.INTER_AREA))
+    if not tiles:
+        return False
+    if len(tiles) == 2 and tiles[0].shape != tiles[1].shape:
+        tiles[1] = cv2.resize(tiles[1], (tiles[0].shape[1], tiles[0].shape[0]))
+    return save_image_unicode(out_path, np.hstack(tiles) if len(tiles) == 2 else tiles[0], quality=88)
+
+
+def write_moving_fault_timestamps_csv(runs: list[dict], out_path: str, animal_id: str, video_name: str) -> str:
+    """
+    One row per run boundary and per fault with exact timestamps (semicolon CSV, UTF-8 BOM):
+    START / CEL rows (nose gate crossings) and every fault with video time, time since start,
+    rung id and ladder position.
+    """
+    import csv as _csv
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    header = [
+        "Egyed_ID", "Video_Fajl", "Futas", "Esemeny", "Sorszam", "Tipus_Kod", "Tipus",
+        "Video_Ido_mp", "Starttol_mp", "Letrafok_ID", "Pozicio_mm", "Fok_Tavolsag_mm",
+        "Melyseg_px", "Idozites_Forras", "Atlepes_Mintavetel_Res_mp",
+    ]
+    rows = []
+    for r in runs:
+        src = r.get("timing_source", "")
+        st = float(r["start_time"])
+        rows.append([animal_id, video_name, r["run_num"], "START", "", "", "Orr átlépi a startvonalat",
+                     f"{st:.3f}", "0.000", "", "", "", "", src, r.get("start_bracket_s", "")])
+        for d in r.get("dips", []):
+            rows.append([
+                animal_id, video_name, r["run_num"], "HIBA", d.get("fault_num", ""),
+                d.get("dlc_subcode", d.get("dlc_code", "")), d.get("dlc_part", ""),
+                f"{float(d['sec']):.3f}", f"{float(d['sec']) - st:.3f}",
+                d.get("rung_id", ""), d.get("x_mm", ""), d.get("dist_to_rung_mm", ""),
+                f"{float(d.get('dip_depth', 0.0)):.1f}", src, "",
+            ])
+        en = float(r["end_time"])
+        rows.append([animal_id, video_name, r["run_num"], "CEL", "", "", "Orr átlépi a célvonalat",
+                     f"{en:.3f}", f"{en - st:.3f}", "", "", "", "", src, r.get("finish_bracket_s", "")])
+    with open(out_path, "w", newline="", encoding="utf-8-sig") as fh:
+        w = _csv.writer(fh, delimiter=";")
+        w.writerow(header)
+        w.writerows(rows)
+    return out_path
+
+
 def analyze_moving_camera_video(
     video_path: str,
     animal_id: str,
@@ -2954,6 +3151,43 @@ def analyze_moving_camera_video(
                 f"conf={ladder_reg.get('confidence', 0.0):.3f}"
             )
 
+    # Uniform calibrated timing: nose crossing of the ladder_model.json start / goal gates.
+    # Overrides the red-tape / plateau heuristics so every run of every video is scored the same way.
+    if ladder_reg is not None and ladder_reg.get("valid"):
+        for r in runs:
+            gt = compute_ladder_gate_timing(frame_records, ladder_reg, r)
+            if gt is None:
+                r["timing_source"] = f"HEURISTIC_{r.get('gate_source', 'AUTO')}"
+                continue
+            r["start_time_heuristic"] = r["start_time"]
+            r["end_time_heuristic"] = r["end_time"]
+            r["start_time"] = gt["start_time"]
+            r["end_time"] = gt["end_time"]
+            r["transit_time"] = gt["transit_time"]
+            r["start_frame"] = gt["start_frame"]
+            r["end_frame"] = gt["end_frame"]
+            r["timing_source"] = gt["timing_source"]
+            r["start_bracket_s"] = gt["start_bracket_s"]
+            r["finish_bracket_s"] = gt["finish_bracket_s"]
+            r["nose_track_mm"] = gt["nose_track"]
+            r["ladder_span_mm"] = gt["gate_span_mm"]
+            r["ladder_speed_cm_s"] = (gt["gate_span_mm"] / 10.0) / max(1e-3, gt["transit_time"])
+            # Pass 2 fault gating uses the calibrated gate columns, and also visits frames between
+            # the nose gates that the heuristic trimming may have cut off.
+            r["start_red_wx"] = gt["start_gate_wx"]
+            r["finish_red_wx"] = gt["finish_gate_wx"]
+            seg_set = set(int(f) for f in r.get("seg_frames", []))
+            seg_set.update(gt["window_frames"])
+            r["seg_frames"] = sorted(seg_set)
+            log_cb(
+                f"   [LadderTiming] Run #{r['run_num']}: nose {gt['start_time']:.2f}s -> {gt['end_time']:.2f}s "
+                f"= {gt['transit_time']:.2f}s ({gt['timing_source']}; heuristic was "
+                f"{r['start_time_heuristic']:.2f}->{r['end_time_heuristic']:.2f}s)"
+            )
+    else:
+        for r in runs:
+            r["timing_source"] = f"HEURISTIC_{r.get('gate_source', 'AUTO')}"
+
     # Map active-run frame indices for fast Pass 2 background-subtracted paw-slip analysis
     fidx_to_run = {}
     for r in runs:
@@ -2997,7 +3231,19 @@ def analyze_moving_camera_video(
                     cur_f += 1
                     rec2 = rec_by_fidx.get(frame_f)
                     run_obj = fidx_to_run[frame_f]
-                    if rec2 is None or rec2.get("det") is None:
+                    if rec2 is None:
+                        continue
+                    # Keep the exact (sequentially decoded) gate-crossing frames for the audit image;
+                    # random seeking in .MTS streams is unreliable.
+                    snap_keys = [
+                        k for k, fk in (("_gate_snap_start", "start_frame"), ("_gate_snap_end", "end_frame"))
+                        if frame_f == run_obj.get(fk) and str(run_obj.get("timing_source", "")).startswith("LADDER_")
+                    ]
+                    if snap_keys:
+                        cyl_snap = pano_builder.warp_frame_1x(deinterlace_frame(raw2) if do_deinterlace else raw2)
+                        for k in snap_keys:
+                            run_obj[k] = (cyl_snap, float(rec2["ox_s"]), rec2.get("det"))
+                    if rec2.get("det") is None:
                         continue
 
                     fr2 = deinterlace_frame(raw2) if do_deinterlace else raw2
@@ -3312,9 +3558,17 @@ def analyze_moving_camera_video(
             dip_cooldown_sec=dip_cooldown_sec,
             dip_min_dist_px=dip_min_dist_px,
         )
-        for d in merged_dips:
+        if str(r.get("timing_source", "")).startswith("LADDER_"):
+            # Faults only between the calibrated nose start / goal crossings
+            merged_dips = [
+                d for d in merged_dips
+                if float(r["start_time"]) - 0.05 <= float(d["sec"]) <= float(r["end_time"]) + 0.05
+            ]
+        for d_i, d in enumerate(merged_dips, start=1):
             d["zone_x"] = int(np.clip(round(d["world_x"] * s_w2v), 0, pw_vis - 1))
             d["summary_y"] = int(np.clip(round(d["world_y"] * s_w2v), 0, ph_vis - 1))
+            d["fault_num"] = d_i
+            d["rel_s"] = round(float(d["sec"]) - float(r["start_time"]), 3)
         r["dips"] = merged_dips
 
         # Map freeze & hesitation X positions onto panorama gates
@@ -3365,7 +3619,7 @@ def analyze_moving_camera_video(
         nose_n = sum(1 for d in r["dips"] if d.get("dlc_code") == "NOSE")
         log_cb(
             f"   ✔ [#{animal_id} MovingCam] Run #{r['run_num']} ({r['direction']}, {r.get('gate_source', 'AUTO')}): "
-            f"Time={r['transit_time']:.2f}s ({r['start_time']:.2f}->{r['end_time']:.2f}s) | "
+            f"Time={r['transit_time']:.2f}s ({r['start_time']:.2f}->{r['end_time']:.2f}s, {r.get('timing_source', '')}) | "
             f"Speed={r['avg_speed_cm_s']:.1f} cm/s | PawFaults={paw_n} | Nose={nose_n} | Scale={px_per_cm:.2f} px/cm"
         )
 
@@ -3394,9 +3648,34 @@ def analyze_moving_camera_video(
         if audit_dir:
             save_image_unicode(os.path.join(audit_dir, f"{safe_id}_ladder_ortho.jpg"), ortho_vis_out)
 
+    # Visual audit: the frame at each nose start / goal crossing with the calibrated gate line
+    for r in runs:
+        if not str(r.get("timing_source", "")).startswith("LADDER_"):
+            r.pop("_gate_snap_start", None)
+            r.pop("_gate_snap_end", None)
+            continue
+        try:
+            _save_gate_crossing_snapshots(
+                r, os.path.join(output_dir, f"egyed_{safe_id}_futas_{r['run_num']}_start_cel.jpg")
+            )
+        except Exception as exc:  # noqa: BLE001 - audit image must never break the analysis
+            log_cb(f"⚠️ [LadderTiming] Snapshot failed for run #{r['run_num']}: {exc}")
+        finally:
+            r.pop("_gate_snap_start", None)
+            r.pop("_gate_snap_end", None)
+
+    faults_csv_path = None
+    try:
+        faults_csv_path = write_moving_fault_timestamps_csv(
+            runs, os.path.join(output_dir, f"egyed_{safe_id}_letra_hibak.csv"), animal_id, video_name
+        )
+    except OSError as exc:
+        log_cb(f"⚠️ [MovingCam] Fault CSV write failed: {exc}")
+
     return {
         "uid": uid,
         "video_name": video_name,
+        "faults_csv_path": faults_csv_path,
         "animal_id": str(animal_id),
         "safe_id": safe_id,
         "output_dir": output_dir,

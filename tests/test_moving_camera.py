@@ -392,6 +392,103 @@ class TestMovingCameraEngine(unittest.TestCase):
         self.assertEqual(meta_s["dlc_code"], "PAW")
         self.assertGreaterEqual(depth_s, 10.0)
 
+    def _linear_ladder_reg(self, flipped=False):
+        # Synthetic registration: x_mm = (u_s - 100) / 0.8 (small-angle cylinder ~ linear)
+        return {
+            "valid": True, "flipped": flipped, "length_mm": 530.0,
+            "u_c_s": 100.0, "focal_s": 1.0e6, "alpha": 0.8e-6, "beta": 0.0,
+            "start_gate_x_mm": 0.0, "end_gate_x_mm": 529.8, "rungs": [],
+        }
+
+    def _gate_records(self, nose_mm_fn, secs, frame_w=1440):
+        recs = []
+        for i, t in enumerate(secs):
+            nose_mm = nose_mm_fn(t)
+            u_nose = 100.0 + 0.8 * nose_mm
+            ox_s = u_nose - 0.5 * 900.0  # nose sits at frame x = 900
+            det = {"bbox": (700, 400, 200, 80), "center": (800, 440),
+                   "keypoints": {"nose_pt": (900, 430), "nose_pt_conf": 0.9}}
+            recs.append({"frame_idx": 2 * i, "sec": float(t), "ox_s": ox_s, "det": det})
+        return recs
+
+    def test_ladder_gate_timing_uses_nose_crossings_with_interpolation(self):
+        reg = self._linear_ladder_reg()
+        secs = np.arange(0.0, 20.0, 0.08)
+
+        def nose(t):
+            # waits in the start box, pokes out and back once, then crosses 0 -> 529.8 mm at 50 mm/s
+            if t < 2.0:
+                return -40.0
+            if t < 2.5:
+                return 10.0          # brief poke past the start line
+            if t < 4.0:
+                return -20.0         # retreats
+            return -20.0 + 50.0 * (t - 4.0)
+
+        recs = self._gate_records(nose, secs)
+        run = {"start_time": 3.0, "end_time": 15.0}
+        gt = mce.compute_ladder_gate_timing(recs, reg, run)
+        self.assertIsNotNone(gt)
+        # last start-line crossing before the goal: -20 + 50 (t-4) = 0 -> t = 4.4 s
+        self.assertAlmostEqual(gt["start_time"], 4.4, delta=0.05)
+        # goal: -20 + 50 (t-4) = 529.8 -> t = 14.996 s
+        self.assertAlmostEqual(gt["end_time"], 14.996, delta=0.05)
+        self.assertTrue(gt["timing_source"].startswith("LADDER_NOSE_START+NOSE_GOAL"))
+        self.assertLess(gt["start_gate_wx"], gt["finish_gate_wx"])
+
+    def test_ladder_gate_timing_handles_flipped_registration_and_invalid_reg(self):
+        reg = self._linear_ladder_reg(flipped=True)
+        secs = np.arange(0.0, 16.0, 0.08)
+        # flipped: physical mm decreases while the mouse moves +x in the panorama
+        recs = self._gate_records(lambda t: 0.0, secs)
+        # place the nose on the flipped panorama: ox_s from x_eff = 530 - x_mm
+        for r, t in zip(recs, secs, strict=False):
+            x_mm = 549.8 - 50.0 * t + 0.2
+            x_eff = 530.0 - x_mm
+            r["ox_s"] = 100.0 + 0.8 * x_eff - 0.5 * 900.0
+        gt = mce.compute_ladder_gate_timing(recs, reg, {"start_time": 1.0, "end_time": 12.0})
+        self.assertIsNotNone(gt)
+        self.assertEqual(gt["direction_mm"], "-")
+        # starts at x=529.8 mm (t = 0.4 s) and reaches x=0 mm (t = 11.0 s)
+        self.assertAlmostEqual(gt["start_time"], 0.4, delta=0.06)
+        self.assertAlmostEqual(gt["end_time"], 11.0, delta=0.06)
+        self.assertIsNone(mce.compute_ladder_gate_timing(recs, {"valid": False}, {"start_time": 1.0, "end_time": 12.0}))
+
+    def test_fault_timestamp_csv_has_start_goal_and_every_fault(self):
+        runs = [{
+            "run_num": 1, "start_time": 4.4, "end_time": 15.0, "timing_source": "LADDER_NOSE_START+NOSE_GOAL",
+            "dips": [
+                {"fault_num": 1, "sec": 6.1, "dlc_code": "PAW", "dlc_subcode": "HINDPAW", "dlc_part": "HÁTSÓ LÁB",
+                 "rung_id": 7, "x_mm": 91.2, "dist_to_rung_mm": 3.1, "dip_depth": 18.0},
+                {"fault_num": 2, "sec": 9.25, "dlc_code": "PAW", "dlc_subcode": "FOREPAW", "dlc_part": "MELLSŐ LÁB",
+                 "rung_id": 14, "x_mm": 240.0, "dist_to_rung_mm": -5.0, "dip_depth": 22.0},
+            ],
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = mce.write_moving_fault_timestamps_csv(runs, os.path.join(tmp, "h.csv"), "10", "10.MTS")
+            with open(p, encoding="utf-8-sig") as fh:
+                rows = [ln.rstrip("\\n").split(";") for ln in fh]
+        self.assertEqual(rows[0][3], "Esemeny")
+        kinds = [r[3] for r in rows[1:]]
+        self.assertEqual(kinds, ["START", "HIBA", "HIBA", "CEL"])
+        self.assertEqual(rows[2][7], "6.100")
+        self.assertEqual(rows[2][8], "1.700")
+        self.assertEqual(rows[3][9], "14")
+        self.assertEqual(rows[4][8], "10.600")
+
+    def test_ladder_gate_timing_reports_detection_gap_around_crossing(self):
+        reg = self._linear_ladder_reg()
+        secs = np.arange(0.0, 16.0, 0.08)
+        recs = self._gate_records(lambda t: -60.0 + 50.0 * t, secs)
+        # mouse hidden at the start-box exit between 0.4 s and 2.0 s (nose crosses 0 mm at 1.2 s)
+        for r in recs:
+            if 0.4 < r["sec"] < 2.0:
+                r["det"] = None
+        gt = mce.compute_ladder_gate_timing(recs, reg, {"start_time": 2.0, "end_time": 12.0})
+        self.assertIsNotNone(gt)
+        self.assertAlmostEqual(gt["start_time"], 1.2, delta=0.05)
+        self.assertGreater(gt["start_bracket_s"], 1.0)
+        self.assertLess(gt["finish_bracket_s"], 0.1)
 
 if __name__ == "__main__":
     unittest.main()
