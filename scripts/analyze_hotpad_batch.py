@@ -121,10 +121,14 @@ def main() -> int:
     parser.add_argument("--out", required=True, help="Output directory")
     parser.add_argument("--only", nargs="*", default=None, help="Filter by filename or stem")
     parser.add_argument("--cutoff", type=float, default=hpe.DEFAULT_CUTOFF_SEC, help="Cutoff duration in seconds (default 30.0)")
-    parser.add_argument("--dlc", dest="use_dlc", action="store_true", default=True, help="Enable DeepLabCut TopViewMouse (default)")
-    parser.add_argument("--no-dlc", dest="use_dlc", action="store_false", help="Disable DLC and use OpenCV fallback")
+    parser.add_argument("--dlc", dest="use_dlc", action="store_true", default=True, help="Enable pose model (default)")
+    parser.add_argument("--no-dlc", dest="use_dlc", action="store_false", help="Disable pose model and use OpenCV fallback")
     parser.add_argument("--model", default=hpe.DEFAULT_DLC_MODEL, choices=["hrnet_w32", "resnet_50"], help="DLC SuperAnimal TopView model")
-    parser.add_argument("--sam", dest="use_sam", action="store_true", default=True, help="Enable SAM mask refinement (default)")
+    parser.add_argument("--pose-backend", default="auto", choices=["auto", "yolo", "dlc", "opencv"], help="Pose backend (auto prefers trained hotpad_pose_ai.pt)")
+    parser.add_argument("--yolo-pose", default=None, help="Optional path to custom Hotpad YOLO-Pose .pt weights")
+    parser.add_argument("--ml-behavior", dest="use_ml_behavior", action="store_true", default=True, help="Use trained ML behavior classifier when available (default)")
+    parser.add_argument("--no-ml-behavior", dest="use_ml_behavior", action="store_false", help="Disable ML behavior classifier and use rule-based detector only")
+    parser.add_argument("--sam", dest="use_sam", action="store_true", default=None, help="Force SAM mask refinement")
     parser.add_argument("--no-sam", dest="use_sam", action="store_false", help="Disable SAM refinement and keep pure OpenCV mask")
     parser.add_argument("--sensitivity", type=float, default=1.0, help="Detection sensitivity multiplier (0.5..1.6)")
     parser.add_argument("--stride", type=int, default=1, help="Frame stride (default 1)")
@@ -157,7 +161,7 @@ def main() -> int:
         return 1
 
     t_start = time.time()
-    print(f"Found {len(items)} video(s). Cutoff={args.cutoff:.1f}s | DLC={args.use_dlc} ({args.model}) | SAM={args.use_sam} | Stride={args.stride}")
+    print(f"Found {len(items)} video(s). Cutoff={args.cutoff:.1f}s | Backend={args.pose_backend} (DLC={args.model}) | SAM={args.use_sam} | Stride={args.stride}")
 
     results = []
     for idx, it in enumerate(items, start=1):
@@ -170,6 +174,9 @@ def main() -> int:
             use_dlc=args.use_dlc,
             dlc_model=args.model,
             use_sam=args.use_sam,
+            pose_backend=args.pose_backend,
+            yolo_pose_model=args.yolo_pose,
+            use_ml_classifier=args.use_ml_behavior,
             sensitivity=args.sensitivity,
             stride=args.stride,
             log_cb=print,

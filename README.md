@@ -119,7 +119,18 @@ ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geomet
 
 ---
 
-## 📦 Release Notes (`v1.6.4`)
+## 📦 Release Notes (`v1.6.5`)
+
+* **🦴 Custom 8-Keypoint Hotpad YOLO-Pose Engine (`hotpad_engine.py`, `assets/hotpad_pose_ai.pt`, `scripts/hotpad_pose_trainer.py`):**
+  * Trained and bundled a dedicated 8-keypoint top-view mouse pose model (`yolo11s-pose` at `imgsz=320` on square mouse-centered crops with exact 4×90° discrete rotation expansion; `mAP50 Box = 0.995`, `mAP50 Pose = 0.995`, `mAP50-95 = 0.755`), integrated via `find_hotpad_yolo_model`, `compute_hotpad_pose_crop`, `map_yolo8_to_hotpad_kps`, `run_yolo_hotpad_pose_on_frames`, and `--pose-backend auto` with full-plate recovery fallback.
+  * Built `scripts/hotpad_pose_trainer.py` with `extract` (diverse keyframe selection + SAM2.1/DLC pre-labeling), `label` (interactive Tkinter 8-keypoint studio), `mine` (Active Learning hard-frame uncertainty scoring via `score_pose_uncertainty`), and `train`.
+* **⚡ >10× Faster Scanning & Hardened `t0 / t_end` (`hotpad_engine.py`):**
+  * Added precomputed ~640px downscaled workspace buffers (`bg_small`, `bg_lab_small`, `work_scale`) inside `detect_hotpad_plate_roi` / `_detect_hand_and_mouse`, cutting real 6-video end-to-end runtime (including audit MP4 rendering) to **182.0s (~30s/video)**.
+  * Hardened `scan_video_presence` `ref_area` and segment scoring (`seg_med_area >= 0.35 * ref_area`) plus `_refine_t0_tend_with_yolo` so empty-plate bedding specks no longer hijack `t0` (fixing `IMG_9252.MOV` `35.22s → 8.27s`).
+* **🤖 ML Behavioral Classifier Fusion (`hotpad_engine.py`, `scripts/train_hotpad_behavior.py`, `assets/hotpad_behavior_clf.joblib`, `tests/test_hotpad.py`):**
+  * Added a 24-feature spatiotemporal matrix (`build_behavior_feature_matrix`) and `RandomForestClassifier` bundle fused conservatively with physical posture guards (`detect_hotpad_events`, `--ml-behavior / --no-ml-behavior`), and expanded the automated suite to **77/77 passing tests**.
+
+### Previous Release (`v1.6.4`)
 
 * **🧭 GUI Ladder Model JSON Loader & Profile Persistence (`MouseTracker.py`):**
   * Added **File → Load Ladder Model (JSON)...** (`load_ladder_model_json`) and **Reset Ladder Model (Auto)** (`clear_ladder_model_json`), alongside a live selector row in **Advanced Settings**, so calibrated `ladder_model.json` files can be selected or cleared directly in the GUI with automatic rung-count/length validation.

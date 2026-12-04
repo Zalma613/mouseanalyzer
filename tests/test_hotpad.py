@@ -741,6 +741,266 @@ class TestHotpadEngine(unittest.TestCase):
         self.assertLess(out_ref[0]["area"], det_shadow["area"] * 0.75)
         self.assertGreater(out_ref[0]["area"], det_shadow["area"] * 0.40)
 
+    def test_map_yolo8_to_hotpad_kps_and_run_yolo_pose_override(self):
+        # 8 keypoints: nose, left_ear, right_ear, neck, mid_back, left_hip, right_hip, tail_base
+        kps8 = np.array([[
+            [180.0, 120.0, 0.92],  # nose
+            [168.0, 145.0, 0.88],  # left_ear
+            [192.0, 145.0, 0.90],  # right_ear
+            [180.0, 165.0, 0.91],  # neck
+            [180.0, 220.0, 0.94],  # mid_back
+            [162.0, 260.0, 0.86],  # left_hip
+            [198.0, 260.0, 0.87],  # right_hip
+            [180.0, 280.0, 0.93],  # tail_base
+        ]], dtype=np.float32)
+        kps27 = hpe.map_yolo8_to_hotpad_kps(kps8)
+        self.assertEqual(kps27.shape, (1, len(hpe.HOTPAD_BODYPARTS), 3))
+        self.assertAlmostEqual(float(kps27[0, hpe.BP_IDX["nose"], 1]), 120.0, places=2)
+        self.assertAlmostEqual(float(kps27[0, hpe.BP_IDX["head_midpoint"], 0]), 180.0, places=2)
+        self.assertAlmostEqual(float(kps27[0, hpe.BP_IDX["head_midpoint"], 1]), 145.0, places=2)
+        self.assertAlmostEqual(float(kps27[0, hpe.BP_IDX["mouse_center"], 1]), 220.0, places=2)
+        # Shoulders must remain unset so feature extraction relies directly on labeled neck
+        self.assertEqual(float(kps27[0, hpe.BP_IDX["left_shoulder"], 2]), 0.0)
+        self.assertEqual(float(kps27[0, hpe.BP_IDX["right_shoulder"], 2]), 0.0)
+
+        canvas = np.zeros((400, 360, 3), dtype=np.uint8)
+        hpe.draw_topview_skeleton(canvas, kps27[0])
+        self.assertGreater(int(np.count_nonzero(canvas)), 100)
+
+        class _FakeKps:
+            def __init__(self, data):
+                self.data = data
+
+        class _FakeBoxes:
+            def __init__(self, conf):
+                self.conf = conf
+
+        class _FakeRes:
+            def __init__(self, data, conf):
+                self.keypoints = _FakeKps(data)
+                self.boxes = _FakeBoxes(conf)
+
+        class _FakeYoloPose:
+            def predict(self, frames, imgsz=640, conf=0.15, verbose=False, device="cpu"):
+                # Two detections in one frame: pick highest-confidence box
+                two = np.stack([np.zeros((8, 3), dtype=np.float32), kps8[0]], axis=0)
+                confs = np.array([0.40, 0.91], dtype=np.float32)
+                return [_FakeRes(two, confs) for _ in frames]
+
+        frames = [np.zeros((400, 360, 3), dtype=np.uint8), np.zeros((400, 360, 3), dtype=np.uint8)]
+        out_kps, bps, eng = hpe.run_yolo_hotpad_pose_on_frames(
+            frames, model_path="hotpad_pose_ai.pt", _model_override=_FakeYoloPose()
+        )
+        self.assertEqual(len(bps), len(hpe.HOTPAD_BODYPARTS))
+        self.assertIn("YOLO-Pose", eng)
+        self.assertIsNotNone(out_kps)
+        self.assertEqual(out_kps.shape, (2, len(hpe.HOTPAD_BODYPARTS), 3))
+        self.assertAlmostEqual(float(out_kps[1, hpe.BP_IDX["tail_base"], 1]), 280.0, places=2)
+
+        # Verify crop extraction + origin offset back-projection
+        big_fr = np.zeros((960, 640, 3), dtype=np.uint8)
+        crop, (ox, oy) = hpe.compute_hotpad_pose_crop(big_fr, (260, 420, 90, 120), pad_scale=2.2, min_side=240)
+        self.assertEqual(crop.shape[0], crop.shape[1])
+        self.assertGreaterEqual(crop.shape[0], 240)
+        out_crop_kps, _, _ = hpe.run_yolo_hotpad_pose_on_frames(
+            [big_fr],
+            bboxes=[(260, 420, 90, 120)],
+            model_path="hotpad_pose_ai.pt",
+            _model_override=_FakeYoloPose(),
+        )
+        self.assertIsNotNone(out_crop_kps)
+        self.assertAlmostEqual(float(out_crop_kps[0, hpe.BP_IDX["nose"], 0]), 180.0 + ox, places=2)
+        self.assertAlmostEqual(float(out_crop_kps[0, hpe.BP_IDX["nose"], 1]), 120.0 + oy, places=2)
+
+    def test_hotpad_pose_trainer_export_yolo_format(self):
+        import json
+        from scripts import hotpad_pose_trainer as hpt
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_dir = os.path.join(tmpdir, "images")
+            os.makedirs(img_dir, exist_ok=True)
+            recs = []
+            for i in range(15):
+                rel = os.path.join("images", f"sample_{i:02d}.jpg")
+                fr = np.zeros((320, 240, 3), dtype=np.uint8)
+                cv2.imwrite(os.path.join(tmpdir, rel), fr)
+                recs.append({
+                    "id": i + 1,
+                    "image": rel,
+                    "width": 240,
+                    "height": 320,
+                    "video": "v.mov",
+                    "animal_id": "28",
+                    "frame_idx": i * 5,
+                    "sec": float(i),
+                    "tag": "walk",
+                    "bbox": [80.0, 90.0, 160.0, 230.0],
+                    "keypoints": [
+                        [120.0, 95.0, 2], [108.0, 110.0, 2], [132.0, 110.0, 2], [120.0, 125.0, 2],
+                        [120.0, 165.0, 2], [104.0, 200.0, 2], [136.0, 200.0, 2], [120.0, 222.0, 2],
+                    ],
+                    "status": "verified" if i < 6 else "prelabeled",
+                })
+            with open(os.path.join(tmpdir, "annotations.json"), "w", encoding="utf-8") as fh:
+                json.dump({"keypoints_names": hpt.KEYPOINT_NAMES, "flip_idx": hpt.FLIP_IDX, "records": recs}, fh)
+
+            # Should refuse when < 12 verified frames exist
+            with self.assertRaises(ValueError):
+                hpt.export_yolo_pose_dataset(tmpdir, allow_prelabeled=False)
+
+            # Mark 14 frames verified -> export succeeds with 4x discrete rotation expansion
+            for i in range(14):
+                recs[i]["status"] = "verified"
+            with open(os.path.join(tmpdir, "annotations.json"), "w", encoding="utf-8") as fh:
+                json.dump({"keypoints_names": hpt.KEYPOINT_NAMES, "flip_idx": hpt.FLIP_IDX, "records": recs}, fh)
+
+            yaml_path, stats = hpt.export_yolo_pose_dataset(tmpdir, allow_prelabeled=False)
+            self.assertEqual(stats["total"], 14)
+            self.assertGreaterEqual(stats["train"], 8)
+            self.assertGreaterEqual(stats["val"], 4)
+            self.assertEqual(stats["train_exported"], stats["train"] * 4)
+            self.assertEqual(stats["val_exported"], stats["val"])
+            with open(yaml_path, encoding="utf-8") as yf:
+                ytext = yf.read()
+            self.assertIn("kpt_shape: [8, 3]", ytext)
+            self.assertIn(f"flip_idx: {hpt.FLIP_IDX}", ytext)
+
+            lbl_dir = os.path.join(os.path.dirname(yaml_path), "labels", "train")
+            lbl_files = os.listdir(lbl_dir)
+            self.assertTrue(len(lbl_files) > 0)
+            with open(os.path.join(lbl_dir, lbl_files[0]), encoding="utf-8") as lf:
+                cols = lf.read().strip().split()
+            self.assertEqual(len(cols), 5 + 8 * 3)
+
+    def test_downscaled_workspace_and_debris_rejection_for_t0(self):
+        # 1. Full 1080x1920 frame uses downscaled workspace (~1/3) and maps coordinates back to 1080x1920
+        bg_hd = _make_synthetic_bg(w=1080, h=1920)
+        pi_hd = hpe.detect_hotpad_plate_roi(bg_hd)
+        self.assertLess(pi_hd["work_scale"], 0.40)
+        fr_hd = bg_hd.copy()
+        _draw_synthetic_mouse(fr_hd, 540, 960, length=210, width=96, angle_deg=90.0)
+        det_hd = hpe._detect_hand_and_mouse(fr_hd, bg_hd, pi_hd)
+        self.assertTrue(det_hd["mouse_present"])
+        self.assertIsNotNone(det_hd["bbox"])
+        self.assertAlmostEqual(det_hd["centroid"][0], 540.0, delta=12.0)
+        self.assertAlmostEqual(det_hd["centroid"][1], 960.0, delta=12.0)
+        self.assertGreater(det_hd["area"], 15000.0)
+
+        # 2. IMG_9252-like scenario: real mouse (even mostly near border) beats empty-plate bedding speck
+        bg = _make_synthetic_bg(w=360, h=640)
+        pi = hpe.detect_hotpad_plate_roi(bg)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vpath = os.path.join(tmpdir, "debris_t0.avi")
+            fps = 15.0
+            vw = cv2.VideoWriter(vpath, cv2.VideoWriter_fourcc(*"MJPG"), fps, (360, 640))
+            for f_i in range(int(14 * fps)):
+                sec = f_i / fps
+                fr = bg.copy()
+                if sec < 6.0:
+                    # Real mouse walking near top edge / tube (often triggers border_entry)
+                    _draw_synthetic_mouse(fr, 180, 65 if sec < 3.5 else 240, length=75, width=34, angle_deg=90.0)
+                elif sec < 7.0:
+                    # Hand pickup
+                    cv2.rectangle(fr, (90, 80), (260, 380), (210, 120, 40), -1)
+                else:
+                    # Tiny ~320px^2 static bedding clump left behind on empty black plate
+                    cv2.rectangle(fr, (165, 300), (185, 318), (210, 210, 210), -1)
+                vw.write(fr)
+            vw.release()
+
+            cap = cv2.VideoCapture(vpath)
+            pres = hpe.scan_video_presence(cap, bg, pi, cutoff_sec=30.0, stride=1)
+            cap.release()
+            self.assertLess(pres["t0_sec"], 5.0)
+            self.assertLess(pres["t_end_sec"], 7.2)
+
+    def test_behavior_ml_feature_matrix_and_classifier_fusion(self):
+        import joblib
+        from sklearn.ensemble import RandomForestClassifier
+
+        n = 60
+        secs = np.linspace(0.0, 4.0, n)
+        recs = []
+        kps = np.zeros((n, len(hpe.HOTPAD_BODYPARTS), 3), dtype=np.float32)
+        bg = _make_synthetic_bg()
+        pi = hpe.detect_hotpad_plate_roi(bg)
+        for i in range(n):
+            recs.append({
+                "frame_idx": i * 2,
+                "sec": float(secs[i]),
+                "bbox": (150, 270, 60, 100),
+                "dlc_bbox": (150, 270, 60, 100),
+                "area": 3800.0,
+                "centroid": (180.0, 320.0),
+                "torso_major": 85.0,
+                "torso_minor": 38.0,
+                "torso_aspect": 1.35 if 18 <= i <= 36 else 2.1,
+                "over_wall_frac": 0.0,
+                "pink_paw_score": 0.01,
+                "bright_head_frac": 0.02,
+                "contour_pts": np.array([[155, 275], [205, 275], [205, 365], [155, 365]], dtype=np.int16),
+            })
+            # Stationary slightly hunched middle span (would not trigger extreme rule-only threshold cleanly)
+            if 18 <= i <= 36:
+                kps[i, hpe.BP_IDX["nose"]] = [180.0, 305.0, 0.9]
+                kps[i, hpe.BP_IDX["neck"]] = [180.0, 290.0, 0.9]
+                kps[i, hpe.BP_IDX["mid_back"]] = [180.0, 315.0, 0.9]
+                kps[i, hpe.BP_IDX["tail_base"]] = [180.0, 350.0, 0.9]
+                kps[i, hpe.BP_IDX["left_ear"]] = [168.0, 286.0, 0.9]
+                kps[i, hpe.BP_IDX["right_ear"]] = [192.0, 286.0, 0.9]
+            else:
+                kps[i, hpe.BP_IDX["nose"]] = [180.0, 250.0, 0.9]
+                kps[i, hpe.BP_IDX["neck"]] = [180.0, 275.0, 0.9]
+                kps[i, hpe.BP_IDX["mid_back"]] = [180.0, 310.0, 0.9]
+                kps[i, hpe.BP_IDX["tail_base"]] = [180.0, 360.0, 0.9]
+                kps[i, hpe.BP_IDX["left_ear"]] = [170.0, 265.0, 0.9]
+                kps[i, hpe.BP_IDX["right_ear"]] = [190.0, 265.0, 0.9]
+
+        feats = hpe.extract_hotpad_features(recs, kps, pi, fps=15.0, stride=1)
+        x_mat = hpe.build_behavior_feature_matrix(feats)
+        self.assertEqual(x_mat.shape, (n, len(hpe.BEHAVIOR_FEATURE_NAMES)))
+        self.assertTrue(np.all(np.isfinite(x_mat)))
+
+        y = np.array([hpe.EVENT_PAW_LICKING if 18 <= i <= 36 else "NONE" for i in range(n)])
+        clf = RandomForestClassifier(n_estimators=20, random_state=42).fit(x_mat, y)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mpath = os.path.join(tmpdir, "beh.joblib")
+            joblib.dump(
+                {"model": clf, "classes": list(clf.classes_), "feature_names": list(hpe.BEHAVIOR_FEATURE_NAMES)},
+                mpath,
+            )
+            evs = hpe.detect_hotpad_events(
+                feats, recs, t0_sec=0.0, t_end_sec=4.0, kps=kps, use_ml_classifier=True, behavior_model_path=mpath
+            )
+            self.assertTrue(any(e["type_code"] == hpe.EVENT_PAW_LICKING for e in evs))
+
+    def test_score_pose_uncertainty_active_learning(self):
+        from scripts import hotpad_pose_trainer as hpt
+
+        rec_ok = {"over_wall_frac": 0.0, "torso_aspect": 1.9}
+        # Missing row -> max uncertainty
+        sc_miss, tag_miss = hpt.score_pose_uncertainty(None, rec_ok)
+        self.assertEqual(tag_miss, "missed")
+        self.assertGreaterEqual(sc_miss, 2.5)
+
+        # Clean elongated pose -> low uncertainty
+        kp_good = np.zeros((len(hpe.HOTPAD_BODYPARTS), 3), dtype=np.float32)
+        for nm, (px, py) in [
+            ("nose", (180, 120)), ("left_ear", (170, 140)), ("right_ear", (190, 140)),
+            ("neck", (180, 155)), ("mid_back", (180, 200)),
+            ("left_hip", (165, 240)), ("right_hip", (195, 240)), ("tail_base", (180, 260)),
+        ]:
+            kp_good[hpe.BP_IDX[nm]] = [px, py, 0.92]
+        sc_good, _ = hpt.score_pose_uncertainty(kp_good, rec_ok)
+        self.assertLess(sc_good, 0.4)
+
+        # Flipped nose behind neck -> flagged anat_flip with high uncertainty
+        kp_flip = kp_good.copy()
+        kp_flip[hpe.BP_IDX["nose"]] = [180, 230, 0.80]
+        sc_flip, tag_flip = hpt.score_pose_uncertainty(kp_flip, rec_ok)
+        self.assertEqual(tag_flip, "anat_flip")
+        self.assertGreater(sc_flip, sc_good + 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,40 @@ import numpy as np
 DEFAULT_CUTOFF_SEC = 30.0
 DEFAULT_DLC_MODEL = "hrnet_w32"
 DEFAULT_SAM_MODEL = "sam2.1_t.pt"
+DEFAULT_HOTPAD_YOLO_MODEL = "hotpad_pose_ai.pt"
+DEFAULT_HOTPAD_BEHAVIOR_MODEL = "hotpad_behavior_clf.joblib"
+
+HOTPAD_YOLO_KEYPOINTS = (
+    "nose", "left_ear", "right_ear", "neck",
+    "mid_back", "left_hip", "right_hip", "tail_base",
+)
+
+BEHAVIOR_FEATURE_NAMES = (
+    "body_len_ratio",
+    "torso_major_ratio",
+    "torso_aspect",
+    "area_ratio",
+    "ear_dist_ratio",
+    "head_tri_ratio",
+    "head_scale_ratio",
+    "head_sil_ratio",
+    "nose_protrusion_ratio",
+    "bright_head_ratio",
+    "nose_hip_ratio",
+    "spine_bend_norm",
+    "head_missing_flag",
+    "over_wall_frac",
+    "wall_dist_bl",
+    "head_outward_cos",
+    "center_speed_bl",
+    "head_rel_speed_bl",
+    "body_accel_bl",
+    "disp_02s_bl",
+    "roll_mean_bl_ratio",
+    "roll_mean_head_scale",
+    "roll_std_head_spd",
+    "roll_min_nose_hip",
+)
 
 EVENT_REARING = "REARING"
 EVENT_PAW_LICKING = "PAW_LICKING"
@@ -82,6 +116,10 @@ _DLC_LOCK = threading.Lock()
 _DLC_RUNNER_CACHE: dict[tuple[str, str], tuple[Any, list[str]]] = {}
 _SAM_LOCK = threading.Lock()
 _SAM_MODEL_CACHE: dict[str, tuple[Any, str]] = {}
+_YOLO_POSE_LOCK = threading.Lock()
+_YOLO_POSE_CACHE: dict[str, tuple[Any, str]] = {}
+_BEHAVIOR_CLF_LOCK = threading.Lock()
+_BEHAVIOR_CLF_CACHE: dict[str, dict[str, Any]] = {}
 
 
 def _sanitize_csv_cell(val: Any) -> Any:
@@ -130,7 +168,7 @@ def save_image_unicode(path: str, img: np.ndarray, quality: int = 92) -> bool:
     return True
 
 
-def compute_clean_hotpad_bg(cap: cv2.VideoCapture, num_samples: int = 30) -> Optional[np.ndarray]:
+def compute_clean_hotpad_bg(cap: cv2.VideoCapture, num_samples: int = 20) -> Optional[np.ndarray]:
     """
     Computes a clean empty-plate BGR background image.
     Skips initial auto-exposure frames, discards luminance outliers (flashes / camera pickup),
@@ -242,6 +280,24 @@ def detect_hotpad_plate_roi(bg_bgr: np.ndarray) -> dict[str, Any]:
     search_mask[:, -margin:] = 0
 
     wall_dist_map = cv2.distanceTransform(plate_mask, cv2.DIST_L2, 5)
+
+    # Precompute downscaled working buffers (~640px max dim -> 8-9x faster per-frame OpenCV scanning)
+    work_scale = min(1.0, 640.0 / float(max(1, h, w)))
+    if work_scale < 0.99:
+        sw = max(32, int(round(w * work_scale)))
+        sh = max(32, int(round(h * work_scale)))
+        bg_small = cv2.resize(bg_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+        bg_gray_small = cv2.cvtColor(bg_small, cv2.COLOR_BGR2GRAY)
+        plate_mask_small = (cv2.resize(plate_mask, (sw, sh), interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8) * 255
+        search_mask_small = (cv2.resize(search_mask, (sw, sh), interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8) * 255
+    else:
+        work_scale = 1.0
+        bg_small = bg_bgr
+        bg_gray_small = gray
+        plate_mask_small = plate_mask
+        search_mask_small = search_mask
+    bg_lab_small = cv2.cvtColor(bg_small, cv2.COLOR_BGR2LAB).astype(np.float32)
+
     return {
         "bbox": (px, py, pw, ph),
         "plate_mask": plate_mask,
@@ -249,6 +305,13 @@ def detect_hotpad_plate_roi(bg_bgr: np.ndarray) -> dict[str, Any]:
         "wall_dist_map": wall_dist_map,
         "plate_area": int(np.count_nonzero(plate_mask)),
         "bg_gray": gray,
+        "work_scale": float(work_scale),
+        "bg_small": bg_small,
+        "bg_gray_small": bg_gray_small,
+        "bg_lab_small": bg_lab_small,
+        "plate_mask_small": plate_mask_small,
+        "search_mask_small": search_mask_small,
+        "plate_area_small": int(np.count_nonzero(plate_mask_small)),
     }
 
 
@@ -338,11 +401,12 @@ def _extract_mask_geometry(
                 dlc_bbox = (hx1, hy1, hx2 - hx1 + 1, hy2 - hy1 + 1)
             core_mask = core_only
 
-            tail_rem = cv2.subtract(c_mask, cv2.dilate(core_only, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))))
+            tail_k = max(5, int(round(11 * max(0.33, min(h, w) / 1080.0))) | 1)
+            tail_rem = cv2.subtract(c_mask, cv2.dilate(core_only, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tail_k, tail_k))))
             tail_cnts, _ = cv2.findContours(tail_rem, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             if tail_cnts:
                 tb_c = max(tail_cnts, key=cv2.contourArea)
-                if float(cv2.contourArea(tb_c)) > max(60.0, 0.0003 * plate_area):
+                if float(cv2.contourArea(tb_c)) > max(12.0, 0.0003 * plate_area):
                     tpts = tb_c.reshape(-1, 2).astype(np.float64)
                     tdists = np.hypot(tpts[:, 0] - cx, tpts[:, 1] - cy)
                     tb_pt = tpts[int(np.argmin(tdists))]
@@ -359,8 +423,9 @@ def _extract_mask_geometry(
     pink_vals = pink_score[(c_mask > 0) & (pink_score > 16)]
     pink_paw_score = float(len(pink_vals)) / max(1.0, best_area)
 
+    ear_k = 3 if min(h, w) < 600 else 5
     ear_m = (core_mask > 0) & (gray > 145) & (r_ch >= g_ch - 6) & (r_ch >= b_ch)
-    ear_u8 = cv2.morphologyEx(ear_m.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    ear_u8 = cv2.morphologyEx(ear_m.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((ear_k, ear_k), np.uint8))
     bright_head_frac = float(np.count_nonzero(ear_u8)) / float(core_px)
 
     approx_poly = cv2.approxPolyDP(best_cnt, 2.5, True).reshape(-1, 2).astype(np.int16)
@@ -385,6 +450,15 @@ def _extract_mask_geometry(
     }
 
 
+def _scale_box_xywh(box: tuple[int, int, int, int], inv: float, max_w: int, max_h: int) -> tuple[int, int, int, int]:
+    bx, by, bw, bh = box
+    x1 = max(0, min(max_w - 2, int(round(bx * inv))))
+    y1 = max(0, min(max_h - 2, int(round(by * inv))))
+    x2 = max(x1 + 2, min(max_w, int(round((bx + bw) * inv))))
+    y2 = max(y1 + 2, min(max_h, int(round((by + bh) * inv))))
+    return (x1, y1, x2 - x1, y2 - y1)
+
+
 def _detect_hand_and_mouse(
     frame_bgr: np.ndarray,
     bg_bgr: np.ndarray,
@@ -394,18 +468,41 @@ def _detect_hand_and_mouse(
     """
     Detects camera pickup, experimenter hand/glove intrusion, border drop-ins (top or bottom),
     and the dark mouse silhouette across the expanded plate+wall search arena.
+    Runs internally at ~640px max dimension when plate_info provides precomputed work buffers
+    for 5-10x faster scanning, then maps geometry accurately back to full frame coordinates.
     """
-    h, w = frame_bgr.shape[:2]
-    plate_mask = plate_info["plate_mask"]
-    search_mask = plate_info.get("search_mask", plate_mask)
-    bg_gray = plate_info.get("bg_gray")
-    if bg_gray is None:
-        bg_gray = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2GRAY)
-    plate_area = max(1, plate_info["plate_area"])
+    orig_h, orig_w = frame_bgr.shape[:2]
+    ws = float(plate_info.get("work_scale", 1.0))
+    if ws < 0.99 and "bg_small" in plate_info:
+        bg_work = plate_info["bg_small"]
+        sh, sw = bg_work.shape[:2]
+        fr_work = cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+        plate_mask = plate_info["plate_mask_small"]
+        search_mask = plate_info.get("search_mask_small", plate_mask)
+        plate_area = max(1, int(plate_info.get("plate_area_small", int(np.count_nonzero(plate_mask)))))
+        bg_gray = plate_info["bg_gray_small"]
+        bg_lab = plate_info["bg_lab_small"]
+        prev_c_work = (prev_centroid[0] * ws, prev_centroid[1] * ws) if prev_centroid is not None else None
+        h, w = sh, sw
+    else:
+        ws = 1.0
+        fr_work = frame_bgr
+        bg_work = bg_bgr
+        plate_mask = plate_info["plate_mask"]
+        search_mask = plate_info.get("search_mask", plate_mask)
+        plate_area = max(1, plate_info["plate_area"])
+        bg_gray = plate_info.get("bg_gray")
+        if bg_gray is None:
+            bg_gray = cv2.cvtColor(bg_work, cv2.COLOR_BGR2GRAY)
+        bg_lab = plate_info.get("bg_lab_small")
+        if bg_lab is None:
+            bg_lab = cv2.cvtColor(bg_work, cv2.COLOR_BGR2LAB).astype(np.float32)
+        prev_c_work = prev_centroid
+        h, w = orig_h, orig_w
 
-    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-    diff_bgr = cv2.absdiff(frame_bgr, bg_bgr)
+    hsv = cv2.cvtColor(fr_work, cv2.COLOR_BGR2HSV)
+    gray = cv2.cvtColor(fr_work, cv2.COLOR_BGR2GRAY)
+    diff_bgr = cv2.absdiff(fr_work, bg_work)
     max_diff = np.max(diff_bgr, axis=2)
 
     # 0. Global scene shift / camera pickup detection
@@ -436,15 +533,20 @@ def _detect_hand_and_mouse(
         }
 
     # 1. Blue nitrile glove / sleeve / large bright hand intrusion (must differ from static bg!)
-    b_ch = frame_bgr[:, :, 0].astype(np.int16)
-    g_ch = frame_bgr[:, :, 1].astype(np.int16)
-    r_ch = frame_bgr[:, :, 2].astype(np.int16)
+    b_ch = fr_work[:, :, 0].astype(np.int16)
+    g_ch = fr_work[:, :, 1].astype(np.int16)
+    r_ch = fr_work[:, :, 2].astype(np.int16)
+
+    k3 = max(3, int(round(5 * ws)) | 1) if ws < 0.99 else 5
+    k11 = max(5, int(round(11 * ws)) | 1) if ws < 0.99 else 11
+    k13 = max(5, int(round(13 * ws)) | 1) if ws < 0.99 else 13
+    k31 = max(7, int(round(31 * ws)) | 1) if ws < 0.99 else 31
 
     blue_glove = (max_diff > 24) & (
         ((hsv[:, :, 0] >= 88) & (hsv[:, :, 0] <= 134) & (hsv[:, :, 1] >= 60) & (hsv[:, :, 2] >= 75))
         | ((b_ch - r_ch >= 24) & (b_ch > g_ch) & (gray >= 85))
     )
-    blue_u8 = cv2.morphologyEx(blue_glove.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    blue_u8 = cv2.morphologyEx(blue_glove.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((k3, k3), np.uint8))
     blue_clean = blue_u8 > 0
 
     bright_intrusion = (max_diff > 32) & (gray > 155) & (plate_mask > 0)
@@ -455,15 +557,14 @@ def _detect_hand_and_mouse(
     hand_present = (blue_area_frac > 0.015) or (bright_plate_frac > 0.085)
 
     # Orientation-agnostic entry drop-in strips (top 7% AND bottom 7% for 180-deg rotated videos)
-    strip_h = max(28, int(round(0.07 * h)))
+    strip_h = max(14, int(round(0.07 * h)))
     top_fg_frac = float(np.count_nonzero(max_diff[:strip_h, :] > 26)) / float(max(1, strip_h * w))
     bot_fg_frac = float(np.count_nonzero(max_diff[h - strip_h :, :] > 26)) / float(max(1, strip_h * w))
     border_entry = max(top_fg_frac, bot_fg_frac) > 0.11
 
     # 2. Mouse foreground detection inside expanded arena (hysteresis plate + dark fur over walls/tubes)
-    lab_fr = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    lab_bg = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    lab_l2 = np.sqrt(np.sum((lab_fr - lab_bg) ** 2, axis=2))
+    lab_fr = cv2.cvtColor(fr_work, cv2.COLOR_BGR2LAB).astype(np.float32)
+    lab_l2 = np.sqrt(np.sum((lab_fr - bg_lab) ** 2, axis=2))
 
     pink_score = np.maximum(0, r_ch - g_ch) + np.maximum(0, r_ch - b_ch)
     strong_plate = ((max_diff > 22) | (lab_l2 > 20.0) | ((pink_score > 26) & (max_diff > 12))) & (plate_mask > 0)
@@ -473,11 +574,11 @@ def _detect_hand_and_mouse(
 
     fg_u8 = fg.astype(np.uint8) * 255
     # Open first to strip scattered white bedding specks, then moderate close
-    fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+    fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_OPEN, np.ones((k3, k3), np.uint8))
+    fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_CLOSE, np.ones((k11, k11), np.uint8))
 
     cnts, _ = cv2.findContours(fg_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    min_mouse_area = max(220.0, 0.003 * plate_area)
+    min_mouse_area = max(32.0 if ws < 0.99 else 220.0, 0.003 * plate_area)
     max_mouse_area = 0.25 * plate_area
 
     best_cnt = None
@@ -492,13 +593,13 @@ def _detect_hand_and_mouse(
             hand_present = True
             continue
         score = area
-        if prev_centroid is not None:
+        if prev_c_work is not None:
             m_c = cv2.moments(c)
             if m_c["m00"] > 0:
                 ccx = float(m_c["m10"] / m_c["m00"])
                 ccy = float(m_c["m01"] / m_c["m00"])
-                d_prev = float(math.hypot(ccx - prev_centroid[0], ccy - prev_centroid[1]))
-                score = area * math.exp(-d_prev / max(40.0, dist_scale))
+                d_prev = float(math.hypot(ccx - prev_c_work[0], ccy - prev_c_work[1]))
+                score = area * math.exp(-d_prev / max(20.0, dist_scale))
         if score > best_score:
             best_score = score
             best_cnt = c
@@ -533,9 +634,9 @@ def _detect_hand_and_mouse(
     cv2.drawContours(seed_mask, [best_cnt], -1, 255, thickness=-1)
     weak_fg = ((weak_plate | fg_wall) & (~hand_mask)).astype(np.uint8) * 255
     weak_fg = cv2.morphologyEx(weak_fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    near_seed = cv2.dilate(seed_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31)))
+    near_seed = cv2.dilate(seed_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k31, k31)))
     grown = cv2.bitwise_or(seed_mask, cv2.bitwise_and(weak_fg, near_seed))
-    grown = cv2.morphologyEx(grown, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+    grown = cv2.morphologyEx(grown, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k13, k13)))
     g_cnts, _ = cv2.findContours(grown, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if g_cnts:
         grown_best = max(g_cnts, key=cv2.contourArea)
@@ -544,12 +645,32 @@ def _detect_hand_and_mouse(
             best_cnt = grown_best
 
     bx, by, bw, bh = cv2.boundingRect(best_cnt)
-    touching_border = border_entry or ((by <= 6) and (top_fg_frac > 0.03)) or ((by + bh >= h - 6) and (bot_fg_frac > 0.03))
+    touching_border = border_entry or ((by <= 4) and (top_fg_frac > 0.03)) or ((by + bh >= h - 4) and (bot_fg_frac > 0.03))
 
+    work_plate = {"plate_mask": plate_mask, "plate_area": plate_area}
     geom = _extract_mask_geometry(
-        frame_bgr, best_cnt, plate_info,
+        fr_work, best_cnt, work_plate,
         gray=gray, r_ch=r_ch, g_ch=g_ch, b_ch=b_ch, pink_score=pink_score,
     )
+    if ws < 0.99:
+        inv = 1.0 / ws
+        inv2 = inv * inv
+        geom["bbox"] = _scale_box_xywh(geom["bbox"], inv, orig_w, orig_h)
+        geom["dlc_bbox"] = _scale_box_xywh(geom["dlc_bbox"], inv, orig_w, orig_h)
+        geom["area"] = float(geom["area"]) * inv2
+        geom["torso_area"] = float(geom["torso_area"]) * inv2
+        geom["torso_major"] = float(geom["torso_major"]) * inv
+        geom["torso_minor"] = float(geom["torso_minor"]) * inv
+        gcx, gcy = geom["centroid"]
+        geom["centroid"] = (float(gcx * inv), float(gcy * inv))
+        geom["top_y"] = int(round(geom["top_y"] * inv))
+        if geom["contour_pts"] is not None:
+            geom["contour_pts"] = np.round(geom["contour_pts"].astype(np.float32) * inv).astype(np.int16)
+        if geom["tail_base_ocv"] is not None:
+            geom["tail_base_ocv"] = (float(geom["tail_base_ocv"][0] * inv), float(geom["tail_base_ocv"][1] * inv))
+        if geom["head_tip_ocv"] is not None:
+            geom["head_tip_ocv"] = (float(geom["head_tip_ocv"][0] * inv), float(geom["head_tip_ocv"][1] * inv))
+
     geom["hand_present"] = hand_present
     geom["camera_moved"] = False
     geom["mouse_present"] = True
@@ -619,13 +740,24 @@ def scan_video_presence(
     step_dt = stride / fps
     duration_s = records[-1]["sec"] + step_dt
 
+    all_mouse_areas = [
+        r["area"] for r in records
+        if r["mouse_present"] and (not r["hand_present"]) and (not r["camera_moved"])
+    ]
     hand_free_areas = [
         r["area"] for r in records
         if r["mouse_present"] and (not r["hand_present"]) and (not r["camera_moved"]) and (not r["border_entry"])
     ]
-    if not hand_free_areas:
-        hand_free_areas = [r["area"] for r in records if r["mouse_present"]]
-    ref_area = float(np.median(hand_free_areas)) if hand_free_areas else 0.0
+    ref_all = float(np.percentile(all_mouse_areas, 75)) if all_mouse_areas else 0.0
+    ref_inner = (
+        float(np.median(hand_free_areas))
+        if len(hand_free_areas) >= max(5, int(0.15 * len(all_mouse_areas)))
+        else 0.0
+    )
+    ref_area = max(ref_inner, 0.85 * ref_all)
+    if ref_area <= 0.0:
+        fallback_areas = [r["area"] for r in records if r["mouse_present"]]
+        ref_area = float(np.median(fallback_areas)) if fallback_areas else 0.0
 
     n_rec = len(records)
     clean = np.zeros(n_rec, dtype=bool)
@@ -670,10 +802,22 @@ def scan_video_presence(
         segments.append((seg_s, n_rec - 1))
 
     if segments:
-        best_seg = max(segments, key=lambda ab: ab[1] - ab[0] + 1)
+        def _seg_score(ab: tuple[int, int]) -> float:
+            a, b = ab
+            med_ar = float(np.median([records[k]["area"] for k in range(a, b + 1)]))
+            return float(b - a + 1) * math.sqrt(max(1.0, med_ar))
+
+        substantial = [
+            ab for ab in segments
+            if float(np.median([records[k]["area"] for k in range(ab[0], ab[1] + 1)])) >= 0.35 * ref_area
+        ]
+        best_seg = max(substantial or segments, key=_seg_score)
         t0_rec_i, end_rec_i = best_seg
     else:
-        first_m = next((k for k, r in enumerate(records) if r["mouse_present"] and not r["hand_present"]), 0)
+        first_m = next(
+            (k for k, r in enumerate(records) if r["mouse_present"] and not r["hand_present"] and r["area"] >= 0.35 * ref_area),
+            next((k for k, r in enumerate(records) if r["mouse_present"] and not r["hand_present"]), 0),
+        )
         t0_rec_i, end_rec_i = first_m, n_rec - 1
 
     # Trim leading drop-in / border_entry frames at the start of the selected segment
@@ -1283,6 +1427,309 @@ def _refine_skeleton_anatomical_flow(
     return smoothed
 
 
+def find_hotpad_yolo_model(model_path: Optional[str] = None) -> Optional[str]:
+    """Resolves custom-trained 8-keypoint Hotpad YOLO-Pose weights if installed."""
+    if model_path:
+        cand = os.path.abspath(os.path.expanduser(model_path))
+        if os.path.isfile(cand):
+            return cand
+    repo_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.expanduser(os.path.join("~", ".cache", "mouseanalyzer", DEFAULT_HOTPAD_YOLO_MODEL)),
+        os.path.join(repo_dir, "assets", DEFAULT_HOTPAD_YOLO_MODEL),
+    ]
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def map_yolo8_to_hotpad_kps(kps8: np.ndarray) -> np.ndarray:
+    """
+    Maps custom (N, 8, 3) Hotpad YOLO-Pose predictions into the standard
+    (N, len(HOTPAD_BODYPARTS), 3) array without inventing fake shoulders.
+    """
+    arr = np.asarray(kps8, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[1] < len(HOTPAD_YOLO_KEYPOINTS):
+        return np.zeros((0, len(HOTPAD_BODYPARTS), 3), dtype=np.float32)
+
+    n = arr.shape[0]
+    out = np.zeros((n, len(HOTPAD_BODYPARTS), 3), dtype=np.float32)
+    for src_i, name in enumerate(HOTPAD_YOLO_KEYPOINTS):
+        out[:, BP_IDX[name], :] = arr[:, src_i, :3]
+
+    i_nose = BP_IDX["nose"]
+    i_le = BP_IDX["left_ear"]
+    i_re = BP_IDX["right_ear"]
+    i_nk = BP_IDX["neck"]
+    i_hm = BP_IDX["head_midpoint"]
+    i_mb = BP_IDX["mid_back"]
+    i_mc = BP_IDX["mouse_center"]
+    i_mbd = BP_IDX["mid_backend"]
+    i_mbd2 = BP_IDX["mid_backend2"]
+    i_tb = BP_IDX["tail_base"]
+
+    for i in range(n):
+        le = out[i, i_le]
+        re = out[i, i_re]
+        nose = out[i, i_nose]
+        neck = out[i, i_nk]
+        if le[2] >= 0.25 and re[2] >= 0.25:
+            out[i, i_hm, 0] = float(0.5 * (le[0] + re[0]))
+            out[i, i_hm, 1] = float(0.5 * (le[1] + re[1]))
+            out[i, i_hm, 2] = float(min(le[2], re[2]))
+        elif nose[2] >= 0.25 and neck[2] >= 0.25:
+            out[i, i_hm, 0] = float(0.55 * nose[0] + 0.45 * neck[0])
+            out[i, i_hm, 1] = float(0.55 * nose[1] + 0.45 * neck[1])
+            out[i, i_hm, 2] = float(0.85 * min(nose[2], neck[2]))
+
+        mb = out[i, i_mb]
+        tb = out[i, i_tb]
+        if mb[2] > 0.0:
+            out[i, i_mc] = mb
+        if mb[2] >= 0.25 and tb[2] >= 0.25:
+            c_seg = float(0.90 * min(mb[2], tb[2]))
+            out[i, i_mbd] = [float(0.67 * mb[0] + 0.33 * tb[0]), float(0.67 * mb[1] + 0.33 * tb[1]), c_seg]
+            out[i, i_mbd2] = [float(0.33 * mb[0] + 0.67 * tb[0]), float(0.33 * mb[1] + 0.67 * tb[1]), c_seg]
+    return out
+
+
+def _get_yolo_pose_model(model_path: str) -> tuple[Any, str]:
+    with _YOLO_POSE_LOCK:
+        cached = _YOLO_POSE_CACHE.get(model_path)
+        if cached is not None:
+            return cached
+        import torch
+        from ultralytics import YOLO
+
+        dev = "mps" if torch.backends.mps.is_available() else ("cuda:0" if torch.cuda.is_available() else "cpu")
+        model = YOLO(model_path)
+        _YOLO_POSE_CACHE[model_path] = (model, dev)
+        return model, dev
+
+
+def compute_hotpad_pose_crop(
+    frame: np.ndarray,
+    bbox_xywh: Optional[tuple[float, float, float, float]],
+    pad_scale: float = 2.2,
+    min_side: int = 240,
+) -> tuple[np.ndarray, tuple[int, int]]:
+    """
+    Extracts a square mouse-centered crop (exact side x side) plus (rx1, ry1) origin so
+    predictions in crop coordinates map back identically via (full_x, full_y) = (cx + rx1, cy + ry1).
+    """
+    h, w = frame.shape[:2]
+    if bbox_xywh is None:
+        side = max(min(h, w), 1)
+        cx, cy = w * 0.5, h * 0.5
+    else:
+        bx, by, bw, bh = [float(v) for v in bbox_xywh[:4]]
+        side = int(round(max(float(min_side), max(bw, bh) * float(pad_scale))))
+        cx, cy = bx + 0.5 * bw, by + 0.5 * bh
+
+    rx1 = int(round(cx - 0.5 * side))
+    ry1 = int(round(cy - 0.5 * side))
+    if side <= w:
+        rx1 = max(0, min(w - side, rx1))
+    if side <= h:
+        ry1 = max(0, min(h - side, ry1))
+    rx2 = rx1 + side
+    ry2 = ry1 + side
+
+    pad_l = max(0, -rx1)
+    pad_t = max(0, -ry1)
+    pad_r = max(0, rx2 - w)
+    pad_b = max(0, ry2 - h)
+    sx1, sy1 = max(0, rx1), max(0, ry1)
+    sx2, sy2 = min(w, rx2), min(h, ry2)
+
+    crop = frame[sy1:sy2, sx1:sx2]
+    if pad_l or pad_t or pad_r or pad_b:
+        crop = cv2.copyMakeBorder(crop, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REPLICATE)
+    else:
+        crop = crop.copy()
+    return crop, (rx1, ry1)
+
+
+def _extract_best_yolo_row(res: Any) -> Optional[np.ndarray]:
+    kp_obj = getattr(res, "keypoints", None)
+    if kp_obj is None or getattr(kp_obj, "data", None) is None:
+        return None
+    kd = kp_obj.data
+    if hasattr(kd, "detach"):
+        kd = kd.detach().cpu().numpy()
+    kd = np.asarray(kd, dtype=np.float32)
+    if kd.ndim != 3 or kd.shape[0] == 0 or kd.shape[1] < len(HOTPAD_YOLO_KEYPOINTS):
+        return None
+    best_i = 0
+    boxes_obj = getattr(res, "boxes", None)
+    if boxes_obj is not None and getattr(boxes_obj, "conf", None) is not None and kd.shape[0] > 1:
+        bconf = boxes_obj.conf
+        if hasattr(bconf, "detach"):
+            bconf = bconf.detach().cpu().numpy()
+        bconf = np.asarray(bconf, dtype=np.float32).reshape(-1)
+        if bconf.size == kd.shape[0]:
+            best_i = int(np.argmax(bconf))
+    elif kd.shape[0] > 1:
+        best_i = int(np.argmax(np.mean(kd[:, : len(HOTPAD_YOLO_KEYPOINTS), 2], axis=1)))
+    return kd[best_i, : len(HOTPAD_YOLO_KEYPOINTS), :3].copy()
+
+
+def run_yolo_hotpad_pose_on_frames(
+    frames_bgr: list[np.ndarray],
+    bboxes: Optional[list[Any]] = None,
+    plate_bbox: Optional[tuple[int, int, int, int]] = None,
+    model_path: Optional[str] = None,
+    imgsz: int = 320,
+    batch_size: int = 16,
+    log_cb: Optional[Callable[[str], None]] = None,
+    _model_override: Optional[Any] = None,
+) -> tuple[Optional[np.ndarray], list[str], str]:
+    """Runs custom-trained 8-keypoint Hotpad YOLO-Pose inference with optional full-plate recovery."""
+    if not frames_bgr:
+        return None, list(HOTPAD_BODYPARTS), "OpenCV Fallback"
+
+    resolved_path = (model_path or DEFAULT_HOTPAD_YOLO_MODEL) if _model_override is not None else find_hotpad_yolo_model(model_path)
+    if resolved_path is None:
+        return None, list(HOTPAD_BODYPARTS), "OpenCV Fallback"
+
+    try:
+        if _model_override is not None:
+            model, dev = _model_override, "cpu"
+        else:
+            model, dev = _get_yolo_pose_model(resolved_path)
+    except Exception as exc:
+        if log_cb:
+            log_cb(f"⚠️ [Hotpad YOLO-Pose] Betöltési hiba ({exc}); OpenCV fallback.")
+        return None, list(HOTPAD_BODYPARTS), "OpenCV Fallback"
+
+    n = len(frames_bgr)
+    use_crops = bboxes is not None and len(bboxes) == n
+    infer_imgs: list[np.ndarray] = []
+    origins: list[tuple[int, int]] = []
+    if use_crops:
+        for fr, bb in zip(frames_bgr, bboxes, strict=False):
+            crop, org = compute_hotpad_pose_crop(fr, bb, pad_scale=2.2, min_side=240)
+            infer_imgs.append(crop)
+            origins.append(org)
+    else:
+        infer_imgs = frames_bgr
+        origins = [(0, 0)] * n
+
+    kps8 = np.zeros((n, len(HOTPAD_YOLO_KEYPOINTS), 3), dtype=np.float32)
+    bsize = max(1, int(batch_size))
+    try:
+        for start in range(0, n, bsize):
+            batch_frames = infer_imgs[start : start + bsize]
+            results = model.predict(batch_frames, imgsz=imgsz, conf=0.10, verbose=False, device=dev)
+            for off, res in enumerate(results):
+                row = _extract_best_yolo_row(res)
+                if row is None:
+                    continue
+                ox, oy = origins[start + off]
+                if ox or oy:
+                    vis = row[:, 2] > 0.0
+                    row[vis, 0] += float(ox)
+                    row[vis, 1] += float(oy)
+                kps8[start + off] = row
+
+        # Full-plate fallback on frames where mouse crop missed (e.g., OpenCV box drifted)
+        if use_crops and plate_bbox is not None:
+            missed_idxs = [i for i in range(n) if float(np.max(kps8[i, :, 2])) < 0.25]
+            if missed_idxs:
+                fb_imgs: list[np.ndarray] = []
+                fb_orgs: list[tuple[int, int]] = []
+                for i in missed_idxs:
+                    c_fb, org_fb = compute_hotpad_pose_crop(frames_bgr[i], plate_bbox, pad_scale=1.15, min_side=320)
+                    fb_imgs.append(c_fb)
+                    fb_orgs.append(org_fb)
+                for start in range(0, len(missed_idxs), bsize):
+                    res_fb = model.predict(fb_imgs[start : start + bsize], imgsz=imgsz, conf=0.15, verbose=False, device=dev)
+                    for off, res in enumerate(res_fb):
+                        row = _extract_best_yolo_row(res)
+                        if row is None or float(np.max(row[:, 2])) < 0.25:
+                            continue
+                        orig_i = missed_idxs[start + off]
+                        ox, oy = fb_orgs[start + off]
+                        if ox or oy:
+                            vis = row[:, 2] > 0.0
+                            row[vis, 0] += float(ox)
+                            row[vis, 1] += float(oy)
+                        kps8[orig_i] = row
+    except Exception as exc:
+        if log_cb:
+            log_cb(f"⚠️ [Hotpad YOLO-Pose] Futási hiba ({exc}); OpenCV fallback.")
+        return None, list(HOTPAD_BODYPARTS), "OpenCV Fallback"
+
+    kps27 = map_yolo8_to_hotpad_kps(kps8)
+    engine_name = f"Hotpad YOLO-Pose ({os.path.basename(resolved_path)})"
+    if log_cb:
+        n_det = int(np.count_nonzero(np.max(kps8[:, :, 2], axis=1) >= 0.25))
+        log_cb(f"🦴 [Hotpad YOLO-Pose] Detektálva: {n_det}/{n} képkocka ({os.path.basename(resolved_path)})")
+    return kps27, list(HOTPAD_BODYPARTS), engine_name
+
+
+def _refine_t0_tend_with_yolo(
+    win_records: list[dict[str, Any]],
+    kps: Optional[np.ndarray],
+    t0_sec: float,
+    t_end_sec: float,
+    cutoff_sec: float,
+) -> tuple[float, float, bool]:
+    """
+    Confirms [t0_sec, t_end_sec] against actual YOLO mouse detections so an empty-plate
+    drop-in/post-removal stretch cannot slip into the timed interval.
+    """
+    if kps is None or len(win_records) < 4 or len(kps) != len(win_records):
+        return t0_sec, t_end_sec, False
+    secs = np.array([float(r["sec"]) for r in win_records], dtype=np.float64)
+    in_win = (secs >= t0_sec - 0.1) & (secs <= t_end_sec + 0.1)
+    if int(np.count_nonzero(in_win)) < 4:
+        return t0_sec, t_end_sec, False
+
+    has_mouse = in_win & (np.max(kps[:, :, 2], axis=1) >= 0.25)
+    if int(np.count_nonzero(has_mouse)) < max(3, int(0.15 * np.count_nonzero(in_win))):
+        return t0_sec, t_end_sec, False
+
+    dt_est = float(np.median(np.diff(secs))) if len(secs) > 1 else 0.066
+    bridge = max(1, int(round(0.80 / max(1e-3, dt_est))))
+    bridged = has_mouse.copy()
+    n = len(bridged)
+    i = 0
+    while i < n:
+        if not bridged[i]:
+            j = i
+            while j < n and not bridged[j]:
+                j += 1
+            if i > 0 and j < n and bridged[i - 1] and bridged[j] and (j - i) <= bridge:
+                bridged[i:j] = True
+            i = j
+        else:
+            i += 1
+
+    runs: list[tuple[int, int]] = []
+    in_r, rs = False, 0
+    for idx_r in range(n):
+        if bridged[idx_r] and not in_r:
+            rs, in_r = idx_r, True
+        elif not bridged[idx_r] and in_r:
+            runs.append((rs, idx_r - 1))
+            in_r = False
+    if in_r:
+        runs.append((rs, n - 1))
+    if not runs:
+        return t0_sec, t_end_sec, False
+
+    a, b = max(runs, key=lambda ab: ab[1] - ab[0] + 1)
+    new_t0 = float(secs[a]) if (float(secs[a]) - t0_sec) >= 0.80 else t0_sec
+    new_t_end = float(secs[b]) if (t_end_sec - float(secs[b])) >= 0.80 else t_end_sec
+    new_t_end = min(new_t_end, new_t0 + float(cutoff_sec))
+    if new_t_end <= new_t0 + 1.0:
+        return t0_sec, t_end_sec, False
+    changed = (abs(new_t0 - t0_sec) >= 0.5) or (abs(new_t_end - t_end_sec) >= 0.5)
+    return new_t0, new_t_end, changed
+
+
 def _rolling_mean_1d(arr: np.ndarray, win: int = 5) -> np.ndarray:
     if len(arr) < 3 or win <= 1:
         return arr.copy()
@@ -1762,6 +2209,101 @@ def _merge_intervals(
     return out
 
 
+def find_hotpad_behavior_model(model_path: Optional[str] = None) -> Optional[str]:
+    """Resolves the trained ML behavioral classifier bundle (.joblib) if available."""
+    if model_path:
+        cand = os.path.abspath(os.path.expanduser(model_path))
+        if os.path.isfile(cand):
+            return cand
+    repo_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.expanduser(os.path.join("~", ".cache", "mouseanalyzer", DEFAULT_HOTPAD_BEHAVIOR_MODEL)),
+        os.path.join(repo_dir, "assets", DEFAULT_HOTPAD_BEHAVIOR_MODEL),
+    ]
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _get_behavior_clf(model_path: str) -> Optional[dict[str, Any]]:
+    with _BEHAVIOR_CLF_LOCK:
+        cached = _BEHAVIOR_CLF_CACHE.get(model_path)
+        if cached is not None:
+            return cached
+        try:
+            import joblib
+
+            bundle = joblib.load(model_path)
+        except Exception:
+            return None
+        if not isinstance(bundle, dict) or "model" not in bundle or "classes" not in bundle:
+            return None
+        if tuple(bundle.get("feature_names") or ()) != BEHAVIOR_FEATURE_NAMES:
+            return None
+        _BEHAVIOR_CLF_CACHE[model_path] = bundle
+        return bundle
+
+
+def build_behavior_feature_matrix(features: dict[str, np.ndarray]) -> np.ndarray:
+    """
+    Constructs the (N, 24) scale- and orientation-invariant behavioral feature matrix
+    used by both training (train_hotpad_behavior.py) and runtime classification.
+    """
+    secs = features["secs"]
+    n = len(secs)
+    if n == 0:
+        return np.zeros((0, len(BEHAVIOR_FEATURE_NAMES)), dtype=np.float32)
+
+    dt_est = float(secs[1] - secs[0]) if n > 1 else 0.066
+    win05 = max(3, int(round(0.50 / max(1e-3, dt_est))) | 1)
+
+    bl_r = features["body_len_ratio"]
+    hs_r = features.get("head_scale_ratio", features["ear_dist_ratio"])
+    h_spd = features["head_rel_speed_bl"]
+    nh_r = features["nose_hip_ratio"]
+
+    # Temporal ~0.5s rolling context features
+    roll_bl = _rolling_mean_1d(bl_r, win=win05)
+    roll_hs = _rolling_mean_1d(hs_r, win=win05)
+    half = win05 // 2
+    roll_std_hspd = np.zeros(n, dtype=np.float64)
+    roll_min_nh = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        lo, hi = max(0, i - half), min(n, i + half + 1)
+        roll_std_hspd[i] = float(np.std(h_spd[lo:hi]))
+        roll_min_nh[i] = float(np.min(nh_r[lo:hi]))
+
+    cols = [
+        bl_r,
+        features.get("torso_major_ratio", bl_r),
+        features.get("torso_aspect", features["aspect"]),
+        features.get("area_ratio", np.ones(n, dtype=np.float64)),
+        features["ear_dist_ratio"],
+        features.get("head_tri_ratio", hs_r),
+        hs_r,
+        features.get("head_sil_ratio", np.ones(n, dtype=np.float64)),
+        features.get("nose_protrusion_ratio", np.ones(n, dtype=np.float64)),
+        features.get("bright_head_ratio", np.ones(n, dtype=np.float64)),
+        nh_r,
+        features["spine_bend_deg"] / 180.0,
+        features.get("head_missing_flag", np.zeros(n, dtype=np.float64)),
+        features.get("over_wall_frac", np.zeros(n, dtype=np.float64)),
+        features["wall_dist_bl"],
+        features["head_outward_cos"],
+        features["center_speed_bl"],
+        h_spd,
+        features["body_accel_bl"],
+        features.get("disp_02s_bl", np.zeros(n, dtype=np.float64)),
+        roll_bl,
+        roll_hs,
+        roll_std_hspd,
+        roll_min_nh,
+    ]
+    mat = np.column_stack(cols).astype(np.float32)
+    return np.nan_to_num(mat, nan=0.0, posinf=5.0, neginf=-5.0)
+
+
 def detect_hotpad_events(
     features: dict[str, np.ndarray],
     records: list[dict[str, Any]],
@@ -1771,13 +2313,16 @@ def detect_hotpad_events(
     frames_bgr: Optional[list[np.ndarray]] = None,
     sensitivity: float = 1.0,
     merge_gap_s: float = 0.65,
+    use_ml_classifier: bool = True,
+    behavior_model_path: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """
     Detects all behavioral anomalies inside [t0_sec, t_end_sec]:
       - REARING (against wall/tube or upright free-standing)
       - PAW_LICKING (stationary curled/hunched licking posture)
       - JUMP_FLINCH (sudden kinematic spike / flinch)
-    Returns chronological list of event dicts with relative and video timestamps.
+    When a trained ML classifier bundle is installed and use_ml_classifier=True, fuses ML
+    probabilities conservatively with biomechanical guards.
     """
     secs = features["secs"]
     n = len(secs)
@@ -1876,6 +2421,7 @@ def detect_hotpad_events(
         | (nprot_r <= (0.52 + 0.04 * (sens - 1.0)))
         | (hs_r <= (0.78 + 0.03 * (sens - 1.0)))
         | hidden_head_corroborated
+        | ((nh_r <= (0.54 + 0.04 * (sens - 1.0))) & (bend >= 45.0) & (spd <= 0.40) & (h_spd >= 0.20))
         | ((nh_r <= (0.48 + 0.04 * (sens - 1.0))) & (bl_r <= 0.76))
         | ((bend >= 60.0) & (bl_r <= 0.76))
     )
@@ -1886,6 +2432,7 @@ def detect_hotpad_events(
         np.clip((0.78 - hsil_r) / 0.40, 0.0, 1.0),
         np.clip((0.70 - nprot_r) / 0.45, 0.0, 1.0),
         np.where(hidden_head_corroborated, 0.65, 0.0),
+        np.where((nh_r <= 0.56) & (bend >= 42.0), 0.45 * np.clip((0.64 - nh_r) / 0.25, 0.0, 1.0) + 0.35 * np.clip((bend - 30.0) / 60.0, 0.0, 1.0), 0.0),
     ])
     lick_score_raw = np.clip(
         0.40 * head_hide_term
@@ -1900,6 +2447,30 @@ def detect_hotpad_events(
     sm_win = max(3, int(round(0.35 / max(1e-3, dt_est))) | 1)
     rear_score = _rolling_mean_1d(np.where(rear_raw, rear_score_raw, 0.0), win=sm_win)
     lick_score = _rolling_mean_1d(np.where(lick_raw, lick_score_raw, 0.0), win=sm_win)
+
+    # Optional ML classifier fusion trained on verified human behavior intervals
+    if use_ml_classifier:
+        clf_path = find_hotpad_behavior_model(behavior_model_path)
+        bundle = _get_behavior_clf(clf_path) if clf_path else None
+        if bundle is not None:
+            try:
+                x_mat = build_behavior_feature_matrix(features)
+                probs = bundle["model"].predict_proba(x_mat)
+                cls_list = list(bundle["classes"])
+                if EVENT_REARING in cls_list:
+                    p_rear = _rolling_mean_1d(probs[:, cls_list.index(EVENT_REARING)], win=sm_win)
+                    rear_guard = active & (~normal_4paw) & (spd <= 1.45)
+                    blended_r = 0.45 * rear_score + 0.55 * p_rear
+                    rear_score = np.where(rear_guard, np.maximum(rear_score, blended_r), rear_score)
+                    rear_raw = rear_raw | (rear_guard & (p_rear >= (0.56 - 0.06 * (sens - 1.0))))
+                if EVENT_PAW_LICKING in cls_list:
+                    p_lick = _rolling_mean_1d(probs[:, cls_list.index(EVENT_PAW_LICKING)], win=sm_win)
+                    lick_guard = active & (~normal_4paw) & (spd <= 0.65) & (over_wall < 0.12)
+                    blended_l = 0.45 * lick_score + 0.55 * p_lick
+                    lick_score = np.where(lick_guard, np.maximum(lick_score, blended_l), lick_score)
+                    lick_raw = lick_raw | (lick_guard & (p_lick >= (0.58 - 0.06 * (sens - 1.0))))
+            except Exception:
+                pass
 
     rear_thresh = max(0.45, 0.58 - 0.08 * (sens - 1.0))
     lick_thresh = max(0.35, 0.52 - 0.08 * (sens - 1.0))
@@ -1995,6 +2566,12 @@ def draw_topview_skeleton(
     for a, b in SKELETON_EDGES:
         if a in pts and b in pts:
             cv2.line(frame, pts[a], pts[b], (0, 235, 255), 2, cv2.LINE_AA)
+    if "left_shoulder" not in pts and "neck" in pts and "left_hip" in pts:
+        cv2.line(frame, pts["neck"], pts["left_hip"], (0, 235, 255), 2, cv2.LINE_AA)
+    if "right_shoulder" not in pts and "neck" in pts and "right_hip" in pts:
+        cv2.line(frame, pts["neck"], pts["right_hip"], (0, 235, 255), 2, cv2.LINE_AA)
+    if "mid_backend" not in pts and "mid_back" in pts and "tail_base" in pts:
+        cv2.line(frame, pts["mid_back"], pts["tail_base"], (0, 235, 255), 2, cv2.LINE_AA)
 
     for name, pt in pts.items():
         if name == "nose":
@@ -2082,8 +2659,12 @@ def analyze_hotpad_video(
     cutoff_sec: float = DEFAULT_CUTOFF_SEC,
     use_dlc: bool = True,
     dlc_model: str = DEFAULT_DLC_MODEL,
-    use_sam: bool = True,
+    use_sam: Optional[bool] = None,
     sam_model: str = DEFAULT_SAM_MODEL,
+    pose_backend: str = "auto",
+    yolo_pose_model: Optional[str] = None,
+    use_ml_classifier: bool = True,
+    behavior_model_path: Optional[str] = None,
     sensitivity: float = 1.0,
     stride: int = 1,
     uid: Optional[str] = None,
@@ -2095,7 +2676,7 @@ def analyze_hotpad_video(
     Full hotpad analysis pipeline for a single video:
       1. Compute empty-plate background & plate ROI + wall distance map
       2. Scan video for hand/glove & mouse presence -> t0 & t_end
-      3. Run DLC SuperAnimal-TopViewMouse pose on [t0-1s, t_end+0.5s] frames
+      3. Run custom Hotpad YOLO-Pose or SAM + DLC SuperAnimal-TopViewMouse pose on active frames
       4. Extract biomechanical posture features & detect all behavioral events
     """
     if status_cb:
@@ -2174,7 +2755,16 @@ def analyze_hotpad_video(
     if not valid_win_records:
         return None
 
-    if use_sam:
+    yolo_model_path = None
+    if use_dlc and pose_backend in ("auto", "yolo"):
+        yolo_model_path = find_hotpad_yolo_model(yolo_pose_model)
+        if pose_backend == "yolo" and yolo_model_path is None and log_cb:
+            log_cb("⚠️ [Hotpad YOLO-Pose] Saját modell (hotpad_pose_ai.pt) még nem található — visszalépés DLC/SAM módra.")
+
+    use_custom_yolo = bool(use_dlc and yolo_model_path is not None and pose_backend in ("auto", "yolo"))
+    effective_use_sam = (not use_custom_yolo) if use_sam is None else bool(use_sam)
+
+    if effective_use_sam:
         if status_cb:
             status_cb("Hotpad: SAM szegmentálás...")
         valid_win_records = refine_records_with_sam(
@@ -2195,7 +2785,27 @@ def analyze_hotpad_video(
     pose_engine = "OpenCV Fallback"
     kps = None
     bodyparts = list(HOTPAD_BODYPARTS)
-    if use_dlc:
+    if use_custom_yolo:
+        if status_cb:
+            status_cb("Hotpad: Saját YOLO-Pose...")
+        kps, bodyparts, pose_engine = run_yolo_hotpad_pose_on_frames(
+            win_frames,
+            bboxes=win_bboxes,
+            plate_bbox=plate_info["bbox"],
+            model_path=yolo_model_path,
+            log_cb=log_cb,
+        )
+        new_t0, new_t_end, trimmed = _refine_t0_tend_with_yolo(
+            valid_win_records, kps, t0_sec, t_end_sec, cutoff_sec=cutoff_sec
+        )
+        if trimmed:
+            t0_sec, t_end_sec = new_t0, new_t_end
+            presence["cutoff_reached"] = (t_end_sec - t0_sec) >= (float(cutoff_sec) - 0.15)
+            if log_cb:
+                log_cb(f"🎯 [Hotpad YOLO t0] Időablak pontosítva: t0={t0_sec:.2f}s -> t_end={t_end_sec:.2f}s")
+        if kps is not None:
+            kps = _refine_skeleton_anatomical_flow(kps, win_frames, valid_win_records)
+    elif use_dlc and pose_backend != "opencv":
         if status_cb:
             status_cb(f"Hotpad: DLC ({dlc_model})...")
         kps, bodyparts, pose_engine = run_dlc_topview_on_frames(
@@ -2222,6 +2832,8 @@ def analyze_hotpad_video(
         kps=kps,
         frames_bgr=win_frames,
         sensitivity=sensitivity,
+        use_ml_classifier=use_ml_classifier,
+        behavior_model_path=behavior_model_path,
     )
 
     # Capture t0 start snapshot
