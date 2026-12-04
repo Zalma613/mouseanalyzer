@@ -558,6 +558,7 @@ TRANSLATIONS = {
         "chk_hotpad_dlc": "Hotpad: DeepLabCut SuperAnimal-TopViewMouse pózbecslés",
         "chk_hotpad_audit": "Hotpad: Jelölt audit videó (.mp4) mentése",
         "lbl_hotpad_cutoff": "Hotpad cutoff (mp):",
+        "lbl_hotpad_latency": "Hotpad állat ideje:",
         "chk_yolo_fusion": "YOLO + anatómiai 9-pontos csontváz illesztés",
         "chk_lock_lr": "Bal -> Jobb anatómiai tengely rögzítése (100% orr/farok pontosság)",
         "chk_bidirectional": "Kétirányú és teljes mozgáskövetés (100% lefedettség)",
@@ -815,6 +816,7 @@ TRANSLATIONS = {
         "chk_hotpad_dlc": "Hotpad: DeepLabCut SuperAnimal-TopViewMouse pose",
         "chk_hotpad_audit": "Hotpad: Save annotated audit video (.mp4)",
         "lbl_hotpad_cutoff": "Hotpad cutoff (s):",
+        "lbl_hotpad_latency": "Hotpad animal time:",
         "chk_yolo_fusion": "YOLO + anatomical 9-point skeleton fitting",
         "chk_lock_lr": "Lock Left -> Right anatomical heading (prevents nose/tail flip)",
         "chk_bidirectional": "Bidirectional & continuous tracking (100% movement capture)",
@@ -4211,6 +4213,7 @@ class PerVideoIDTrackerApp:
         self.var_ladder_model_path = tk.StringVar(value="")
         self.var_hotpad_mode = tk.BooleanVar(value=False)
         self.var_hotpad_cutoff = tk.StringVar(value="30.0")
+        self.var_hotpad_latency_mode = tk.StringVar(value=self._HOTPAD_LATENCY_LABELS[0])
         self.var_hotpad_use_dlc = tk.BooleanVar(value=True)
         self.var_hotpad_audit_video = tk.BooleanVar(value=True)
         self.var_yolo_fusion = tk.BooleanVar(value=True)
@@ -5076,6 +5079,14 @@ class PerVideoIDTrackerApp:
         add_spin_item_grid(num_panel, 1, 1, "lbl_mindist", self.var_min_dist, 0, 200, 5, width=6)
         add_spin_item_grid(num_panel, 2, 0, "lbl_hotpad_cutoff", self.var_hotpad_cutoff, 5.0, 300.0, 5.0, width=6)
         add_spin_item_grid(num_panel, 2, 1, "lbl_gatecm", self.var_gate_cm, 5.0, 500.0, 1.0, width=6)
+
+        lat_box = tk.Frame(num_panel, bg=P["bg_panel"])
+        lat_box.grid(row=2, column=2, sticky="ew", padx=(0, 10), pady=4)
+        tk.Label(lat_box, text=self.tr("lbl_hotpad_latency"), bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")).pack(anchor="w")
+        ttk.Combobox(
+            lat_box, textvariable=self.var_hotpad_latency_mode,
+            values=list(self._HOTPAD_LATENCY_LABELS), width=18, state="readonly",
+        ).pack(anchor="w", pady=(2, 0))
 
         dec_box = tk.Frame(num_panel, bg=P["bg_panel"])
         dec_box.grid(row=1, column=2, sticky="ew", padx=(0, 10), pady=4)
@@ -6341,6 +6352,16 @@ class PerVideoIDTrackerApp:
             self.log(f"📁 Output dir: {self.output_base_dir}")
             self._try_autoload_last_profile()
 
+    # Display label -> hotpad_engine latency mode ("removal" | "reaction")
+    _HOTPAD_LATENCY_LABELS = ("Kivétel (asszisztens)", "Kivétel előtti reakció")
+
+    def _hotpad_latency_mode(self):
+        try:
+            lbl = str(self.var_hotpad_latency_mode.get())
+        except (AttributeError, tk.TclError):
+            return "removal"
+        return "reaction" if lbl == self._HOTPAD_LATENCY_LABELS[1] else "removal"
+
     def _safe_hotpad_cutoff(self):
         try:
             return max(5.0, float(self.var_hotpad_cutoff.get()))
@@ -6381,6 +6402,7 @@ class PerVideoIDTrackerApp:
             "moving_camera": self.var_moving_camera.get(),
             "hotpad_mode": self.var_hotpad_mode.get(),
             "hotpad_cutoff_sec": self._safe_hotpad_cutoff(),
+            "hotpad_latency_mode": self._hotpad_latency_mode(),
             "hotpad_use_dlc": self.var_hotpad_use_dlc.get(),
             "hotpad_audit_video": self.var_hotpad_audit_video.get(),
             "yolo_fusion": self.var_yolo_fusion.get(),
@@ -6421,6 +6443,10 @@ class PerVideoIDTrackerApp:
             self.var_stride.set(str(max(1, int(data["frame_stride"]))))
         if "hotpad_cutoff_sec" in data:
             self.var_hotpad_cutoff.set(f"{max(5.0, float(data['hotpad_cutoff_sec'])):.1f}")
+        if "hotpad_latency_mode" in data:
+            self.var_hotpad_latency_mode.set(
+                self._HOTPAD_LATENCY_LABELS[1 if data["hotpad_latency_mode"] == "reaction" else 0]
+            )
 
         for key, var in [
             ("auto_calib", self.var_auto_calib),
@@ -9129,6 +9155,7 @@ class PerVideoIDTrackerApp:
             "moving_camera": bool(self.var_moving_camera.get()) if getattr(self, "var_moving_camera", None) is not None else False,
             "hotpad_mode": bool(self.var_hotpad_mode.get()) if getattr(self, "var_hotpad_mode", None) is not None else False,
             "hotpad_cutoff_sec": self._safe_hotpad_cutoff(),
+            "hotpad_latency_mode": self._hotpad_latency_mode(),
             "hotpad_use_dlc": bool(self.var_hotpad_use_dlc.get()) if getattr(self, "var_hotpad_use_dlc", None) is not None else True,
             "hotpad_audit_video": bool(self.var_hotpad_audit_video.get()) if getattr(self, "var_hotpad_audit_video", None) is not None else True,
             "use_yolo_fusion": bool(self.var_yolo_fusion.get()),
@@ -9327,6 +9354,7 @@ class PerVideoIDTrackerApp:
                     cutoff_sec=hotpad_cutoff,
                     use_dlc=hotpad_use_dlc,
                     stride=frame_stride,
+                    latency_mode=str((getattr(self, "_run_flags", {}) or {}).get("hotpad_latency_mode", "removal")),
                     uid=uid,
                     log_cb=self.log,
                     status_cb=lambda st, u=uid: self.update_row_status(u, st),
@@ -10950,7 +10978,11 @@ class PerVideoIDTrackerApp:
 
         def refresh_t0_label():
             r_cur = active_subject_res()
-            var_t0_info.set(f"t0={r_cur['t0_sec']:.2f}s | {r_cur['measured_duration_s']:.2f}s")
+            sm_cur = r_cur.get("summary") or {}
+            at_txt = ""
+            if sm_cur.get("animal_time_s") is not None:
+                at_txt = f" | Állat ideje: {sm_cur['animal_time_s']:.2f}s ({sm_cur.get('animal_time_source', '')})"
+            var_t0_info.set(f"t0={r_cur['t0_sec']:.2f}s | {r_cur['measured_duration_s']:.2f}s{at_txt}")
 
         def rebuild_tree(select_iid=None):
             ev_tree.delete(*ev_tree.get_children())

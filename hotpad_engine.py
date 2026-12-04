@@ -19,7 +19,14 @@ from typing import Any, Callable, Optional
 import cv2
 import numpy as np
 
-DEFAULT_CUTOFF_SEC = 30.0
+DEFAULT_CUTOFF_SEC = 30.0  # max time the animal may stay on the plate
+
+# Reported "animal time" (latency): removal by the assistant, or the reaction just before it
+LATENCY_MODE_REMOVAL = "removal"
+LATENCY_MODE_REACTION = "reaction"
+LATENCY_MODES = (LATENCY_MODE_REMOVAL, LATENCY_MODE_REACTION)
+DEFAULT_LATENCY_MODE = LATENCY_MODE_REMOVAL
+DEFAULT_REACTION_WINDOW_S = 3.0  # a reaction counts as "pre-removal" within this many s of t_end
 DEFAULT_DLC_MODEL = "hrnet_w32"
 DEFAULT_SAM_MODEL = "sam2.1_t.pt"
 DEFAULT_HOTPAD_YOLO_MODEL = "hotpad_pose_ai.pt"
@@ -153,6 +160,81 @@ def decode_frame_jpg(buf: Optional[bytes]) -> Optional[np.ndarray]:
     return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
+class _JpegFrameList:
+    """
+    Memory-light read-only frame sequence: frames are kept as high-quality JPEG bytes and
+    decoded on access (small LRU cache). A 30 s 1080x1920 window is ~6 GB as raw BGR arrays
+    (the analysis process was OOM-killed); as JPEG it is ~150-250 MB.
+    Supports len(), int indexing (incl. negative), slicing (-> list of arrays) and iteration.
+    """
+
+    def __init__(self, quality: int = 95, cache_size: int = 6) -> None:
+        self._bufs: list[bytes] = []
+        self._quality = int(quality)
+        self._cache: dict[int, np.ndarray] = {}
+        self._order: list[int] = []
+        self._cache_size = max(1, int(cache_size))
+
+    def append(self, frame: np.ndarray) -> None:
+        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), self._quality])
+        self._bufs.append(buf.tobytes() if ok else b"")
+
+    def __len__(self) -> int:
+        return len(self._bufs)
+
+    def __bool__(self) -> bool:
+        return len(self._bufs) > 0
+
+    def _get(self, i: int) -> np.ndarray:
+        if i < 0:
+            i += len(self._bufs)
+        if i < 0 or i >= len(self._bufs):
+            raise IndexError(i)
+        hit = self._cache.get(i)
+        if hit is not None:
+            return hit
+        fr = cv2.imdecode(np.frombuffer(self._bufs[i], dtype=np.uint8), cv2.IMREAD_COLOR)
+        self._cache[i] = fr
+        self._order.append(i)
+        if len(self._order) > self._cache_size:
+            self._cache.pop(self._order.pop(0), None)
+        return fr
+
+    def __getitem__(self, idx: Any) -> Any:
+        if isinstance(idx, slice):
+            return [self._get(i) for i in range(*idx.indices(len(self._bufs)))]
+        return self._get(int(idx))
+
+    def __iter__(self):
+        for i in range(len(self._bufs)):
+            yield self._get(i)
+
+
+class _LazyGrayList:
+    """Grayscale view of a frame sequence, converted on demand with a small cache."""
+
+    def __init__(self, frames: Any, cache_size: int = 4) -> None:
+        self._frames = frames
+        self._cache: dict[int, np.ndarray] = {}
+        self._order: list[int] = []
+        self._cache_size = max(2, int(cache_size))
+
+    def __len__(self) -> int:
+        return len(self._frames)
+
+    def __getitem__(self, i: int) -> np.ndarray:
+        hit = self._cache.get(i)
+        if hit is not None:
+            return hit
+        f = self._frames[i]
+        g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) if f.ndim == 3 else f
+        self._cache[i] = g
+        self._order.append(i)
+        if len(self._order) > self._cache_size:
+            self._cache.pop(self._order.pop(0), None)
+        return g
+
+
 def save_image_unicode(path: str, img: np.ndarray, quality: int = 92) -> bool:
     """Saves an image safely even when the target path contains accented/non-ASCII characters."""
     if img is None:
@@ -238,7 +320,14 @@ def detect_hotpad_plate_roi(bg_bgr: np.ndarray) -> dict[str, Any]:
     r_ch = bg_bgr[:, :, 2].astype(np.int16)
     warm_tan = (r_ch - b_ch) > 18
 
-    raw_plate = ((sat < 68) & (~warm_tan) & (gray < 175)) | ((sat < 38) & (~warm_tan) & (gray < 235))
+    # Cool-tinted (blue-ish white balance) plates exceed S=68 although they are clearly not
+    # cardboard; anything noticeably blue-shifted (R <= B) and not blown-out counts as plate too.
+    cool_plate = ((r_ch - b_ch) <= 4) & (gray < 245)
+    raw_plate = (
+        ((sat < 68) & (~warm_tan) & (gray < 175))
+        | ((sat < 38) & (~warm_tan) & (gray < 235))
+        | cool_plate
+    )
     mask = raw_plate.astype(np.uint8) * 255
 
     k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
@@ -252,7 +341,24 @@ def detect_hotpad_plate_roi(bg_bgr: np.ndarray) -> dict[str, Any]:
     if cnts:
         best_c = max(cnts, key=cv2.contourArea)
         if cv2.contourArea(best_c) >= 0.08 * (h * w):
-            cv2.drawContours(plate_mask, [best_c], -1, 255, thickness=-1)
+            # The plate is a convex quadrilateral: take the convex hull so the central specular
+            # glare (which often leaks to the plate edge and leaves a deep "bay" in the raw
+            # contour) is counted as plate, then carve back only real warm cardboard (wall
+            # flaps / tube notches) that the hull bridged over.
+            hull = cv2.convexHull(best_c)
+            cv2.drawContours(plate_mask, [hull], -1, 255, thickness=-1)
+            tan_u8 = cv2.morphologyEx(
+                (warm_tan & (gray > 80)).astype(np.uint8) * 255,
+                cv2.MORPH_OPEN,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
+            )
+            carved = cv2.bitwise_and(plate_mask, cv2.bitwise_not(tan_u8))
+            c_cnts, _ = cv2.findContours(carved, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if c_cnts:
+                c_best = max(c_cnts, key=cv2.contourArea)
+                if cv2.contourArea(c_best) >= 0.6 * cv2.contourArea(hull):
+                    plate_mask.fill(0)
+                    cv2.drawContours(plate_mask, [c_best], -1, 255, thickness=-1)
         else:
             cnts = []
 
@@ -394,7 +500,12 @@ def _extract_mask_geometry(
             core_only = np.zeros((h, w), dtype=np.uint8)
             cv2.drawContours(core_only, [t_best], -1, 255, thickness=-1)
             dil_sz = max(21, int(round(0.45 * torso_major)) | 1)
-            near_torso = cv2.dilate(core_only, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_sz, dil_sz)))
+            # Equivalent to a dil_sz elliptical dilation, but O(N) via the distance transform:
+            # a huge elliptical kernel (large blobs during exposure ramps / hand entry) made
+            # cv2.dilate take seconds per frame.
+            near_torso = (
+                cv2.distanceTransform(cv2.bitwise_not(core_only), cv2.DIST_L2, 3) <= (0.5 * dil_sz)
+            ).astype(np.uint8) * 255
             head_body_mask = cv2.bitwise_and(c_mask, near_torso)
             hb_ys, hb_xs = np.where(head_body_mask > 0)
             if hb_xs.size > 0:
@@ -544,9 +655,13 @@ def _detect_hand_and_mouse(
     k13 = max(5, int(round(13 * ws)) | 1) if ws < 0.99 else 13
     k31 = max(7, int(round(31 * ws)) | 1) if ws < 0.99 else 31
 
+    # Nitrile glove is strongly saturated blue (S ~110-180, B-R ~ 80-120). The glossy black fur
+    # under the bluish specular glare also turns blue-ish (S ~ 55-70, B-R ~ 40), so the old
+    # S>=60 / B-R>=24 limits carved the mouse's back out of the silhouette and raised
+    # spurious single-frame "hand" flags that cut the trial short.
     blue_glove = (max_diff > 24) & (
-        ((hsv[:, :, 0] >= 88) & (hsv[:, :, 0] <= 134) & (hsv[:, :, 1] >= 60) & (hsv[:, :, 2] >= 75))
-        | ((b_ch - r_ch >= 24) & (b_ch > g_ch) & (gray >= 85))
+        ((hsv[:, :, 0] >= 88) & (hsv[:, :, 0] <= 134) & (hsv[:, :, 1] >= 92) & (hsv[:, :, 2] >= 75))
+        | ((b_ch - r_ch >= 64) & (b_ch > g_ch) & (gray >= 85))
     )
     blue_u8 = cv2.morphologyEx(blue_glove.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((k3, k3), np.uint8))
     blue_clean = blue_u8 > 0
@@ -742,12 +857,18 @@ def scan_video_presence(
     step_dt = stride / fps
     duration_s = records[-1]["sec"] + step_dt
 
+    # Plausibility uses the tail-stripped torso area: a long tail stretched to the frame edge
+    # right after release doubled the raw silhouette area and delayed t0 by ~1 s (27.mov).
+    def _core_area(rec: dict[str, Any]) -> float:
+        ta = float(rec.get("torso_area") or 0.0)
+        return ta if ta > 0.0 else float(rec.get("area") or 0.0)
+
     all_mouse_areas = [
-        r["area"] for r in records
+        _core_area(r) for r in records
         if r["mouse_present"] and (not r["hand_present"]) and (not r["camera_moved"])
     ]
     hand_free_areas = [
-        r["area"] for r in records
+        _core_area(r) for r in records
         if r["mouse_present"] and (not r["hand_present"]) and (not r["camera_moved"]) and (not r["border_entry"])
     ]
     ref_all = float(np.percentile(all_mouse_areas, 75)) if all_mouse_areas else 0.0
@@ -758,32 +879,71 @@ def scan_video_presence(
     )
     ref_area = max(ref_inner, 0.85 * ref_all)
     if ref_area <= 0.0:
-        fallback_areas = [r["area"] for r in records if r["mouse_present"]]
+        fallback_areas = [_core_area(r) for r in records if r["mouse_present"]]
         ref_area = float(np.median(fallback_areas)) if fallback_areas else 0.0
 
     n_rec = len(records)
+
+    # Debounced hand flag: a real experimenter hand (placement / pickup) is visible for well
+    # over 0.2 s, whereas isolated 1-3 frame "hand" hits are glare/fur false positives. A single
+    # spurious frame used to terminate the trial early (e.g. 28.mov: t_end 15.1 s instead of 23.2 s).
+    hand_raw = np.array([bool(r["hand_present"]) for r in records], dtype=bool)
+    cam_raw = np.array([bool(r["camera_moved"]) for r in records], dtype=bool)
+    min_hand_steps = max(1, int(round(0.20 / step_dt)))
+    hand_db = np.zeros(n_rec, dtype=bool)
+    k = 0
+    while k < n_rec:
+        if hand_raw[k] or cam_raw[k]:
+            m = k
+            while m < n_rec and (hand_raw[m] or cam_raw[m]):
+                m += 1
+            if (m - k) >= min_hand_steps or np.any(cam_raw[k:m]):
+                hand_db[k:m] = True
+            k = m
+        else:
+            k += 1
+
     clean = np.zeros(n_rec, dtype=bool)
     for i, r in enumerate(records):
         # Exclude drop-in hand+mouse shadows/blobs (>1.85x ref_area) while keeping
         # mid-trial tube climbing (border_entry) inside the active trial.
         clean[i] = (
             r["mouse_present"]
-            and (not r["hand_present"])
+            and (not hand_db[i])
             and (not r["camera_moved"])
-            and (0.35 * ref_area <= r["area"] <= 1.85 * ref_area)
+            and (0.35 * ref_area <= _core_area(r) <= 1.85 * ref_area)
         )
 
-    # Bridge brief internal mid-trial blips (<= 0.45s) where mouse stays visible without hand/camera shift
+    # Bridge brief internal mid-trial blips (<= 0.45s) where the mouse silhouette is lost
+    # without a (debounced) hand or camera shift.
     max_bridge = max(1, int(round(0.45 / step_dt)))
     i = 0
     while i < n_rec:
         if not clean[i]:
             j = i
             while j < n_rec and (not clean[j]) and (j - i) <= max_bridge:
-                if records[j]["hand_present"] or records[j]["camera_moved"] or (not records[j]["mouse_present"]):
+                if hand_db[j] or records[j]["camera_moved"]:
                     break
                 j += 1
             if i > 0 and j < n_rec and clean[i - 1] and clean[j] and (j - i) <= max_bridge:
+                clean[i:j] = True
+            i = max(i + 1, j)
+        else:
+            i += 1
+
+    # Bridge longer mid-trial stretches where the mouse stays visible and no hand/camera event
+    # happens but its silhouette area is out of the nominal band (rearing against the wall,
+    # tail fully extended, stretched posture under the glare). The animal is still on the plate.
+    i = 0
+    while i < n_rec:
+        if not clean[i]:
+            j = i
+            ok_gap = True
+            while j < n_rec and not clean[j]:
+                if hand_db[j] or records[j]["camera_moved"] or (not records[j]["mouse_present"]):
+                    ok_gap = False
+                j += 1
+            if ok_gap and i > 0 and j < n_rec and clean[i - 1] and clean[j]:
                 clean[i:j] = True
             i = max(i + 1, j)
         else:
@@ -806,18 +966,18 @@ def scan_video_presence(
     if segments:
         def _seg_score(ab: tuple[int, int]) -> float:
             a, b = ab
-            med_ar = float(np.median([records[k]["area"] for k in range(a, b + 1)]))
+            med_ar = float(np.median([_core_area(records[k]) for k in range(a, b + 1)]))
             return float(b - a + 1) * math.sqrt(max(1.0, med_ar))
 
         substantial = [
             ab for ab in segments
-            if float(np.median([records[k]["area"] for k in range(ab[0], ab[1] + 1)])) >= 0.35 * ref_area
+            if float(np.median([_core_area(records[k]) for k in range(ab[0], ab[1] + 1)])) >= 0.35 * ref_area
         ]
         best_seg = max(substantial or segments, key=_seg_score)
         t0_rec_i, end_rec_i = best_seg
     else:
         first_m = next(
-            (k for k, r in enumerate(records) if r["mouse_present"] and not r["hand_present"] and r["area"] >= 0.35 * ref_area),
+            (k for k, r in enumerate(records) if r["mouse_present"] and not r["hand_present"] and _core_area(r) >= 0.35 * ref_area),
             next((k for k, r in enumerate(records) if r["mouse_present"] and not r["hand_present"]), 0),
         )
         t0_rec_i, end_rec_i = first_m, n_rec - 1
@@ -827,13 +987,26 @@ def scan_video_presence(
     max_trim_steps = max(1, int(round(0.45 * (end_rec_i - t0_rec_i))))
     trim_end = min(end_rec_i - 1, t0_rec_i + max_trim_steps)
     init_win_end = min(trim_end, t0_rec_i + max(1, int(round(1.50 / step_dt))))
+    # Only border hits that look like a real drop-in (hand nearby or an oversized hand+mouse
+    # blob) delay t0; a tail tip brushing the frame edge after release must not (27.mov: +0.9 s).
+    near_hand_steps = max(1, int(round(0.35 / step_dt)))
+
+    def _dropin_border(k_i: int) -> bool:
+        if not records[k_i]["border_entry"]:
+            return False
+        if _core_area(records[k_i]) > 1.30 * ref_area:
+            return True
+        lo_h = max(0, k_i - near_hand_steps)
+        hi_h = min(n_rec, k_i + near_hand_steps + 1)
+        return bool(np.any(hand_db[lo_h:hi_h]))
+
     last_init_border = -1
     for k in range(t0_rec_i, init_win_end + 1):
-        if records[k]["border_entry"]:
+        if _dropin_border(k):
             last_init_border = k
     if last_init_border >= t0_rec_i and last_init_border + 1 <= trim_end:
         t0_rec_i = last_init_border + 1
-    while t0_rec_i < trim_end and records[t0_rec_i]["border_entry"] and (float(records[t0_rec_i]["sec"]) - seg_start_sec) <= 3.5:
+    while t0_rec_i < trim_end and _dropin_border(t0_rec_i) and (float(records[t0_rec_i]["sec"]) - seg_start_sec) <= 3.5:
         t0_rec_i += 1
 
     # Nudge past immediate drop-in / hand-release transient if preceded by hand/border entry
@@ -1325,7 +1498,7 @@ def _refine_skeleton_anatomical_flow(
 
     # 2. Bidirectional Lucas-Kanade optical flow gap repair
     if frames_bgr and len(frames_bgr) == n and n >= 3:
-        grays = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) if f.ndim == 3 else f for f in frames_bgr]
+        grays = _LazyGrayList(frames_bgr)
         for bp_i in core_indices:
             valid = (out[:, bp_i, 2] >= 0.25) & (out[:, bp_i, 0] >= 0) & (out[:, bp_i, 1] >= 0)
             i = 0
@@ -1618,28 +1791,30 @@ def run_yolo_hotpad_pose_on_frames(
 
     n = len(frames_bgr)
     use_crops = bboxes is not None and len(bboxes) == n
-    infer_imgs: list[np.ndarray] = []
-    origins: list[tuple[int, int]] = []
-    if use_crops:
-        for fr, bb in zip(frames_bgr, bboxes, strict=False):
-            crop, org = compute_hotpad_pose_crop(fr, bb, pad_scale=2.2, min_side=240)
-            infer_imgs.append(crop)
-            origins.append(org)
-    else:
-        infer_imgs = frames_bgr
-        origins = [(0, 0)] * n
+
+    def _batch_inputs(start: int, stop: int) -> tuple[list[np.ndarray], list[tuple[int, int]]]:
+        # Crops are built per batch: materialising all crops up front (up to ~900 px squares
+        # for every window frame) needed several GB of RAM on 30 s trials.
+        if not use_crops:
+            return list(frames_bgr[start:stop]), [(0, 0)] * (stop - start)
+        imgs, orgs = [], []
+        for k in range(start, stop):
+            crop, org = compute_hotpad_pose_crop(frames_bgr[k], bboxes[k], pad_scale=2.2, min_side=240)
+            imgs.append(crop)
+            orgs.append(org)
+        return imgs, orgs
 
     kps8 = np.zeros((n, len(HOTPAD_YOLO_KEYPOINTS), 3), dtype=np.float32)
     bsize = max(1, int(batch_size))
     try:
         for start in range(0, n, bsize):
-            batch_frames = infer_imgs[start : start + bsize]
+            batch_frames, origins = _batch_inputs(start, min(n, start + bsize))
             results = model.predict(batch_frames, imgsz=imgsz, conf=0.10, verbose=False, device=dev)
             for off, res in enumerate(results):
                 row = _extract_best_yolo_row(res)
                 if row is None:
                     continue
-                ox, oy = origins[start + off]
+                ox, oy = origins[off]
                 if ox or oy:
                     vis = row[:, 2] > 0.0
                     row[vis, 0] += float(ox)
@@ -1650,20 +1825,20 @@ def run_yolo_hotpad_pose_on_frames(
         if use_crops and plate_bbox is not None:
             missed_idxs = [i for i in range(n) if float(np.max(kps8[i, :, 2])) < 0.25]
             if missed_idxs:
-                fb_imgs: list[np.ndarray] = []
-                fb_orgs: list[tuple[int, int]] = []
-                for i in missed_idxs:
-                    c_fb, org_fb = compute_hotpad_pose_crop(frames_bgr[i], plate_bbox, pad_scale=1.15, min_side=320)
-                    fb_imgs.append(c_fb)
-                    fb_orgs.append(org_fb)
                 for start in range(0, len(missed_idxs), bsize):
-                    res_fb = model.predict(fb_imgs[start : start + bsize], imgsz=imgsz, conf=0.15, verbose=False, device=dev)
+                    fb_imgs: list[np.ndarray] = []
+                    fb_orgs: list[tuple[int, int]] = []
+                    for i in missed_idxs[start : start + bsize]:
+                        c_fb, org_fb = compute_hotpad_pose_crop(frames_bgr[i], plate_bbox, pad_scale=1.15, min_side=320)
+                        fb_imgs.append(c_fb)
+                        fb_orgs.append(org_fb)
+                    res_fb = model.predict(fb_imgs, imgsz=imgsz, conf=0.15, verbose=False, device=dev)
                     for off, res in enumerate(res_fb):
                         row = _extract_best_yolo_row(res)
                         if row is None or float(np.max(row[:, 2])) < 0.25:
                             continue
                         orig_i = missed_idxs[start + off]
-                        ox, oy = fb_orgs[start + off]
+                        ox, oy = fb_orgs[off]
                         if ox or oy:
                             vis = row[:, 2] > 0.0
                             row[vis, 0] += float(ox)
@@ -1688,6 +1863,7 @@ def _refine_t0_tend_with_yolo(
     t0_sec: float,
     t_end_sec: float,
     cutoff_sec: float,
+    cutoff_reached: bool = False,
 ) -> tuple[float, float, bool]:
     """
     Confirms [t0_sec, t_end_sec] against actual YOLO mouse detections so an empty-plate
@@ -1696,7 +1872,7 @@ def _refine_t0_tend_with_yolo(
     if kps is None or len(win_records) < 4 or len(kps) != len(win_records):
         return t0_sec, t_end_sec, False
     secs = np.array([float(r["sec"]) for r in win_records], dtype=np.float64)
-    in_win = (secs >= t0_sec - 0.1) & (secs <= t_end_sec + 0.1)
+    in_win = (secs >= t0_sec - 0.1) & (secs <= t_end_sec + (2.0 if cutoff_reached else 0.1))
     if int(np.count_nonzero(in_win)) < 4:
         return t0_sec, t_end_sec, False
 
@@ -1735,7 +1911,12 @@ def _refine_t0_tend_with_yolo(
 
     a, b = max(runs, key=lambda ab: ab[1] - ab[0] + 1)
     new_t0 = float(secs[a]) if (float(secs[a]) - t0_sec) >= 0.80 else t0_sec
-    new_t_end = float(secs[b]) if (t_end_sec - float(secs[b])) >= 0.80 else t_end_sec
+    run_end = float(secs[b]) + dt_est
+    new_t_end = run_end if (t_end_sec - run_end) >= 0.80 else t_end_sec
+    if cutoff_reached and new_t0 > t0_sec and new_t_end >= t_end_sec - 0.05:
+        # t0 moved later while the trial ran to the cutoff: keep the full cutoff window instead
+        # of silently shortening it, as far as the mouse stays detected in the analysed window.
+        new_t_end = max(new_t_end, min(new_t0 + float(cutoff_sec), run_end))
     new_t_end = min(new_t_end, new_t0 + float(cutoff_sec))
     if new_t_end <= new_t0 + 1.0:
         return t0_sec, t_end_sec, False
@@ -2474,7 +2655,11 @@ def detect_hotpad_events(
         & (spd <= 0.90)
     )
     rear_free = rear_free | rear_vertical
-    rear_raw = active & (~normal_4paw) & (rear_wall | rear_free)
+    # Climbing / rearing onto the wall or the cardboard tubes: seen from above the body stays
+    # elongated (it stretches up the tube), so the foreshortening cues above miss it; a large,
+    # sustained share of the torso lying beyond the plate edge is the reliable cue.
+    rear_climb = (over_wall >= (0.18 - 0.03 * (sens - 1.0))) & (spd <= 1.20)
+    rear_raw = active & (~normal_4paw) & (rear_wall | rear_free | rear_climb)
 
     head_enlarge = np.maximum(hs_r, ed_r)
     rear_score_raw = np.clip(
@@ -2497,6 +2682,8 @@ def detect_hotpad_events(
         0.0,
     )
     rear_score_raw = np.maximum(rear_score_raw, rear_vert_score)
+    rear_climb_score = np.where(rear_climb, np.clip(0.60 + 0.40 * (over_wall - 0.18) / 0.20, 0.0, 1.0), 0.0)
+    rear_score_raw = np.maximum(rear_score_raw, rear_climb_score)
 
     # 2. PAW_LICKING: stationary + compact/rounded + head shrinks / tucks under / disappears
     stationary = spd <= (0.68 + 0.14 * (sens - 1.0))
@@ -2722,6 +2909,11 @@ def recompute_hotpad_timings(res: dict[str, Any], new_t0_sec: Optional[float] = 
     first_rear = next((e for e in valid_events if e["type_code"] == EVENT_REARING), None)
     first_lick = next((e for e in valid_events if e["type_code"] == EVENT_PAW_LICKING), None)
     first_jump = next((e for e in valid_events if e["type_code"] == EVENT_JUMP_FLINCH), None)
+    # Hot-plate latency endpoint is a nociceptive response (paw licking / jump-flinch);
+    # rearing is exploratory and must not end the latency.
+    first_noci = next(
+        (e for e in valid_events if e["type_code"] in (EVENT_PAW_LICKING, EVENT_JUMP_FLINCH)), None
+    )
 
     res["summary"] = {
         "first_anomaly_rel_s": first_any["start_rel_s"] if first_any else None,
@@ -2730,11 +2922,42 @@ def recompute_hotpad_timings(res: dict[str, Any], new_t0_sec: Optional[float] = 
         "first_rearing_rel_s": first_rear["start_rel_s"] if first_rear else None,
         "first_paw_licking_rel_s": first_lick["start_rel_s"] if first_lick else None,
         "first_jump_flinch_rel_s": first_jump["start_rel_s"] if first_jump else None,
+        "first_nociceptive_rel_s": first_noci["start_rel_s"] if first_noci else None,
+        "first_nociceptive_type": first_noci["type_label_hu"] if first_noci else "Nincs",
         "total_events": len(valid_events),
         "rearing_count": sum(1 for e in valid_events if e["type_code"] == EVENT_REARING),
         "paw_licking_count": sum(1 for e in valid_events if e["type_code"] == EVENT_PAW_LICKING),
         "jump_flinch_count": sum(1 for e in valid_events if e["type_code"] == EVENT_JUMP_FLINCH),
     }
+
+    # "Animal time" (the reported latency). The assistant takes the animal out right after it
+    # shows a heat reaction, so the default is the removal time (t_end - t0); alternatively the
+    # reaction that immediately precedes the removal can be used. Cutoff -> cutoff_sec.
+    cutoff = float(res.get("cutoff_sec", DEFAULT_CUTOFF_SEC))
+    win = float(res.get("reaction_window_s", DEFAULT_REACTION_WINDOW_S))
+    mode = str(res.get("latency_mode") or DEFAULT_LATENCY_MODE)
+    if mode not in LATENCY_MODES:
+        mode = DEFAULT_LATENCY_MODE
+    removal_lat = min(cutoff, max(0.0, t_end - t0))
+    pre_removal = [
+        e for e in valid_events
+        if (t_end - win - 0.05) <= float(e["start_video_s"]) <= (t_end + 0.05)
+    ]
+    last_react = max(pre_removal, key=lambda e: float(e["start_video_s"])) if pre_removal else None
+    if res.get("cutoff_reached"):
+        animal_time, source = cutoff, "Cutoff"
+    elif mode == LATENCY_MODE_REACTION and last_react is not None:
+        animal_time, source = float(last_react["start_rel_s"]), f"Reakció ({last_react['type_label_hu']})"
+    else:
+        animal_time, source = removal_lat, "Kivétel"
+    res["latency_mode"] = mode
+    res["summary"].update({
+        "removal_latency_s": removal_lat,
+        "pre_removal_reaction_rel_s": float(last_react["start_rel_s"]) if last_react else None,
+        "pre_removal_reaction_type": last_react["type_label_hu"] if last_react else "Nincs",
+        "animal_time_s": animal_time,
+        "animal_time_source": source,
+    })
     return res
 
 
@@ -2753,6 +2976,8 @@ def analyze_hotpad_video(
     behavior_model_path: Optional[str] = None,
     sensitivity: float = 1.0,
     stride: int = 1,
+    latency_mode: str = DEFAULT_LATENCY_MODE,
+    reaction_window_s: float = DEFAULT_REACTION_WINDOW_S,
     uid: Optional[str] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     status_cb: Optional[Callable[[str], None]] = None,
@@ -2797,19 +3022,20 @@ def analyze_hotpad_video(
 
         # Select window [t0 - 1.0s, t_end + 0.5s] for DLC inference & event snapshots
         win_start = max(0.0, t0_sec - 1.0)
-        win_end = min(presence["duration_s"], t_end_sec + 0.5)
+        # +2 s tail lets the YOLO t0 refinement keep a full cutoff window if t0 moves later
+        win_end = min(presence["duration_s"], t_end_sec + (2.0 if presence["cutoff_reached"] else 0.5))
         win_indices = [i for i, r in enumerate(records) if win_start <= r["sec"] <= win_end]
         if not win_indices:
             win_indices = list(range(len(records)))
 
         win_records = [records[i] for i in win_indices]
-        win_frames: list[np.ndarray] = []
+        win_frames = _JpegFrameList()
         win_bboxes: list[tuple[int, int, int, int]] = []
         px, py, pw, ph = plate_info["bbox"]
         default_box = (px + pw // 4, py + ph // 4, max(40, pw // 2), max(40, ph // 2))
 
         wanted_fidxs = {r["frame_idx"] for r in win_records}
-        frame_map: dict[int, np.ndarray] = {}
+        win_frames_by_idx: dict[int, int] = {}
         if wanted_fidxs:
             lo_f = min(wanted_fidxs)
             hi_f = max(wanted_fidxs)
@@ -2820,17 +3046,17 @@ def analyze_hotpad_video(
                 if not ok or fr is None:
                     break
                 if cur_f in wanted_fidxs:
-                    frame_map[cur_f] = fr
+                    # store compressed right away; never hold the whole window as raw arrays
+                    win_frames_by_idx[cur_f] = len(win_frames)
+                    win_frames.append(fr)
                 cur_f += 1
 
         last_box = default_box
         valid_win_records = []
         for r in win_records:
-            fr = frame_map.get(r["frame_idx"])
-            if fr is None:
+            if r["frame_idx"] not in win_frames_by_idx:
                 continue
             valid_win_records.append(r)
-            win_frames.append(fr)
             box = r.get("dlc_bbox") or r.get("bbox")
             box = box if box is not None else last_box
             last_box = box
@@ -2882,7 +3108,8 @@ def analyze_hotpad_video(
             log_cb=log_cb,
         )
         new_t0, new_t_end, trimmed = _refine_t0_tend_with_yolo(
-            valid_win_records, kps, t0_sec, t_end_sec, cutoff_sec=cutoff_sec
+            valid_win_records, kps, t0_sec, t_end_sec, cutoff_sec=cutoff_sec,
+            cutoff_reached=bool(presence["cutoff_reached"]),
         )
         if trimmed:
             t0_sec, t_end_sec = new_t0, new_t_end
@@ -2942,6 +3169,8 @@ def analyze_hotpad_video(
         "stride": stride,
         "duration_s": presence["duration_s"],
         "cutoff_sec": float(cutoff_sec),
+        "latency_mode": latency_mode,
+        "reaction_window_s": float(reaction_window_s),
         "t0_sec": t0_sec,
         "t_end_sec": t_end_sec,
         "removal_sec": removal_sec,
@@ -2974,7 +3203,8 @@ def analyze_hotpad_video(
         log_cb(
             f"🔥 [Hotpad] #{animal_id} ({res['video_name']}): t0={t0_sec:.2f}s, "
             f"t_end={t_end_sec:.2f}s, mért={res['measured_duration_s']:.2f}s | "
-            f"Első anomália: {fa} | Összes esemény: {sm['total_events']}"
+            f"Első anomália: {fa} | Összes esemény: {sm['total_events']} | "
+            f"Állat ideje: {sm['animal_time_s']:.2f}s ({sm['animal_time_source']})"
         )
     return res
 
@@ -3223,6 +3453,9 @@ def export_hotpad_results(
         "Elso_Agaskodas_Rel_mp", "Elso_Labnyalogatas_Rel_mp", "Elso_Ugras_Rangas_Rel_mp",
         "Osszes_Esemeny_Db", "Agaskodas_Db", "Labnyalogatas_Db", "Ugras_Rangas_Db",
         "Esemenyek_Idopontjai_Rel_mp", "Pose_Motor",
+        "Elso_Nociceptiv_Rel_mp", "Elso_Nociceptiv_Tipus",
+        "Allat_Ideje_mp", "Allat_Ideje_Forras", "Kivetel_Latencia_mp",
+        "Kivetel_Elotti_Reakcio_Rel_mp", "Kivetel_Elotti_Reakcio_Tipus",
     ]
     events_headers = [
         "Egyed_ID", "Video_Fajl", "Esemeny_Sorszam", "Tipus", "Tipus_Kod",
@@ -3326,6 +3559,13 @@ def export_hotpad_results(
             sm["jump_flinch_count"],
             _sanitize_csv_cell(ev_list_str),
             _sanitize_csv_cell(str(res.get("pose_engine", ""))),
+            fmt_opt(sm.get("first_nociceptive_rel_s")),
+            _sanitize_csv_cell(str(sm.get("first_nociceptive_type", "Nincs"))),
+            fmt_opt(sm.get("animal_time_s")),
+            _sanitize_csv_cell(str(sm.get("animal_time_source", ""))),
+            fmt_opt(sm.get("removal_latency_s")),
+            fmt_opt(sm.get("pre_removal_reaction_rel_s")),
+            _sanitize_csv_cell(str(sm.get("pre_removal_reaction_type", "Nincs"))),
         ]
         summary_rows.append(s_row)
 

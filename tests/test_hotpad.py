@@ -1030,6 +1030,107 @@ class TestHotpadEngine(unittest.TestCase):
         self.assertEqual(tag_flip, "anat_flip")
         self.assertGreater(sc_flip, sc_good + 1.0)
 
+    def test_plate_roi_hull_fills_edge_leaking_glare_bay_and_cool_tint(self):
+        # Real 0. nap recordings: blue-white glare leaks to the plate edge, so the raw dark
+        # contour has a deep bay; the plate mask must still cover the glare (convex hull).
+        bg = np.full((640, 360, 3), (145, 195, 225), dtype=np.uint8)
+        cv2.rectangle(bg, (55, 20), (305, 610), (70, 52, 40), -1)  # cool-tinted dark plate (B>R)
+        cv2.ellipse(bg, (230, 300), (90, 70), 0, 0, 360, (255, 238, 222), -1)  # bluish glare
+        cv2.rectangle(bg, (290, 270), (305, 330), (255, 238, 222), -1)  # glare touching edge
+        info = hpe.detect_hotpad_plate_roi(bg)
+        self.assertEqual(int(info["plate_mask"][300, 230]), 255)
+        self.assertEqual(int(info["plate_mask"][300, 298]), 255)
+        self.assertEqual(int(info["plate_mask"][320, 15]), 0)
+        self.assertEqual(int(info["plate_mask"][320, 340]), 0)
+
+    def test_glossy_fur_under_bluish_glare_is_not_a_glove(self):
+        bg = _make_synthetic_bg()
+        pi = hpe.detect_hotpad_plate_roi(bg)
+        fr = bg.copy()
+        # Mouse body whose back reflects the bluish glare (HSV ~ (104, 62, 175))
+        cv2.ellipse(fr, (180, 400), (40, 17), 90, 0, 360, (175, 152, 132), -1)
+        det = hpe._detect_hand_and_mouse(fr, bg, pi)
+        self.assertFalse(det["hand_present"])
+        self.assertTrue(det["mouse_present"])
+        # A real saturated nitrile glove is still detected
+        fr2 = fr.copy()
+        cv2.circle(fr2, (190, 270), 75, (210, 130, 40), -1)
+        self.assertTrue(hpe._detect_hand_and_mouse(fr2, bg, pi)["hand_present"])
+
+    def test_presence_scan_ignores_single_frame_hand_flicker_and_area_outliers(self):
+        bg = _make_synthetic_bg()
+        pi = hpe.detect_hotpad_plate_roi(bg)
+        fps = 20.0
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = os.path.join(tmp, "flicker.mp4")
+            wr = cv2.VideoWriter(vid, cv2.VideoWriter_fourcc(*"mp4v"), fps, (360, 640))
+            for i in range(int(12 * fps)):
+                t = i / fps
+                fr = bg.copy()
+                if 1.0 <= t < 10.0:
+                    _draw_synthetic_mouse(fr, 180, 300)
+                if abs(t - 4.0) < 0.5 / fps:
+                    cv2.circle(fr, (100, 500), 40, (210, 130, 40), -1)  # 1-frame glove false hit
+                if 5.0 <= t < 6.5:
+                    # Stretched / wall-rearing posture: area far above the nominal band
+                    _draw_synthetic_mouse(fr, 180, 300, length=150, width=60)
+                if t >= 10.0:
+                    cv2.circle(fr, (190, 300), 75, (210, 130, 40), -1)  # real pickup
+                    _draw_synthetic_mouse(fr, 180, 300)
+                wr.write(fr)
+            wr.release()
+            cap = cv2.VideoCapture(vid)
+            pres = hpe.scan_video_presence(cap, bg, pi, cutoff_sec=30.0)
+            cap.release()
+            self.assertLessEqual(pres["t0_sec"], 1.5)
+            self.assertGreaterEqual(pres["t_end_sec"], 9.7)
+            self.assertLessEqual(pres["t_end_sec"], 10.3)
+
+    def test_yolo_refine_keeps_full_cutoff_window_when_t0_moves_later(self):
+        fps = 10.0
+        secs = np.arange(0.0, 26.0, 1.0 / fps)
+        recs = [{"sec": float(s)} for s in secs]
+        kps = np.zeros((len(secs), len(hpe.HOTPAD_BODYPARTS), 3), dtype=np.float32)
+        kps[secs >= 3.0, :, 2] = 0.9  # YOLO sees the mouse only from 3.0 s
+        t0, t_end, changed = hpe._refine_t0_tend_with_yolo(recs, kps, 1.5, 21.5, cutoff_sec=20.0, cutoff_reached=True)
+        self.assertTrue(changed)
+        self.assertAlmostEqual(t0, 3.0, delta=0.11)
+        self.assertAlmostEqual(t_end - t0, 20.0, delta=0.15)
+
+    def test_summary_first_nociceptive_ignores_rearing(self):
+        def ev(code, st):
+            return {"type_code": code, "start_video_s": st, "end_video_s": st + 1.0, "peak_video_s": st + 0.5, "valid": True}
+        res = {
+            "t0_sec": 2.0, "t_end_sec": 20.0, "duration_s": 25.0, "cutoff_sec": 20.0, "cutoff_reached": False,
+            "events": [ev(hpe.EVENT_REARING, 4.0), ev(hpe.EVENT_PAW_LICKING, 9.0), ev(hpe.EVENT_JUMP_FLINCH, 12.0)],
+        }
+        sm = hpe.recompute_hotpad_timings(res)["summary"]
+        self.assertAlmostEqual(sm["first_anomaly_rel_s"], 2.0)
+        self.assertAlmostEqual(sm["first_nociceptive_rel_s"], 7.0)
+        self.assertEqual(sm["first_nociceptive_type"], hpe.EVENT_LABELS_HU[hpe.EVENT_PAW_LICKING])
+
+    def test_animal_time_removal_vs_pre_removal_reaction_and_cutoff(self):
+        def ev(code, st):
+            return {"type_code": code, "start_video_s": st, "end_video_s": st + 0.8, "peak_video_s": st + 0.4, "valid": True}
+        base = {
+            "t0_sec": 2.0, "t_end_sec": 16.5, "duration_s": 25.0, "cutoff_sec": 30.0, "cutoff_reached": False,
+            "events": [ev(hpe.EVENT_REARING, 5.0), ev(hpe.EVENT_PAW_LICKING, 15.2)],
+        }
+        sm = hpe.recompute_hotpad_timings(dict(base))["summary"]
+        self.assertAlmostEqual(sm["animal_time_s"], 14.5)
+        self.assertEqual(sm["animal_time_source"], "Kivétel")
+        self.assertAlmostEqual(sm["pre_removal_reaction_rel_s"], 13.2)
+
+        sm_r = hpe.recompute_hotpad_timings(dict(base, latency_mode="reaction"))["summary"]
+        self.assertAlmostEqual(sm_r["animal_time_s"], 13.2)
+        self.assertIn("Lábnyalogatás", sm_r["animal_time_source"])
+
+        # No reaction within the 3 s pre-removal window -> falls back to removal time
+        far = dict(base, latency_mode="reaction", events=[ev(hpe.EVENT_REARING, 5.0)])
+        self.assertAlmostEqual(hpe.recompute_hotpad_timings(far)["summary"]["animal_time_s"], 14.5)
+
+        cut = dict(base, t_end_sec=32.0, cutoff_reached=True, latency_mode="reaction")
+        self.assertAlmostEqual(hpe.recompute_hotpad_timings(cut)["summary"]["animal_time_s"], 30.0)
 
 if __name__ == "__main__":
     unittest.main()

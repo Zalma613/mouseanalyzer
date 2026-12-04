@@ -7,7 +7,7 @@ Usage:
         --videos "/path/to/hotpad" \
         --out "/path/to/hotpad_eredmenyek" \
         [--only IMG_9245.MOV IMG_9258.MOV] \
-        [--cutoff 30.0] [--dlc | --no-dlc] [--model hrnet_w32] \
+        [--cutoff 30.0] [--latency-mode removal|reaction] [--dlc | --no-dlc] [--model hrnet_w32] \
         [--sensitivity 1.0] [--stride 1] [--audit-video | --no-audit-video] [--decimal .|,]
 """
 
@@ -131,6 +131,11 @@ def main() -> int:
     parser.add_argument("--sam", dest="use_sam", action="store_true", default=None, help="Force SAM mask refinement")
     parser.add_argument("--no-sam", dest="use_sam", action="store_false", help="Disable SAM refinement and keep pure OpenCV mask")
     parser.add_argument("--sensitivity", type=float, default=1.0, help="Detection sensitivity multiplier (0.5..1.6)")
+    parser.add_argument(
+        "--latency-mode", default=hpe.DEFAULT_LATENCY_MODE, choices=list(hpe.LATENCY_MODES),
+        help="Animal time: 'removal' = assistant takes the animal out (default), 'reaction' = reaction just before removal",
+    )
+    parser.add_argument("--reaction-window", type=float, default=hpe.DEFAULT_REACTION_WINDOW_S, help="Seconds before removal searched for the pre-removal reaction (default 3.0)")
     parser.add_argument("--stride", type=int, default=1, help="Frame stride (default 1)")
     parser.add_argument("--audit-video", dest="audit_video", action="store_true", default=True, help="Write annotated audit MP4 (default)")
     parser.add_argument("--no-audit-video", dest="audit_video", action="store_false", help="Skip audit MP4 generation")
@@ -179,6 +184,8 @@ def main() -> int:
             use_ml_classifier=args.use_ml_behavior,
             sensitivity=args.sensitivity,
             stride=args.stride,
+            latency_mode=args.latency_mode,
+            reaction_window_s=args.reaction_window,
             log_cb=print,
         )
         if res is not None:

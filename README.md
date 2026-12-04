@@ -119,7 +119,22 @@ ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geomet
 
 ---
 
-## 📦 Release Notes (`v1.6.6`)
+## 📦 Release Notes (`v1.6.7`)
+
+* **🔥 Hotpad accuracy fixes validated against hand-timed measurements (`hotpad_engine.py`):**
+  * **Plate mask:** `detect_hotpad_plate_roi` now takes the convex hull of the dark plate and carves back only warm cardboard (wall flaps / tube notches), and also accepts cool-tinted (blue white-balance) plates. The central glare that leaked to the plate edge used to be excluded as "wall", halving the mouse silhouette and raising `over_wall_frac` to ~0.6 (false rearing); `27 egér.mov` fell back to a rectangle that included a wall.
+  * **Glove vs. glossy fur:** blue-glove thresholds raised (S ≥ 92, B−R ≥ 64). Black fur reflecting the bluish glare (S≈62, B−R≈40) was classified as glove, carving the back out of the mask and ending trials early (`28.mov`: t_end 15.1 s → 23.2 s).
+  * **Robust trial segmentation:** hand flags shorter than 0.2 s are debounced; area-only outliers with the mouse visible and no hand no longer split the trial; plausibility uses the tail-stripped torso area; a tail tip touching the frame edge after release no longer delays t0 (`27.mov`: t0 7.87 s → 6.97 s).
+  * **YOLO t0 refinement** keeps the full cutoff window when t0 moves later instead of silently shortening it.
+  * **Rearing on walls / cardboard tubes** (body stays elongated from above) is now detected via sustained over-wall torso share.
+* **⏱ Animal time / latency (`hotpad_engine.py`, `MouseTracker.py`, `scripts/analyze_hotpad_batch.py`):**
+  * New summary columns `Allat_Ideje_mp`, `Allat_Ideje_Forras`, `Kivetel_Latencia_mp`, `Kivetel_Elotti_Reakcio_Rel_mp/_Tipus`, `Elso_Nociceptiv_Rel_mp/_Tipus` (appended after the existing columns).
+  * Selectable in the GUI (*Hotpad állat ideje*) and via `--latency-mode removal|reaction`: default = time until the assistant removes the animal; alternatively the reaction right before removal (within `--reaction-window`, default 3 s). Cutoff stays 30 s (maximum time on the plate).
+  * Validation: `28.mov` 18.54 s vs. hand-timed 18.51 s; `27.mov` 10.07 s vs. 9.92 s.
+* **💾 Memory & speed:** analysis-window frames are stored JPEG-compressed (`_JpegFrameList`), YOLO crops are built per batch and optical-flow grays lazily; a 30 s trial dropped from >6 GB (OOM-killed) to ~1.5 GB peak. A huge elliptical dilation in `_extract_mask_geometry` was replaced by a distance transform (seconds → milliseconds on large blobs).
+* **✅ Tests:** 6 new regression tests in `tests/test_hotpad.py` (plate hull, glossy fur vs. glove, hand-flicker/area-outlier segmentation, cutoff-window refinement, nociceptive summary, animal-time modes).
+
+### Previous Release (`v1.6.6`)
 
 * **📦 Portable Pure-NumPy ML Classifier & CI/PyInstaller Bundling (`.github/workflows/build.yml`, `hotpad_engine.py`, `scripts/train_hotpad_behavior.py`, `assets/hotpad_behavior_clf.npz`):**
   * Fixed GitHub Actions `build-windows` & `build-macos` CI dependency installation (`scikit-learn joblib`) and extended CI `ruff` coverage to `scripts/hotpad_pose_trainer.py` & `scripts/train_hotpad_behavior.py`.
