@@ -119,7 +119,13 @@ ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geomet
 
 ---
 
-## 📦 Release Notes (`v1.6.5`)
+## 📦 Release Notes (`v1.6.6`)
+
+* **📦 Portable Pure-NumPy ML Classifier & CI/PyInstaller Bundling (`.github/workflows/build.yml`, `hotpad_engine.py`, `scripts/train_hotpad_behavior.py`, `assets/hotpad_behavior_clf.npz`):**
+  * Fixed GitHub Actions `build-windows` & `build-macos` CI dependency installation (`scikit-learn joblib`) and extended CI `ruff` coverage to `scripts/hotpad_pose_trainer.py` & `scripts/train_hotpad_behavior.py`.
+  * Exported the trained RandomForest behavioral classifier to a compact version-independent pure-NumPy `.npz` (`assets/hotpad_behavior_clf.npz`, `_PortableRandomForest`, `< 1e-16` parity with `sklearn`), updated `_resolve_hotpad_asset` for frozen `sys._MEIPASS/assets`, and bundled `hotpad_pose_ai.pt` + `hotpad_behavior_clf.npz` into both Windows `.exe` and macOS `.dmg` builds.
+
+### Previous Release (`v1.6.5`)
 
 * **🦴 Custom 8-Keypoint Hotpad YOLO-Pose Engine (`hotpad_engine.py`, `assets/hotpad_pose_ai.pt`, `scripts/hotpad_pose_trainer.py`):**
   * Trained and bundled a dedicated 8-keypoint top-view mouse pose model (`yolo11s-pose` at `imgsz=320` on square mouse-centered crops with exact 4×90° discrete rotation expansion; `mAP50 Box = 0.995`, `mAP50 Pose = 0.995`, `mAP50-95 = 0.755`), integrated via `find_hotpad_yolo_model`, `compute_hotpad_pose_crop`, `map_yolo8_to_hotpad_kps`, `run_yolo_hotpad_pose_on_frames`, and `--pose-backend auto` with full-plate recovery fallback.

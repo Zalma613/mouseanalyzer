@@ -915,9 +915,6 @@ class TestHotpadEngine(unittest.TestCase):
             self.assertLess(pres["t_end_sec"], 7.2)
 
     def test_behavior_ml_feature_matrix_and_classifier_fusion(self):
-        import joblib
-        from sklearn.ensemble import RandomForestClassifier
-
         n = 60
         secs = np.linspace(0.0, 4.0, n)
         recs = []
@@ -961,16 +958,48 @@ class TestHotpadEngine(unittest.TestCase):
         self.assertEqual(x_mat.shape, (n, len(hpe.BEHAVIOR_FEATURE_NAMES)))
         self.assertTrue(np.all(np.isfinite(x_mat)))
 
+        # 1. Always verify pure-NumPy portable .npz forest fusion without requiring sklearn
+        nh_idx = hpe.BEHAVIOR_FEATURE_NAMES.index("nose_hip_ratio")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            npz_path = os.path.join(tmpdir, "beh.npz")
+            np.savez_compressed(
+                npz_path,
+                children_left=np.array([1, -1, -1], dtype=np.int32),
+                children_right=np.array([2, -1, -1], dtype=np.int32),
+                feature=np.array([nh_idx, -2, -2], dtype=np.int32),
+                threshold=np.array([0.85, -2.0, -2.0], dtype=np.float64),
+                leaf_probs=np.array([[0.5, 0.5], [0.02, 0.98], [0.98, 0.02]], dtype=np.float64),
+                offsets=np.array([0, 3], dtype=np.int32),
+                classes=np.array(["NONE", hpe.EVENT_PAW_LICKING]),
+                feature_names=np.array(list(hpe.BEHAVIOR_FEATURE_NAMES)),
+            )
+            evs_npz = hpe.detect_hotpad_events(
+                feats, recs, t0_sec=0.0, t_end_sec=4.0, kps=kps, use_ml_classifier=True, behavior_model_path=npz_path
+            )
+            self.assertTrue(any(e["type_code"] == hpe.EVENT_PAW_LICKING for e in evs_npz))
+
+        # 2. If sklearn + joblib are installed, verify export_rf_to_npz & .joblib exact parity
+        try:
+            import joblib
+            from sklearn.ensemble import RandomForestClassifier
+            from scripts.train_hotpad_behavior import export_rf_to_npz
+        except ImportError:
+            return
+
         y = np.array([hpe.EVENT_PAW_LICKING if 18 <= i <= 36 else "NONE" for i in range(n)])
         clf = RandomForestClassifier(n_estimators=20, random_state=42).fit(x_mat, y)
         with tempfile.TemporaryDirectory() as tmpdir:
-            mpath = os.path.join(tmpdir, "beh.joblib")
+            jpath = os.path.join(tmpdir, "beh.joblib")
+            npath = os.path.join(tmpdir, "beh.npz")
             joblib.dump(
                 {"model": clf, "classes": list(clf.classes_), "feature_names": list(hpe.BEHAVIOR_FEATURE_NAMES)},
-                mpath,
+                jpath,
             )
+            export_rf_to_npz(clf, hpe.BEHAVIOR_FEATURE_NAMES, npath)
+            prf = hpe._PortableRandomForest.load_npz(npath)
+            self.assertTrue(np.allclose(clf.predict_proba(x_mat), prf.predict_proba(x_mat), atol=1e-5))
             evs = hpe.detect_hotpad_events(
-                feats, recs, t0_sec=0.0, t_end_sec=4.0, kps=kps, use_ml_classifier=True, behavior_model_path=mpath
+                feats, recs, t0_sec=0.0, t_end_sec=4.0, kps=kps, use_ml_classifier=True, behavior_model_path=jpath
             )
             self.assertTrue(any(e["type_code"] == hpe.EVENT_PAW_LICKING for e in evs))
 

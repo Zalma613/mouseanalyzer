@@ -28,7 +28,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          pip install opencv-python numpy scipy numba pandas yt-dlp pyinstaller ruff
+          pip install opencv-python numpy scipy numba pandas scikit-learn joblib yt-dlp pyinstaller ruff
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install ultralytics
 
@@ -43,7 +43,7 @@ jobs:
       - name: Run Linter & Automated Unit / Security Tests (Windows)
         shell: pwsh
         run: |
-          ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py
+          ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py scripts/hotpad_pose_trainer.py scripts/train_hotpad_behavior.py
           python -m unittest discover -s tests -v
 
       - name: Build Windows Executable with PyInstaller
@@ -55,6 +55,8 @@ jobs:
             --add-data "assets/icon.ico;assets" `
             --add-data "assets/icon.icns;assets" `
             --add-data "assets/mouse_pose_ai.pt;assets" `
+            --add-data "assets/hotpad_pose_ai.pt;assets" `
+            --add-data "assets/hotpad_behavior_clf.npz;assets" `
             --add-data "assets/ladder_model.json;assets" `
             --collect-all cv2 `
             --collect-all ultralytics `
@@ -90,7 +92,7 @@ jobs:
       - name: Install Dependencies & PyObjC
         run: |
           python -m pip install --upgrade pip
-          pip install opencv-python numpy scipy numba pandas yt-dlp ultralytics pyinstaller ruff pyobjc-core pyobjc-framework-Cocoa
+          pip install opencv-python numpy scipy numba pandas scikit-learn joblib yt-dlp ultralytics pyinstaller ruff pyobjc-core pyobjc-framework-Cocoa
 
       - name: Verify macOS Icons Exist
         run: |
@@ -101,7 +103,7 @@ jobs:
 
       - name: Run Linter & Automated Unit / Security Tests (macOS)
         run: |
-          ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py
+          ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py scripts/hotpad_pose_trainer.py scripts/train_hotpad_behavior.py
           python3 -m unittest discover -s tests -v
 
       - name: Build macOS .app Bundle with PyInstaller
@@ -113,6 +115,8 @@ jobs:
             --add-data "assets/icon.icns:assets" \
             --add-data "assets/icon.ico:assets" \
             --add-data "assets/mouse_pose_ai.pt:assets" \
+            --add-data "assets/hotpad_pose_ai.pt:assets" \
+            --add-data "assets/hotpad_behavior_clf.npz:assets" \
             --add-data "assets/ladder_model.json:assets" \
             --collect-all cv2 \
             --collect-all ultralytics \

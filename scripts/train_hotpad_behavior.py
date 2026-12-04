@@ -234,12 +234,51 @@ def train_behavior_classifier(
     }
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     joblib.dump(bundle, out_path, compress=3)
+    out_npz = os.path.splitext(out_path)[0] + ".npz"
+    export_rf_to_npz(final_clf, hpe.BEHAVIOR_FEATURE_NAMES, out_npz)
     cache_path = os.path.expanduser(os.path.join("~", ".cache", "mouseanalyzer", hpe.DEFAULT_HOTPAD_BEHAVIOR_MODEL))
+    cache_npz = os.path.expanduser(os.path.join("~", ".cache", "mouseanalyzer", hpe.DEFAULT_HOTPAD_BEHAVIOR_NPZ))
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     if os.path.abspath(out_path) != os.path.abspath(cache_path):
         joblib.dump(bundle, cache_path, compress=3)
-    print(f"\n✅ Viselkedés-osztályozó mentve: {out_path} ({len(y_all)} képkocka)")
+    if os.path.abspath(out_npz) != os.path.abspath(cache_npz):
+        export_rf_to_npz(final_clf, hpe.BEHAVIOR_FEATURE_NAMES, cache_npz)
+    print(f"\n✅ Viselkedés-osztályozó mentve: {out_path} & {out_npz} ({len(y_all)} képkocka)")
     return bundle
+
+
+def export_rf_to_npz(
+    clf: RandomForestClassifier,
+    feature_names: tuple[str, ...] | list[str],
+    out_npz_path: str,
+) -> str:
+    """Packs sklearn RandomForestClassifier trees into a portable pure-NumPy .npz bundle."""
+    cl_parts, cr_parts, feat_parts, th_parts, lp_parts = [], [], [], [], []
+    offsets = [0]
+    for est in clf.estimators_:
+        t = est.tree_
+        cl_parts.append(t.children_left.astype(np.int32))
+        cr_parts.append(t.children_right.astype(np.int32))
+        feat_parts.append(t.feature.astype(np.int32))
+        th_parts.append(t.threshold.astype(np.float64))
+        vals = t.value[:, 0, :].astype(np.float64)
+        sums = np.maximum(1e-12, vals.sum(axis=1, keepdims=True))
+        lp_parts.append(vals / sums)
+        offsets.append(offsets[-1] + int(t.node_count))
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_npz_path)), exist_ok=True)
+    np.savez_compressed(
+        out_npz_path,
+        children_left=np.concatenate(cl_parts),
+        children_right=np.concatenate(cr_parts),
+        feature=np.concatenate(feat_parts),
+        threshold=np.concatenate(th_parts),
+        leaf_probs=np.vstack(lp_parts),
+        offsets=np.array(offsets, dtype=np.int32),
+        classes=np.array([str(c) for c in clf.classes_]),
+        feature_names=np.array([str(f) for f in feature_names]),
+    )
+    return out_npz_path
 
 
 def main() -> int:

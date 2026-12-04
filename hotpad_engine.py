@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import math
 import os
+import sys
 import threading
 from typing import Any, Callable, Optional
 
@@ -22,6 +23,7 @@ DEFAULT_CUTOFF_SEC = 30.0
 DEFAULT_DLC_MODEL = "hrnet_w32"
 DEFAULT_SAM_MODEL = "sam2.1_t.pt"
 DEFAULT_HOTPAD_YOLO_MODEL = "hotpad_pose_ai.pt"
+DEFAULT_HOTPAD_BEHAVIOR_NPZ = "hotpad_behavior_clf.npz"
 DEFAULT_HOTPAD_BEHAVIOR_MODEL = "hotpad_behavior_clf.joblib"
 
 HOTPAD_YOLO_KEYPOINTS = (
@@ -1427,21 +1429,32 @@ def _refine_skeleton_anatomical_flow(
     return smoothed
 
 
-def find_hotpad_yolo_model(model_path: Optional[str] = None) -> Optional[str]:
-    """Resolves custom-trained 8-keypoint Hotpad YOLO-Pose weights if installed."""
-    if model_path:
-        cand = os.path.abspath(os.path.expanduser(model_path))
+def _resolve_hotpad_asset(filenames: tuple[str, ...], explicit_path: Optional[str] = None) -> Optional[str]:
+    """Resolves a Hotpad asset checking explicit path, user cache, frozen _MEIPASS, and repo assets."""
+    if explicit_path:
+        cand = os.path.abspath(os.path.expanduser(explicit_path))
         if os.path.isfile(cand):
             return cand
     repo_dir = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        os.path.expanduser(os.path.join("~", ".cache", "mouseanalyzer", DEFAULT_HOTPAD_YOLO_MODEL)),
-        os.path.join(repo_dir, "assets", DEFAULT_HOTPAD_YOLO_MODEL),
+    meipass_dir = getattr(sys, "_MEIPASS", None)
+    roots = [
+        os.path.expanduser(os.path.join("~", ".cache", "mouseanalyzer")),
+        os.path.join(meipass_dir, "assets") if meipass_dir else "",
+        os.path.join(repo_dir, "assets"),
     ]
-    for cand in candidates:
-        if os.path.isfile(cand):
-            return cand
+    for root in roots:
+        if not root:
+            continue
+        for fname in filenames:
+            cand = os.path.join(root, fname)
+            if os.path.isfile(cand):
+                return cand
     return None
+
+
+def find_hotpad_yolo_model(model_path: Optional[str] = None) -> Optional[str]:
+    """Resolves custom-trained 8-keypoint Hotpad YOLO-Pose weights if installed."""
+    return _resolve_hotpad_asset((DEFAULT_HOTPAD_YOLO_MODEL,), explicit_path=model_path)
 
 
 def map_yolo8_to_hotpad_kps(kps8: np.ndarray) -> np.ndarray:
@@ -2209,21 +2222,80 @@ def _merge_intervals(
     return out
 
 
+class _PortableRandomForest:
+    """Pure-NumPy RandomForest inference matching sklearn predict_proba without joblib/sklearn skew."""
+
+    def __init__(
+        self,
+        children_left: np.ndarray,
+        children_right: np.ndarray,
+        feature: np.ndarray,
+        threshold: np.ndarray,
+        leaf_probs: np.ndarray,
+        offsets: np.ndarray,
+        classes: list[str],
+        feature_names: tuple[str, ...],
+    ) -> None:
+        self.children_left = children_left
+        self.children_right = children_right
+        self.feature = feature
+        self.threshold = threshold
+        self.leaf_probs = leaf_probs
+        self.offsets = offsets
+        self.classes = list(classes)
+        self.feature_names = tuple(feature_names)
+
+    @classmethod
+    def load_npz(cls, path: str) -> "_PortableRandomForest":
+        with np.load(path, allow_pickle=False) as d:
+            return cls(
+                children_left=d["children_left"],
+                children_right=d["children_right"],
+                feature=d["feature"],
+                threshold=d["threshold"],
+                leaf_probs=d["leaf_probs"],
+                offsets=d["offsets"],
+                classes=[str(c) for c in d["classes"]],
+                feature_names=tuple(str(f) for f in d["feature_names"]),
+            )
+
+    def predict_proba(self, x_mat: np.ndarray) -> np.ndarray:
+        x32 = np.asarray(x_mat, dtype=np.float32)
+        n = x32.shape[0]
+        n_classes = int(self.leaf_probs.shape[1])
+        if n == 0:
+            return np.zeros((0, n_classes), dtype=np.float64)
+        n_trees = max(1, len(self.offsets) - 1)
+        out = np.zeros((n, n_classes), dtype=np.float64)
+        row_idx = np.arange(n)
+        for t in range(n_trees):
+            s = int(self.offsets[t])
+            e = int(self.offsets[t + 1])
+            cl = self.children_left[s:e]
+            cr = self.children_right[s:e]
+            feat = self.feature[s:e]
+            thresh = self.threshold[s:e]
+            lp = self.leaf_probs[s:e]
+            nodes = np.zeros(n, dtype=np.int32)
+            while True:
+                left = cl[nodes]
+                active = left != -1
+                if not np.any(active):
+                    break
+                cur = nodes[active]
+                go_left = x32[row_idx[active], feat[cur]] <= thresh[cur]
+                nodes[active] = np.where(go_left, left[active], cr[cur])
+            out += lp[nodes]
+        out /= float(n_trees)
+        return out
+
+
 def find_hotpad_behavior_model(model_path: Optional[str] = None) -> Optional[str]:
-    """Resolves the trained ML behavioral classifier bundle (.joblib) if available."""
-    if model_path:
-        cand = os.path.abspath(os.path.expanduser(model_path))
-        if os.path.isfile(cand):
-            return cand
-    repo_dir = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        os.path.expanduser(os.path.join("~", ".cache", "mouseanalyzer", DEFAULT_HOTPAD_BEHAVIOR_MODEL)),
-        os.path.join(repo_dir, "assets", DEFAULT_HOTPAD_BEHAVIOR_MODEL),
-    ]
-    for cand in candidates:
-        if os.path.isfile(cand):
-            return cand
-    return None
+    """Resolves the trained ML behavioral classifier (.npz portable forest preferred, .joblib fallback)."""
+    return _resolve_hotpad_asset(
+        (DEFAULT_HOTPAD_BEHAVIOR_NPZ, DEFAULT_HOTPAD_BEHAVIOR_MODEL),
+        explicit_path=model_path,
+    )
 
 
 def _get_behavior_clf(model_path: str) -> Optional[dict[str, Any]]:
@@ -2231,12 +2303,26 @@ def _get_behavior_clf(model_path: str) -> Optional[dict[str, Any]]:
         cached = _BEHAVIOR_CLF_CACHE.get(model_path)
         if cached is not None:
             return cached
-        try:
-            import joblib
+        bundle: Optional[dict[str, Any]] = None
+        if model_path.lower().endswith(".npz"):
+            try:
+                rf = _PortableRandomForest.load_npz(model_path)
+                bundle = {
+                    "model": rf,
+                    "classes": rf.classes,
+                    "feature_names": rf.feature_names,
+                }
+            except Exception:
+                return None
+        else:
+            try:
+                import joblib
 
-            bundle = joblib.load(model_path)
-        except Exception:
-            return None
+                loaded = joblib.load(model_path)
+                if isinstance(loaded, dict):
+                    bundle = loaded
+            except Exception:
+                return None
         if not isinstance(bundle, dict) or "model" not in bundle or "classes" not in bundle:
             return None
         if tuple(bundle.get("feature_names") or ()) != BEHAVIOR_FEATURE_NAMES:
