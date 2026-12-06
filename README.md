@@ -119,7 +119,13 @@ ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geomet
 
 ---
 
-## 📦 Release Notes (`v1.6.8`)
+## 📦 Release Notes (`v1.6.9`)
+
+* **🪜 Ladder metrics on the calibrated window (`moving_camera_engine.py` · `_recompute_run_metrics_in_gate_window`):** after the v1.6.8 nose-gate timing, path length, average / max speed, freezes, micro-hesitations, net moving time, velocity CV, jerk, postural sway, the Start/Middle/Goal zone times and the plotted trajectory are now recomputed on exactly the same start→goal window, with distances on the ladder-millimetre axis. Before, they still described the longer heuristic window (e.g. `0. nap/9` run 1: 7.32 s transit but 16 s of zone time and 77 cm path on a 53 cm ladder → now 7.32 s / 7.32 s / 52 cm).
+* **🔥 Hotpad: censored trials are flagged (`hotpad_engine.py` · `assess_trial_observation`):** new `Figyelmeztetes` column. If the camera reaches the plate after the mouse is already on it, the placement is not observed (t0 uncertain, latency under-estimated); if the recording stops before the mouse is taken out, the animal time source becomes `Videó vége (≥, nincs kivétel)` instead of `Kivétel`. Frames flagged as "hand" while the camera moves / settles no longer count as a placement.
+* **✅ Verified on the 1st-round data:** 37 hotpad videos (0. nap + félidő) and 3 moving-camera recordings (9 runs) on macOS; 87 unit tests pass (3 new). Change report: `docs/MouseAnalyzer_v1.6.9_valtozasnaplo.pdf`.
+
+### Previous Release (`v1.6.8`)
 
 * **🪜 Calibrated, uniform ladder timing (`moving_camera_engine.py` · `compute_ladder_gate_timing`):**
   * When the `ladder_model.json` registration is valid, every run is timed the same way: **start = last nose crossing of the start gate before the goal**, **goal = first nose crossing of the goal gate** (pose nose keypoint, else leading bbox edge; linear interpolation between samples; works for both directions and flipped registrations). Replaces the red-tape / 3 % plateau heuristics (kept as `start_time_heuristic` / `end_time_heuristic`).

@@ -1132,5 +1132,38 @@ class TestHotpadEngine(unittest.TestCase):
         cut = dict(base, t_end_sec=32.0, cutoff_reached=True, latency_mode="reaction")
         self.assertAlmostEqual(hpe.recompute_hotpad_timings(cut)["summary"]["animal_time_s"], 30.0)
 
+    def test_trial_observation_flags_missing_placement_and_removal(self):
+        def recs(spec):
+            out = []
+            for t, hand, cam, mouse in spec:
+                out.append({"sec": t, "hand_present": hand, "camera_moved": cam, "mouse_present": mouse})
+            return out
+        dt = 0.1
+        # normal trial: hand places at 1-2 s, mouse 2-12 s, hand removes at 12 s
+        normal = recs([(i * dt, 1.0 <= i * dt < 2.0 or 12.0 <= i * dt < 13.0, False, i * dt >= 1.5 and i * dt < 12.5)
+                       for i in range(150)])
+        ob = hpe.assess_trial_observation(normal, 2.0, 12.0, 15.0, False)
+        self.assertTrue(ob["placement_observed"])
+        self.assertTrue(ob["removal_observed"])
+        self.assertEqual(ob["warnings"], [])
+        # camera swings onto an already occupied plate at 5 s (the off-plate view is also flagged as
+        # "hand" by the frame difference); recording stops with the mouse still there
+        cut = recs([(i * dt, i * dt < 5.2, i * dt < 4.9, i * dt >= 5.0) for i in range(120)])
+        ob2 = hpe.assess_trial_observation(cut, 5.0, 11.95, 12.0, False)
+        self.assertFalse(ob2["placement_observed"])
+        self.assertFalse(ob2["removal_observed"])
+        self.assertEqual(len(ob2["warnings"]), 2)
+
+    def test_animal_time_is_marked_censored_when_removal_not_recorded(self):
+        res = {
+            "t0_sec": 19.4, "t_end_sec": 45.5, "duration_s": 45.53, "cutoff_sec": 30.0, "cutoff_reached": False,
+            "removal_observed": False, "trial_warnings": ["Kivétel nem látszik (a videó előbb ér véget)"],
+            "events": [],
+        }
+        sm = hpe.recompute_hotpad_timings(res)["summary"]
+        self.assertAlmostEqual(sm["animal_time_s"], 26.1, delta=0.01)
+        self.assertIn("Videó vége", sm["animal_time_source"])
+        self.assertIn("Kivétel nem látszik", sm["warnings"])
+
 if __name__ == "__main__":
     unittest.main()

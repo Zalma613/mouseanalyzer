@@ -490,5 +490,23 @@ class TestMovingCameraEngine(unittest.TestCase):
         self.assertGreater(gt["start_bracket_s"], 1.0)
         self.assertLess(gt["finish_bracket_s"], 0.1)
 
+    def test_run_metrics_are_recomputed_on_the_nose_gate_window(self):
+        reg = self._linear_ladder_reg()
+        px_per_cm = 30.0
+        recs = []
+        for i, t in enumerate(np.arange(0.0, 20.0, 0.08)):
+            x_mm = -100.0 + 50.0 * t if t < 12.0 else 500.0  # walks, then sits at the goal box
+            u_s = 100.0 + 0.8 * x_mm
+            recs.append({"frame_idx": 2 * i, "sec": float(t), "ox_s": u_s - 0.5 * 800.0, "oy_s": 200.0,
+                         "det": {"center": (800.0, 440.0), "bbox": (700, 400, 200, 80)}})
+        run = {"start_time": 2.0, "end_time": 12.6, "freezes": [], "micro_hesitations": []}
+        ok = mce._recompute_run_metrics_in_gate_window(run, recs, reg, px_per_cm, 2, 0.5, 4000, 1200)
+        self.assertTrue(ok)
+        # body centre covers 0 -> 500 mm inside the window: ~50 cm, never the whole 20 s session
+        self.assertAlmostEqual(run["path_len_cm"], 50.0, delta=2.5)
+        self.assertAlmostEqual(sum(run["zone_times"]), 10.6, delta=0.1)
+        self.assertTrue(all(2.0 - 1e-6 <= p[2] <= 12.6 + 1e-6 for p in run["trajectory"]))
+        self.assertEqual(run["metrics_window"], "LADDER_GATES")
+
 if __name__ == "__main__":
     unittest.main()

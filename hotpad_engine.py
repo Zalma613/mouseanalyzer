@@ -2862,6 +2862,61 @@ def draw_topview_skeleton(
         cv2.circle(frame, pt, rad, col, -1)
 
 
+def assess_trial_observation(
+    records: list[dict[str, Any]],
+    t0_sec: float,
+    t_end_sec: float,
+    duration_s: float,
+    cutoff_reached: bool,
+) -> dict[str, Any]:
+    """
+    Was the placement (t0) and the removal (t_end) actually seen in the recording?
+      - placement: a hand / drop-in (or a camera bump while placing) within ~3 s before t0,
+        and t0 not right at a scene cut onto an already occupied plate.
+      - removal: a hand within ~1.5 s around t_end, or the cutoff was reached.
+    A recording that starts after the mouse is already on the plate, or stops before it is
+    taken out, gives a censored latency that must not be mixed with real values.
+    """
+    secs = np.array([float(r["sec"]) for r in records], dtype=np.float64)
+    hand = np.array([bool(r.get("hand_present")) for r in records], dtype=bool)
+    cam = np.array([bool(r.get("camera_moved")) for r in records], dtype=bool)
+    mouse = np.array([bool(r.get("mouse_present")) for r in records], dtype=bool)
+
+    pre = (secs >= t0_sec - 3.0) & (secs <= t0_sec + 0.3)
+    # While the camera is off the plate / moving (and for a few frames while it settles) the whole
+    # frame differs from the background and is also flagged as "hand": only hand frames on a steady
+    # plate view, at least 0.4 s after any camera movement, count as a placement.
+    cam_settle = cam.copy()
+    cam_idx = np.flatnonzero(cam)
+    for ci in cam_idx:
+        cam_settle |= (secs >= secs[ci]) & (secs <= secs[ci] + 0.4)
+    steady_hand = hand & ~cam_settle
+    dt_med = float(np.median(np.diff(secs))) if len(secs) > 1 else 0.033
+    hand_before = int(np.count_nonzero(steady_hand[pre])) * dt_med >= 0.15
+    # scene cut: the camera was elsewhere / moving and the first steady plate view already shows the mouse
+    cut_win = (secs >= t0_sec - 2.0) & (secs < t0_sec)
+    scene_cut = bool(np.any(cam[cut_win])) and not hand_before
+    first_view = secs[~cam][0] if np.any(~cam) else 0.0
+    mouse_at_first_view = bool(np.any(mouse[(~cam) & (secs <= first_view + 0.5)]))
+    placement_observed = hand_before or not (scene_cut or (t0_sec - first_view < 0.6 and mouse_at_first_view))
+
+    post = (secs >= t_end_sec - 0.4) & (secs <= t_end_sec + 1.5)
+    hand_after = bool(np.any(steady_hand[post]))
+    at_video_end = (duration_s - t_end_sec) < 0.5
+    removal_observed = bool(cutoff_reached or hand_after or not at_video_end)
+
+    warnings: list[str] = []
+    if not placement_observed:
+        warnings.append("Behelyezés nem látszik (t0 bizonytalan, az idő alulbecsült lehet)")
+    if not removal_observed:
+        warnings.append("Kivétel nem látszik (a videó előbb ér véget)")
+    return {
+        "placement_observed": bool(placement_observed),
+        "removal_observed": bool(removal_observed),
+        "warnings": warnings,
+    }
+
+
 def recompute_hotpad_timings(res: dict[str, Any], new_t0_sec: Optional[float] = None) -> dict[str, Any]:
     """
     Recomputes relative timestamps and summary latencies after a manual t0 adjustment
@@ -2946,6 +3001,9 @@ def recompute_hotpad_timings(res: dict[str, Any], new_t0_sec: Optional[float] = 
     last_react = max(pre_removal, key=lambda e: float(e["start_video_s"])) if pre_removal else None
     if res.get("cutoff_reached"):
         animal_time, source = cutoff, "Cutoff"
+    elif res.get("removal_observed") is False:
+        # Recording stopped with the mouse still on the plate: censored, not a removal latency
+        animal_time, source = removal_lat, "Videó vége (≥, nincs kivétel)"
     elif mode == LATENCY_MODE_REACTION and last_react is not None:
         animal_time, source = float(last_react["start_rel_s"]), f"Reakció ({last_react['type_label_hu']})"
     else:
@@ -2957,6 +3015,7 @@ def recompute_hotpad_timings(res: dict[str, Any], new_t0_sec: Optional[float] = 
         "pre_removal_reaction_type": last_react["type_label_hu"] if last_react else "Nincs",
         "animal_time_s": animal_time,
         "animal_time_source": source,
+        "warnings": "; ".join(res.get("trial_warnings") or []),
     })
     return res
 
@@ -3156,6 +3215,9 @@ def analyze_hotpad_video(
 
     safe_id = "".join(c for c in str(animal_id) if c.isalnum() or c in ("-", "_")) or "1"
     removal_sec = None if presence["cutoff_reached"] else t_end_sec
+    trial_obs = assess_trial_observation(
+        presence["records"], t0_sec, t_end_sec, float(presence["duration_s"]), bool(presence["cutoff_reached"])
+    )
 
     res: dict[str, Any] = {
         "mode": "hotpad",
@@ -3175,6 +3237,9 @@ def analyze_hotpad_video(
         "t_end_sec": t_end_sec,
         "removal_sec": removal_sec,
         "cutoff_reached": bool(presence["cutoff_reached"]),
+        "placement_observed": trial_obs["placement_observed"],
+        "removal_observed": trial_obs["removal_observed"],
+        "trial_warnings": trial_obs["warnings"],
         "pose_engine": pose_engine,
         "bodyparts": bodyparts,
         "plate_bbox": plate_info["bbox"],
@@ -3205,6 +3270,7 @@ def analyze_hotpad_video(
             f"t_end={t_end_sec:.2f}s, mért={res['measured_duration_s']:.2f}s | "
             f"Első anomália: {fa} | Összes esemény: {sm['total_events']} | "
             f"Állat ideje: {sm['animal_time_s']:.2f}s ({sm['animal_time_source']})"
+            + (f" | ⚠️ {sm['warnings']}" if sm.get("warnings") else "")
         )
     return res
 
@@ -3455,7 +3521,7 @@ def export_hotpad_results(
         "Esemenyek_Idopontjai_Rel_mp", "Pose_Motor",
         "Elso_Nociceptiv_Rel_mp", "Elso_Nociceptiv_Tipus",
         "Allat_Ideje_mp", "Allat_Ideje_Forras", "Kivetel_Latencia_mp",
-        "Kivetel_Elotti_Reakcio_Rel_mp", "Kivetel_Elotti_Reakcio_Tipus",
+        "Kivetel_Elotti_Reakcio_Rel_mp", "Kivetel_Elotti_Reakcio_Tipus", "Figyelmeztetes",
     ]
     events_headers = [
         "Egyed_ID", "Video_Fajl", "Esemeny_Sorszam", "Tipus", "Tipus_Kod",
@@ -3566,6 +3632,7 @@ def export_hotpad_results(
             fmt_opt(sm.get("removal_latency_s")),
             fmt_opt(sm.get("pre_removal_reaction_rel_s")),
             _sanitize_csv_cell(str(sm.get("pre_removal_reaction_type", "Nincs"))),
+            _sanitize_csv_cell(str(sm.get("warnings", ""))),
         ]
         summary_rows.append(s_row)
 

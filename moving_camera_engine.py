@@ -2844,6 +2844,80 @@ def segment_and_score_runs(
     }
 
 
+def _recompute_run_metrics_in_gate_window(
+    run: dict,
+    run_recs: list[dict],
+    reg: dict,
+    px_per_cm: float,
+    stride: int,
+    s_w2v: float,
+    pw_vis: int,
+    ph_vis: int,
+) -> bool:
+    """
+    After calibrated nose-gate timing, recompute every time/space metric on exactly the same
+    [start, goal] window: path length, average/max speed, net moving time inputs (freezes,
+    micro-hesitations), velocity CV, jerk, postural sway, zone thirds and the plotted trajectory.
+    Without this they still described the longer heuristic window (e.g. 7.3 s transit with
+    16 s of zone time and 77 cm path on a 53 cm ladder). Distances use the ladder millimetre
+    axis of the registration, so they no longer depend on the panorama pixel scale.
+    """
+    t0, t1 = float(run["start_time"]), float(run["end_time"])
+    win = [rf for rf in run_recs if t0 - 1e-6 <= float(rf["sec"]) <= t1 + 1e-6]
+    if len(win) < 3 or px_per_cm <= 0:
+        return False
+    ox_vals = [float(rf["ox_s"]) for rf in win]
+    med_oxs = [float(np.median(ox_vals[max(0, k - 2): min(len(ox_vals), k + 3)])) for k in range(len(ox_vals))]
+    g_a, g_b = float(reg["start_gate_x_mm"]), float(reg["end_gate_x_mm"])
+
+    x_mm, traj_px, pano_traj = [], [], []
+    for k, rf in enumerate(win):
+        cx, cy = rf["det"]["center"]
+        u_s = med_oxs[k] + 0.5 * float(cx)
+        xm = float(lg_mod.u_s_to_x_mm(reg, u_s))
+        x_mm.append(xm)
+        y_px = 2.0 * float(rf["oy_s"]) + float(cy)
+        traj_px.append((xm / 10.0 * px_per_cm, y_px, float(rf["sec"])))
+        pano_traj.append((
+            int(np.clip(round(2.0 * u_s * s_w2v), 0, pw_vis - 1)),
+            int(np.clip(round(y_px * s_w2v), 0, ph_vis - 1)),
+            float(rf["sec"]),
+        ))
+    dir_mm = 1.0 if x_mm[-1] >= x_mm[0] else -1.0
+    near_g, far_g = (g_a, g_b) if dir_mm > 0 else (g_b, g_a)
+    span = max(1.0, abs(far_g - near_g))
+
+    kin = _compute_run_kinematics(traj_px, px_per_cm=px_per_cm, stride=stride)
+
+    zone_times = [0.0, 0.0, 0.0]
+    for i in range(1, len(traj_px)):
+        dt = traj_px[i][2] - traj_px[i - 1][2]
+        if 0.0 <= dt < 0.5:
+            frac = float(np.clip((x_mm[i] - near_g) * dir_mm / span, 0.0, 1.0))
+            zone_times[min(2, int(frac * 3.0))] += dt
+    # the window edges are interpolated crossings: attribute the remainder so zones sum to transit
+    missing = (t1 - t0) - sum(zone_times)
+    if missing > 0:
+        zone_times[0] += max(0.0, float(win[0]["sec"]) - t0)
+        zone_times[2] += max(0.0, t1 - float(win[-1]["sec"]))
+
+    def _to_vis(x_px: float) -> int:
+        xm = x_px / px_per_cm * 10.0
+        return int(np.clip(round(2.0 * float(lg_mod.x_mm_to_u_s(reg, xm)) * s_w2v), 0, pw_vis - 1))
+
+    y_mark = int(np.clip(round(float(np.median([p[1] for p in pano_traj])) - 40), 0, ph_vis - 1))
+    run["freezes"] = [(fs, fe, fd, _to_vis(fx), y_mark) for fs, fe, fd, fx, _fy in kin["freezes"]]
+    run["micro_hesitations"] = [(fs, fe, fd, _to_vis(fx), y_mark) for fs, fe, fd, fx, _fy in kin["micro_hesitations"]]
+    run["trajectory"] = pano_traj
+    run["world_trajectory"] = traj_px
+    run["zone_times"] = zone_times
+    for key in ("vel_cv", "jerk_score", "postural_sway_px", "path_len_px", "avg_speed_px_s",
+                "max_speed_px_s", "path_len_cm", "avg_speed_cm_s", "max_speed_cm_s"):
+        run[key] = kin[key]
+    run["metrics_window"] = "LADDER_GATES"
+    return True
+
+
 def _save_gate_crossing_snapshots(run: dict, out_path: str) -> bool:
     """Side-by-side START / CEL audit frames: calibrated gate line (green/red) + nose position."""
     tiles = []
@@ -3571,8 +3645,19 @@ def analyze_moving_camera_video(
             d["rel_s"] = round(float(d["sec"]) - float(r["start_time"]), 3)
         r["dips"] = merged_dips
 
+        ladder_kin_done = False
+        if (
+            str(r.get("timing_source", "")).startswith("LADDER_")
+            and ladder_reg is not None and ladder_reg.get("valid") and lg_mod is not None
+        ):
+            ladder_kin_done = _recompute_run_metrics_in_gate_window(
+                r, run_recs, ladder_reg, px_per_cm, stride, s_w2v, pw_vis, ph_vis
+            )
+            if ladder_kin_done and pano_traj:
+                session_traj_pano = session_traj_pano[: -len(pano_traj)] + r["trajectory"]
+
         # Map freeze & hesitation X positions onto panorama gates
-        r["freezes"] = [
+        r["freezes"] = r["freezes"] if ladder_kin_done else [
             (
                 fs, fe, fd,
                 int(np.clip(round(lg_pano + ((fx - scored["left_gate_x"]) / max(1, scored["right_gate_x"] - scored["left_gate_x"])) * (rg_pano - lg_pano)), 0, pw_vis - 1)),
@@ -3580,7 +3665,7 @@ def analyze_moving_camera_video(
             )
             for fs, fe, fd, fx, _fy in r.get("freezes", [])
         ]
-        r["micro_hesitations"] = [
+        r["micro_hesitations"] = r["micro_hesitations"] if ladder_kin_done else [
             (
                 fs, fe, fd,
                 int(np.clip(round(lg_pano + ((fx - scored["left_gate_x"]) / max(1, scored["right_gate_x"] - scored["left_gate_x"])) * (rg_pano - lg_pano)), 0, pw_vis - 1)),
