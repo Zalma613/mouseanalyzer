@@ -510,3 +510,23 @@ class TestMovingCameraEngine(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTrajectoryExtent(unittest.TestCase):
+    def test_extent_and_direction(self):
+        import moving_camera_engine as mce
+        recs = []
+        for i in range(60):
+            x = 100.0 + 20.0 * i  # frame-x of the bbox, pano offset 0
+            det = {"bbox": (x, 0.0, 40.0, 20.0), "center": (x + 20.0, 10.0), "keypoints": {}}
+            recs.append({"sec": i * 0.1, "ox_s": 0.0, "det": det})
+        run = {"start_time": 0.5, "end_time": 5.5}
+        lo, hi, d = mce.estimate_nose_trajectory_extent_u_s(recs, [run])
+        self.assertEqual(d, 1.0)
+        self.assertLess(lo, hi)
+        self.assertAlmostEqual(lo, 0.5 * (140.0 + 0.03 * 59 * 20.0), delta=3.0)
+        rev = [dict(r, sec=6.0 - r["sec"]) for r in recs]
+        rev.sort(key=lambda r: r["sec"])
+        _lo2, _hi2, d2 = mce.estimate_nose_trajectory_extent_u_s(rev, [{"start_time": 0.5, "end_time": 5.5}])
+        self.assertEqual(d2, -1.0)
+        self.assertIsNone(mce.estimate_nose_trajectory_extent_u_s([], [run]))

@@ -1955,7 +1955,10 @@ def detect_panorama_bg_dip(
 
             dip_gx = rx1_g + int(xs_b[max_i])
             dip_gy = ry1_g + int(ys_b[max_i])
-            if dip_gy > by + bh + 52:
+            # The pose bbox often stops at the belly and leaves out a leg hanging through the ladder
+            # (0. nap/10 run 3 @103.84 s: hind leg ~15 px below the fault line was rejected here), so
+            # the "too far below the mouse" guard is relative to the fault line as well (depth <= 62 px).
+            if dip_gy > max(by + bh + 52, rail_y_fn(float(dip_gx)) + float(fault_offset_px) + 62.0):
                 continue
             bw_b = max(1, int(xs_b.max() - xs_b.min() + 1))
             bh_b = max(1, int(ys_b.max() - ys_b.min() + 1))
@@ -2011,12 +2014,28 @@ def detect_panorama_bg_dip(
             )
             subcode = _resolve_subcode(part_code, part_label)
 
+        # A panorama-diff blob far below a confidently tracked nose is a limb hanging through the
+        # ladder, not a nose poke (0. nap/10 run 3 @103.84 s: forepaw 150 px below the nose was
+        # labelled "ORR (Exploráció)" because it lay at the nose's x position).
+        nose_kp = kpts.get("nose_pt")
+        if (
+            src_tag == "pano_blob"
+            and part_code == "NOSE"
+            and nose_kp is not None
+            and float(kpts.get("nose_pt_conf", 0.0)) >= 0.5
+            and float(dy) - float(nose_kp[1]) > 45.0
+        ):
+            part_label, part_code, subcode = "MELLSŐ LÁB (Lábhiba)", "PAW", "FOREPAW"
+
         # Refine FOREPAW vs HINDPAW by keypoint X proximity when blob came from panorama diff
         if part_code == "PAW" and src_tag == "pano_blob":
             fp = kpts.get("fore_paw_pt")
             hp = kpts.get("hind_paw_pt")
             nose_p = kpts.get("nose_pt")
-            if nose_p is not None and abs(dx - nose_p[0]) <= 24 and rel_pos_norm >= 0.78 and skin_sc < 9.5:
+            if (
+                nose_p is not None and abs(dx - nose_p[0]) <= 24 and rel_pos_norm >= 0.78 and skin_sc < 9.5
+                and float(dy) - float(nose_p[1]) <= 45.0
+            ):
                 part_label, part_code, subcode = "ORR (Exploráció)", "NOSE", "NOSE"
             elif fp is not None and hp is not None:
                 if abs(dx - hp[0]) + 6 < abs(dx - fp[0]):
@@ -2310,6 +2329,43 @@ def _det_nose_x(det: dict, move_sign: float, min_conf: float = 0.30) -> Optional
         return float(pt[0])
     bx, _by, bw, _bh = det["bbox"]
     return float(bx + bw) if move_sign >= 0 else float(bx)
+
+
+def estimate_nose_trajectory_extent_u_s(
+    frame_records: list[dict], runs: list[dict], pad_s: float = 4.0
+) -> Optional[tuple[float, float, float]]:
+    """Typical nose extent along the half-scale panorama u axis over the detected runs.
+
+    Returns (lo, hi, direction) with lo/hi = median over runs of the 3rd / 97th nose-u percentile and
+    direction = +1 when the mouse travels toward larger u. Used as an independent prior for the
+    ladder_model.json registration (start gate ~ trajectory start, goal gate inside the span).
+    """
+    los: list[float] = []
+    his: list[float] = []
+    dirs: list[float] = []
+    for run in runs:
+        t_lo = float(run["start_time"]) - pad_s
+        t_hi = float(run["end_time"]) + pad_s
+        recs = [r for r in frame_records if r.get("det") is not None and t_lo <= float(r["sec"]) <= t_hi]
+        if len(recs) < 8:
+            continue
+        cu = np.array([float(r["ox_s"]) + 0.5 * float(r["det"]["center"][0]) for r in recs], dtype=np.float64)
+        n_q = max(2, len(cu) // 5)
+        d = 1.0 if float(np.median(cu[-n_q:])) >= float(np.median(cu[:n_q])) else -1.0
+        nu = []
+        for r in recs:
+            nx = _det_nose_x(r["det"], d)
+            if nx is not None:
+                nu.append(float(r["ox_s"]) + 0.5 * nx)
+        if len(nu) < 8:
+            continue
+        los.append(float(np.percentile(nu, 3)))
+        his.append(float(np.percentile(nu, 97)))
+        dirs.append(d)
+    if not los:
+        return None
+    direction = 1.0 if sum(dirs) >= 0 else -1.0
+    return float(np.median(los)), float(np.median(his)), direction
 
 
 def compute_ladder_gate_timing(
@@ -3209,6 +3265,8 @@ def analyze_moving_camera_video(
                 g_hi = 0.5 * max(float(np.median(rs_vals)), float(np.median(rf_vals)))
                 if g_hi - g_lo >= 0.25 * pw_s:
                     gate_hint = (g_lo, g_hi)
+            traj = estimate_nose_trajectory_extent_u_s(frame_records, runs)
+            pref_flip = getattr(roi_cfg, "ladder_flipped", False) if roi_cfg is not None else False
             ladder_reg = lg_mod.register_ladder_model_to_panorama(
                 pano_info["pano_gray_s"],
                 pano_info["pano_valid_s"],
@@ -3217,7 +3275,16 @@ def analyze_moving_camera_video(
                 ladder_model,
                 ps=0.5,
                 gate_hint_u_s=gate_hint,
+                trajectory_u_s=(traj[0], traj[1]) if traj is not None else None,
+                trajectory_dir=traj[2] if traj is not None else 1.0,
+                preferred_flipped=pref_flip,
             )
+            if traj is not None:
+                log_cb(
+                    f"   [LadderModel] trajectory prior u_s={traj[0]:.0f}..{traj[1]:.0f} (dir {traj[2]:+.0f}) | "
+                    f"gates u_s={ladder_reg.get('u_start_s', 0.0):.0f}..{ladder_reg.get('u_end_s', 0.0):.0f} | "
+                    f"dev={ladder_reg.get('trajectory_dev')} | margin={ladder_reg.get('candidate_margin')}"
+                )
             log_cb(
                 f"   [LadderModel] valid={ladder_reg['valid']} | rungs={ladder_reg.get('matched_rungs', 0)}/{ladder_reg.get('total_rungs', 0)} | "
                 f"empty={ladder_reg.get('clean_empties', 0)}/{ladder_reg.get('total_empties', 0)} | "

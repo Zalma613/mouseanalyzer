@@ -136,6 +136,42 @@ class TestLadderGeometry(unittest.TestCase):
                 self.assertEqual(ortho["ortho_bg"].shape[1], int(round((model.length_mm + 130.0) * 4.0)))
                 self.assertEqual(ortho["ortho_bg"].shape[0], int(round(160.0 * 4.0)))
 
+    def test_trajectory_prior_and_orientation_preference(self):
+        """Gates follow the true rungs when a mouse-trajectory prior is given (both travel directions)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model = lg.load_ladder_model(_write_sample_ladder_model(tmpdir))
+            _pano, gray, valid, rail_y_s, focal_s = _make_synthetic_cyl_panorama(model, flipped=False)
+            # synthetic gates at u 420 / 1180 -> nose extent consistent with TRAJ_*_FRAC
+            span = (1180.0 - 420.0) / (lg.TRAJ_GOAL_FRAC - lg.TRAJ_START_FRAC)
+            lo = 420.0 - lg.TRAJ_START_FRAC * span
+            reg = lg.register_ladder_model_to_panorama(
+                gray, valid, rail_y_s, focal_s, model, ps=0.5,
+                trajectory_u_s=(lo, lo + span), trajectory_dir=1.0, preferred_flipped=False,
+            )
+            self.assertTrue(reg["valid"], reg)
+            self.assertFalse(reg["flipped"])
+            self.assertLess(abs(reg["u_start_s"] - 420.0), 4.0)
+            self.assertLess(abs(reg["u_end_s"] - 1180.0), 4.0)
+            self.assertLess(reg["trajectory_dev"], 0.02)
+            self.assertIsNotNone(reg["candidate_margin"])
+
+            # mouse walking toward smaller u: the start box is on the right
+            hi = 1180.0 + lg.TRAJ_START_FRAC * span
+            reg2 = lg.register_ladder_model_to_panorama(
+                gray, valid, rail_y_s, focal_s, model, ps=0.5,
+                trajectory_u_s=(hi - span, hi), trajectory_dir=-1.0,
+            )
+            self.assertTrue(reg2["valid"], reg2)
+            self.assertLess(abs(reg2["u_start_s"] - 420.0), 4.0)
+            self.assertLess(abs(reg2["u_end_s"] - 1180.0), 4.0)
+
+            # a too short trajectory is ignored (falls back to the free search)
+            reg3 = lg.register_ladder_model_to_panorama(
+                gray, valid, rail_y_s, focal_s, model, ps=0.5, trajectory_u_s=(600.0, 700.0)
+            )
+            self.assertTrue(reg3["valid"])
+            self.assertNotIn("trajectory_dev", reg3)
+
     def test_load_ladder_model_video_ancestors_and_bundled_default(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

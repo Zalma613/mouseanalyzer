@@ -385,6 +385,14 @@ def project_rungs_to_frame(
     return visible
 
 
+# Expected gate positions as fractions of the mouse-nose extent along the panorama (start box exit
+# .. deepest point reached in the goal box); measured on cleanly registered 1st-round recordings.
+TRAJ_START_FRAC = 0.025
+TRAJ_GOAL_FRAC = 0.755
+TRAJ_PENALTY = 0.6
+ORIENT_PENALTY = 0.08
+
+
 def register_ladder_model_to_panorama(
     pano_gray_s: np.ndarray,
     pano_valid_s: np.ndarray,
@@ -394,8 +402,22 @@ def register_ladder_model_to_panorama(
     forced_flipped: Optional[bool] = None,
     ps: float = 0.5,
     gate_hint_u_s: Optional[tuple[float, float]] = None,
+    trajectory_u_s: Optional[tuple[float, float]] = None,
+    preferred_flipped: Optional[bool] = None,
+    trajectory_dir: float = 1.0,
 ) -> dict[str, Any]:
-    """Match the irregular rung spacing of `ladder_model.json` onto the panorama."""
+    """Match the irregular rung spacing of `ladder_model.json` onto the panorama.
+
+    The rung pattern is nearly periodic (20 mm grid with a few 10 mm doublets), so on a ghosted
+    panorama several offsets/scales score almost equally. `trajectory_u_s` = (lo, hi) is the
+    typical horizontal extent of the mouse nose in panorama px (start box exit .. deepest point in
+    the goal box). When given, the search is confined to gate positions consistent with it and the
+    candidates are ranked by pattern score minus a small penalty for deviating from the expected
+    gate positions (start gate ~ at the start of the trajectory, goal gate ~76% along it).
+    `trajectory_dir` = -1 when the mouse travels toward smaller panorama u (start box on the right).
+    `preferred_flipped`: the rig's usual ladder orientation; the other orientation must beat it by
+    `ORIENT_PENALTY` (the near-periodic pattern discriminates orientation only weakly).
+    """
     ph, pw = pano_gray_s.shape[:2]
     L_mm = float(model.length_mm)
 
@@ -410,7 +432,6 @@ def register_ladder_model_to_panorama(
     if float(np.max(sig_raw)) <= 0.0:
         return {"valid": False, "reason": "empty_signal"}
 
-    sig_coarse = gaussian_filter1d(sig_raw, sigma=max(6.5, pw * 0.0045))
     sig_med = gaussian_filter1d(sig_raw, sigma=2.2)
     sig_fine = gaussian_filter1d(sig_raw, sigma=0.9)
     xs_idx = np.arange(pw, dtype=np.float64)
@@ -422,20 +443,49 @@ def register_ladder_model_to_panorama(
         gate_hint_u_s is not None
         and (float(gate_hint_u_s[1]) - float(gate_hint_u_s[0])) >= 0.25 * pw
     )
-    if use_gate_bounds:
+    min_span = 0.25 * pw  # minimum gate distance (panorama px), relaxed when the trajectory is known
+    traj_pred: Optional[tuple[float, float, float]] = None
+    if trajectory_u_s is not None:
+        t_lo, t_hi = float(trajectory_u_s[0]), float(trajectory_u_s[1])
+        t_span = t_hi - t_lo
+        # absolute floor: a wide pan (0. nap/23: whole room in the panorama) makes the ladder a
+        # small fraction of the panorama width, so a pw-relative threshold dropped the prior there
+        if t_span >= max(250.0, 0.15 * pw):
+            if trajectory_dir >= 0:
+                traj_pred = (t_lo + TRAJ_START_FRAC * t_span, t_lo + TRAJ_GOAL_FRAC * t_span, t_span)
+            else:
+                traj_pred = (t_hi - TRAJ_GOAL_FRAC * t_span, t_hi - TRAJ_START_FRAC * t_span, t_span)
+            use_gate_bounds = False
+    if traj_pred is not None:
+        t_span = traj_pred[2]
+        # start-box side gate: -14.5% .. +11.5% of the trajectory; goal side: -20.5% .. +22.5%
+        if trajectory_dir >= 0:
+            us_rng, ue_rng = (-0.145, 0.115), (-0.205, 0.225)
+        else:
+            us_rng, ue_rng = (-0.225, 0.205), (-0.115, 0.145)
+        us_lo = max(1.0, traj_pred[0] + us_rng[0] * t_span)
+        us_hi = min(pw - 20.0, traj_pred[0] + us_rng[1] * t_span)
+        min_span = 0.45 * t_span
+        ue_lo = max(us_lo + min_span, traj_pred[1] + ue_rng[0] * t_span)
+        ue_hi = min(pw - 2.0, traj_pred[1] + ue_rng[1] * t_span)
+        u_s_grid = np.arange(us_lo, us_hi, 2.5)
+        ue_direct_grid = np.arange(ue_lo, ue_hi, 2.5)
+    elif use_gate_bounds:
         g_lo, g_hi = float(gate_hint_u_s[0]), float(gate_hint_u_s[1])
         # A 53 cm ladder sits inside (or slightly overlapping) the 53-60 cm red holding-box gates
         us_lo = max(1.0, g_lo - 0.03 * pw)
         us_hi = min(pw - 20.0, g_lo + 0.14 * pw)
         ue_lo = max(us_lo + 0.35 * pw, g_hi - 0.14 * pw)
         ue_hi = min(pw - 2.0, g_hi + 0.03 * pw)
-        u_s_grid = np.linspace(us_lo, us_hi, 24)
-        ue_direct_grid = np.linspace(ue_lo, ue_hi, 24)
+        u_s_grid = np.arange(us_lo, us_hi, 2.5)
+        ue_direct_grid = np.arange(ue_lo, ue_hi, 2.5)
     else:
         us_lo, us_hi = 1.0, pw - 20.0
         ue_lo, ue_hi = 1.0, pw - 2.0
-        u_s_grid = np.linspace(pw * 0.06, pw * 0.45, 44)
-        span_grid = np.linspace(pw * 0.35, pw * 0.80, 44)
+        # ~2.5 px steps: the irregular rung pattern repeats only within a few px, a coarse grid
+        # scored on a heavily smoothed signal lands in alias basins (wrong offset / scale)
+        u_s_grid = np.arange(pw * 0.06, pw * 0.45, 2.5)
+        span_grid = np.arange(pw * 0.35, pw * 0.80, 2.5)
         ue_direct_grid = None
 
     u_c_grid = np.linspace(max(pw * 0.25, u_v_est - pw * 0.12), min(pw * 0.75, u_v_est + pw * 0.12), 5)
@@ -449,7 +499,7 @@ def register_ladder_model_to_panorama(
             ts_vec = np.tan((u_s_grid - uc) / focal_s)
             for us_val, ts in zip(u_s_grid, ts_vec, strict=True):
                 ue_vals = ue_direct_grid if ue_direct_grid is not None else (us_val + span_grid)
-                valid_span = (ue_vals > us_val + 0.25 * pw) & (ue_vals <= (pw - 4.0))
+                valid_span = (ue_vals > us_val + min_span) & (ue_vals <= (pw - 4.0))
                 if not np.any(valid_span):
                     continue
                 ue_sub = ue_vals[valid_span]
@@ -457,17 +507,18 @@ def register_ladder_model_to_panorama(
                 alphas = (te_vec - ts) / L_mm  # (M,)
 
                 ur = uc + focal_s * np.arctan(alphas[:, None] * rx[None, :] + ts)  # (M, N)
-                sr = np.interp(ur, xs_idx, sig_coarse)
+                sr = np.interp(ur, xs_idx, sig_med)
                 if ex.size > 0:
                     ue_p = uc + focal_s * np.arctan(alphas[:, None] * ex[None, :] + ts)
-                    se = np.interp(ue_p, xs_idx, sig_coarse)
+                    se = np.interp(ue_p, xs_idx, sig_med)
                     scores = np.mean(sr, axis=1) - 1.15 * np.mean(se, axis=1)
                 else:
                     scores = np.mean(sr, axis=1)
 
-                idx_best = int(np.argmax(scores))
-                sc = float(scores[idx_best])
-                coarse_hits.append((sc, float(uc), float(us_val), float(ue_sub[idx_best]), float(focal_s)))
+                # keep the few best spans per start (distinct basins), not only the single best
+                top_k = np.argsort(scores)[-3:]
+                for idx_best in top_k:
+                    coarse_hits.append((float(scores[idx_best]), float(uc), float(us_val), float(ue_sub[idx_best]), float(focal_s)))
 
         if not coarse_hits:
             continue
@@ -478,7 +529,7 @@ def register_ladder_model_to_panorama(
         for item in coarse_hits:
             if all(abs(item[2] - s[2]) > 25.0 or abs(item[3] - s[3]) > 25.0 for s in top_seeds):
                 top_seeds.append(item)
-                if len(top_seeds) >= 2:
+                if len(top_seeds) >= 6:
                     break
 
         f_lo, f_hi = 0.85 * float(focal_s), 1.15 * float(focal_s)
@@ -492,7 +543,7 @@ def register_ladder_model_to_panorama(
         ):
             def _loss(params: np.ndarray) -> float:
                 uc, us, ue, fv = params
-                if fv < f_min or fv > f_max or ue <= us + pw * 0.28 or us < us_lo or us > us_hi or ue < ue_lo or ue > ue_hi:
+                if fv < f_min or fv > f_max or ue <= us + 1.1 * min_span or us < us_lo or us > us_hi or ue < ue_lo or ue > ue_hi:
                     return 10.0
                 if uc < pw * 0.15 or uc > pw * 0.85:
                     return 10.0
@@ -513,151 +564,201 @@ def register_ladder_model_to_panorama(
 
         for seed in top_seeds:
             p0 = np.array(seed[1:], dtype=np.float64)
-            r1 = minimize(_make_loss(sig_coarse), p0, method="Nelder-Mead", options={"maxiter": 250})
-            r2 = minimize(_make_loss(sig_med), r1.x, method="Nelder-Mead", options={"maxiter": 250})
+            r2 = minimize(_make_loss(sig_med), p0, method="Nelder-Mead", options={"maxiter": 250})
             r3 = minimize(_make_loss(sig_fine), r2.x, method="Nelder-Mead", options={"maxiter": 250})
             candidates.append((-float(r3.fun), bool(flipped), r3.x))
 
     if not candidates:
         return {"valid": False, "reason": "no_candidates"}
 
-    best_score, best_flipped, best_params = max(candidates, key=lambda c: c[0])
-    uc, us, ue, fv = [float(v) for v in best_params]
+    def _finalize(best_score: float, best_flipped: bool, best_params: np.ndarray, slant_k: float) -> dict[str, Any]:
+        uc, us, ue, fv = [float(v) for v in best_params]
 
-    # Re-extract rod signal using refined optical center & focal length for final sub-pixel polish
-    sig_final_raw, slant_k, _ = extract_rung_rod_signal(pano_gray_s, pano_valid_s, rail_y_s, uc, fv, ps=ps)
-    sig_final = gaussian_filter1d(sig_final_raw, sigma=0.9)
-    rx = (L_mm - model.rungs_mm)[::-1] if best_flipped else model.rungs_mm
-    ex = (L_mm - model.empties_mm)[::-1] if best_flipped else model.empties_mm
-    f_lo, f_hi = 0.85 * float(focal_s), 1.15 * float(focal_s)
+        rx = (L_mm - model.rungs_mm)[::-1] if best_flipped else model.rungs_mm
+        ex = (L_mm - model.empties_mm)[::-1] if best_flipped else model.empties_mm
+        f_lo, f_hi = 0.85 * float(focal_s), 1.15 * float(focal_s)
 
-    def _polish_loss(params: np.ndarray) -> float:
-        uc_p, us_p, ue_p, fv_p = params
-        if fv_p < f_lo or fv_p > f_hi or ue_p <= us_p + pw * 0.28 or us_p < us_lo or us_p > us_hi or ue_p < ue_lo or ue_p > ue_hi:
-            return 10.0
-        ts = np.tan((us_p - uc_p) / fv_p)
-        te = np.tan((ue_p - uc_p) / fv_p)
-        a = (te - ts) / L_mm
-        ur = uc_p + fv_p * np.arctan(a * rx + ts)
-        if ur.min() < 1.0 or ur.max() >= pw - 2.0:
-            return 10.0
-        sr = np.interp(ur, xs_idx, sig_final)
-        if ex.size > 0:
-            ue_arr = uc_p + fv_p * np.arctan(a * ex + ts)
-            se = np.interp(ue_arr, xs_idx, sig_final)
-            return -(float(np.mean(sr)) - 1.15 * float(np.mean(se)))
-        return -float(np.mean(sr))
+        def _pattern_score(params: np.ndarray, sig_arr: np.ndarray) -> float:
+            uc_p, us_p, ue_p, fv_p = [float(v) for v in params]
+            ts_p = np.tan((us_p - uc_p) / fv_p)
+            a_p = (np.tan((ue_p - uc_p) / fv_p) - ts_p) / L_mm
+            sr_p = np.interp(uc_p + fv_p * np.arctan(a_p * rx + ts_p), xs_idx, sig_arr)
+            if ex.size == 0:
+                return float(np.mean(sr_p))
+            se_p = np.interp(uc_p + fv_p * np.arctan(a_p * ex + ts_p), xs_idx, sig_arr)
+            return float(np.mean(sr_p)) - 1.15 * float(np.mean(se_p))
 
-    r_pol = minimize(_polish_loss, np.array([uc, us, ue, fv]), method="Nelder-Mead", options={"maxiter": 200})
-    if -float(r_pol.fun) >= best_score - 0.02:
-        uc, us, ue, fv = [float(v) for v in r_pol.x]
+        # Re-extract rod signal using refined optical center & focal length for final sub-pixel polish.
+        # The re-extraction can pick a worse rod slant / vanishing point than the search signal; then a
+        # correct match was scored on a degraded signal and rejected as invalid (0. nap/10:
+        # 0.48 pattern score on the search signal, -0.02 on the re-extracted one). Keep the better one.
+        sig_final_raw, slant_k_re, _ = extract_rung_rod_signal(pano_gray_s, pano_valid_s, rail_y_s, uc, fv, ps=ps)
+        sig_final = gaussian_filter1d(sig_final_raw, sigma=0.9)
+        sig_search = gaussian_filter1d(sig_raw, sigma=0.9)
+        cur = np.array([uc, us, ue, fv], dtype=np.float64)
+        if _pattern_score(cur, sig_search) > _pattern_score(cur, sig_final):
+            sig_final = sig_search
+        else:
+            slant_k = slant_k_re
 
-    ts = float(np.tan((us - uc) / fv))
-    te = float(np.tan((ue - uc) / fv))
-    alpha = (te - ts) / L_mm
-    beta = ts
+        def _polish_loss(params: np.ndarray) -> float:
+            uc_p, us_p, ue_p, fv_p = params
+            if fv_p < f_lo or fv_p > f_hi or ue_p <= us_p + 1.1 * min_span or us_p < us_lo or us_p > us_hi or ue_p < ue_lo or ue_p > ue_hi:
+                return 10.0
+            ts = np.tan((us_p - uc_p) / fv_p)
+            te = np.tan((ue_p - uc_p) / fv_p)
+            a = (te - ts) / L_mm
+            ur = uc_p + fv_p * np.arctan(a * rx + ts)
+            if ur.min() < 1.0 or ur.max() >= pw - 2.0:
+                return 10.0
+            sr = np.interp(ur, xs_idx, sig_final)
+            if ex.size > 0:
+                ue_arr = uc_p + fv_p * np.arctan(a * ex + ts)
+                se = np.interp(ue_arr, xs_idx, sig_final)
+                return -(float(np.mean(sr)) - 1.15 * float(np.mean(se)))
+            return -float(np.mean(sr))
 
-    reg: dict[str, Any] = {
-        "valid": False,
-        "flipped": best_flipped,
-        "u_c_s": uc,
-        "u_start_s": us,
-        "u_end_s": ue,
-        "focal_s": fv,
-        "alpha": alpha,
-        "beta": beta,
-        "slant_k": slant_k,
-        "length_mm": L_mm,
-        "width_mm": float(model.width_mm),
-        "start_gate_x_mm": float(model.start_gate_x_mm),
-        "end_gate_x_mm": float(model.end_gate_x_mm),
-        "model_name": model.name,
-        "source_path": model.source_path,
-    }
+        r_pol = minimize(_polish_loss, np.array([uc, us, ue, fv]), method="Nelder-Mead", options={"maxiter": 200})
+        if -float(r_pol.fun) >= best_score - 0.02:
+            uc, us, ue, fv = [float(v) for v in r_pol.x]
 
-    # Evaluate per-rung match scores and local peak residuals within +/- 5 px (0.5x scale)
-    rung_entries: list[dict[str, Any]] = []
-    residuals_px: list[float] = []
-    residuals_mm: list[float] = []
-    hit_scores: list[float] = []
-    search_rad = max(4, int(round(5.0 * (ps / 0.5))))
+        ts = float(np.tan((us - uc) / fv))
+        te = float(np.tan((ue - uc) / fv))
+        alpha = (te - ts) / L_mm
+        beta = ts
 
-    for r_id, x_mm, gap_mm in zip(
-        model.rung_ids.tolist(), model.rungs_mm.tolist(), model.gaps_mm.tolist(), strict=True
-    ):
-        u_pred = float(x_mm_to_u_s(reg, x_mm))
-        u_int = int(np.clip(round(u_pred), 0, pw - 1))
-        hit = float(np.interp(u_pred, xs_idx, sig_final))
-        hit_scores.append(hit)
+        reg: dict[str, Any] = {
+            "valid": False,
+            "flipped": best_flipped,
+            "u_c_s": uc,
+            "u_start_s": us,
+            "u_end_s": ue,
+            "focal_s": fv,
+            "alpha": alpha,
+            "beta": beta,
+            "slant_k": slant_k,
+            "length_mm": L_mm,
+            "width_mm": float(model.width_mm),
+            "start_gate_x_mm": float(model.start_gate_x_mm),
+            "end_gate_x_mm": float(model.end_gate_x_mm),
+            "model_name": model.name,
+            "source_path": model.source_path,
+        }
 
-        w0 = max(0, u_int - search_rad)
-        w1 = min(pw, u_int + search_rad + 1)
-        local_win = sig_final[w0:w1]
-        if local_win.size > 0 and float(np.max(local_win)) >= 0.20:
-            pk_idx = w0 + int(np.argmax(local_win))
-            err_px = abs(float(pk_idx) - u_pred)
-            ppm_1x = max(0.5, float(local_px_per_mm_1x(reg, u_pred)))
-            residuals_px.append(err_px)
-            residuals_mm.append(err_px * 2.0 / ppm_1x)
+        # Evaluate per-rung match scores and local peak residuals within +/- 5 px (0.5x scale)
+        rung_entries: list[dict[str, Any]] = []
+        residuals_px: list[float] = []
+        residuals_mm: list[float] = []
+        hit_scores: list[float] = []
+        search_rad = max(4, int(round(5.0 * (ps / 0.5))))
 
-        rung_entries.append(
+        for r_id, x_mm, gap_mm in zip(
+            model.rung_ids.tolist(), model.rungs_mm.tolist(), model.gaps_mm.tolist(), strict=True
+        ):
+            u_pred = float(x_mm_to_u_s(reg, x_mm))
+            u_int = int(np.clip(round(u_pred), 0, pw - 1))
+            hit = float(np.interp(u_pred, xs_idx, sig_final))
+            hit_scores.append(hit)
+
+            w0 = max(0, u_int - search_rad)
+            w1 = min(pw, u_int + search_rad + 1)
+            local_win = sig_final[w0:w1]
+            if local_win.size > 0 and float(np.max(local_win)) >= 0.20:
+                pk_idx = w0 + int(np.argmax(local_win))
+                err_px = abs(float(pk_idx) - u_pred)
+                ppm_1x = max(0.5, float(local_px_per_mm_1x(reg, u_pred)))
+                residuals_px.append(err_px)
+                residuals_mm.append(err_px * 2.0 / ppm_1x)
+
+            rung_entries.append(
+                {
+                    "id": int(r_id),
+                    "x_mm": round(float(x_mm), 2),
+                    "gap_from_prev_mm": round(float(gap_mm), 2),
+                    "u_s": round(u_pred, 2),
+                    "rail_y_s": round(float(np.interp(u_pred, xs_idx, rail_y_s)), 2),
+                    "hit_score": round(hit, 3),
+                }
+            )
+
+        matched_rungs = int(sum(1 for h_s in hit_scores if h_s >= 0.22))
+        if model.empties_mm.size > 0:
+            u_empties = np.array([x_mm_to_u_s(reg, ex_v) for ex_v in model.empties_mm], dtype=np.float64)
+            empty_scores = np.interp(u_empties, xs_idx, sig_final)
+            clean_empties = int(np.sum(empty_scores < 0.25))
+            mean_empty = float(np.mean(empty_scores))
+        else:
+            clean_empties = 0
+            mean_empty = 0.0
+
+        mean_rung = float(np.mean(hit_scores)) if hit_scores else 0.0
+        confidence = mean_rung - mean_empty
+        med_res_mm = float(np.median(residuals_mm)) if residuals_mm else 99.9
+        med_res_px = float(np.median(residuals_px)) if residuals_px else 99.9
+
+        n_rungs = len(model.rungs_mm)
+        n_empties = len(model.empties_mm)
+        std_ok = (
+            confidence >= 0.16
+            and matched_rungs >= int(np.ceil(0.60 * n_rungs))
+            and (n_empties == 0 or clean_empties >= int(np.ceil(0.60 * n_empties)))
+        )
+        high_conf_partial_ok = (
+            confidence >= 0.24
+            and matched_rungs >= int(np.ceil(0.50 * n_rungs))
+            and (n_empties > 0 and clean_empties >= int(np.ceil(0.80 * n_empties)))
+        )
+        is_valid = (std_ok or high_conf_partial_ok) and med_res_mm <= 3.0
+
+        reg.update(
             {
-                "id": int(r_id),
-                "x_mm": round(float(x_mm), 2),
-                "gap_from_prev_mm": round(float(gap_mm), 2),
-                "u_s": round(u_pred, 2),
-                "rail_y_s": round(float(np.interp(u_pred, xs_idx, rail_y_s)), 2),
-                "hit_score": round(hit, 3),
+                "valid": bool(is_valid),
+                "confidence": round(confidence, 3),
+                "mean_rung_signal": round(mean_rung, 3),
+                "mean_empty_signal": round(mean_empty, 3),
+                "matched_rungs": matched_rungs,
+                "total_rungs": n_rungs,
+                "clean_empties": clean_empties,
+                "total_empties": n_empties,
+                "median_residual_px": round(med_res_px, 2),
+                "median_residual_mm": round(med_res_mm, 2),
+                "start_gate_u_s": round(float(x_mm_to_u_s(reg, model.start_gate_x_mm)), 2),
+                "end_gate_u_s": round(float(x_mm_to_u_s(reg, model.end_gate_x_mm)), 2),
+                "rungs": rung_entries,
             }
         )
+        return reg
 
-    matched_rungs = int(sum(1 for h_s in hit_scores if h_s >= 0.22))
-    if model.empties_mm.size > 0:
-        u_empties = np.array([x_mm_to_u_s(reg, ex_v) for ex_v in model.empties_mm], dtype=np.float64)
-        empty_scores = np.interp(u_empties, xs_idx, sig_final)
-        clean_empties = int(np.sum(empty_scores < 0.25))
-        mean_empty = float(np.mean(empty_scores))
-    else:
-        clean_empties = 0
-        mean_empty = 0.0
+    def _rank_key(c: tuple[float, bool, np.ndarray]) -> float:
+        key = c[0]
+        if preferred_flipped is not None and bool(c[1]) != bool(preferred_flipped):
+            key -= ORIENT_PENALTY
+        if traj_pred is not None:
+            dev = (abs(float(c[2][1]) - traj_pred[0]) + abs(float(c[2][2]) - traj_pred[1])) / traj_pred[2]
+            key -= TRAJ_PENALTY * dev
+        return key
 
-    mean_rung = float(np.mean(hit_scores)) if hit_scores else 0.0
-    confidence = mean_rung - mean_empty
-    med_res_mm = float(np.median(residuals_mm)) if residuals_mm else 99.9
-    med_res_px = float(np.median(residuals_px)) if residuals_px else 99.9
-
-    n_rungs = len(model.rungs_mm)
-    n_empties = len(model.empties_mm)
-    std_ok = (
-        confidence >= 0.16
-        and matched_rungs >= int(np.ceil(0.60 * n_rungs))
-        and (n_empties == 0 or clean_empties >= int(np.ceil(0.60 * n_empties)))
-    )
-    high_conf_partial_ok = (
-        confidence >= 0.24
-        and matched_rungs >= int(np.ceil(0.50 * n_rungs))
-        and (n_empties > 0 and clean_empties >= int(np.ceil(0.80 * n_empties)))
-    )
-    is_valid = (std_ok or high_conf_partial_ok) and med_res_mm <= 3.0
-
-    reg.update(
-        {
-            "valid": bool(is_valid),
-            "confidence": round(confidence, 3),
-            "mean_rung_signal": round(mean_rung, 3),
-            "mean_empty_signal": round(mean_empty, 3),
-            "matched_rungs": matched_rungs,
-            "total_rungs": n_rungs,
-            "clean_empties": clean_empties,
-            "total_empties": n_empties,
-            "median_residual_px": round(med_res_px, 2),
-            "median_residual_mm": round(med_res_mm, 2),
-            "start_gate_u_s": round(float(x_mm_to_u_s(reg, model.start_gate_x_mm)), 2),
-            "end_gate_u_s": round(float(x_mm_to_u_s(reg, model.end_gate_x_mm)), 2),
-            "rungs": rung_entries,
-        }
-    )
-    return reg
+    ranked = sorted(candidates, key=_rank_key, reverse=True)
+    margin = None
+    for c in ranked[1:]:
+        if abs(float(c[2][1]) - float(ranked[0][2][1])) > 12.0 or abs(float(c[2][2]) - float(ranked[0][2][2])) > 12.0:
+            margin = round(_rank_key(ranked[0]) - _rank_key(c), 3)
+            break
+    result = None
+    for sc, fl, prm in ranked[:4]:
+        cand = _finalize(sc, fl, prm, slant_k)
+        if result is None:
+            result = cand
+        if cand.get("valid"):
+            result = cand
+            break
+    result["candidate_margin"] = margin
+    if traj_pred is not None:
+        result["trajectory_u_s"] = [round(float(trajectory_u_s[0]), 1), round(float(trajectory_u_s[1]), 1)]
+        result["trajectory_dev"] = round(
+            (abs(result["u_start_s"] - traj_pred[0]) + abs(result["u_end_s"] - traj_pred[1])) / traj_pred[2], 3
+        )
+    return result
 
 
 def x_mm_to_ortho_x(ortho_info: dict[str, Any], x_mm: float | np.ndarray) -> float | np.ndarray:

@@ -1129,7 +1129,15 @@ class TestHotpadEngine(unittest.TestCase):
         far = dict(base, latency_mode="reaction", events=[ev(hpe.EVENT_REARING, 5.0)])
         self.assertAlmostEqual(hpe.recompute_hotpad_timings(far)["summary"]["animal_time_s"], 14.5)
 
-        cut = dict(base, t_end_sec=32.0, cutoff_reached=True, latency_mode="reaction")
+        # A bout that began 3.9 s before the removal and is still going on counts; a 12 s climb does not
+        ongoing = dict(base, latency_mode="reaction", events=[
+            {"type_code": hpe.EVENT_REARING, "start_video_s": 12.6, "end_video_s": 16.4, "peak_video_s": 14.0, "valid": True}])
+        self.assertAlmostEqual(hpe.recompute_hotpad_timings(ongoing)["summary"]["animal_time_s"], 10.6)
+        climb = dict(base, latency_mode="reaction", events=[
+            {"type_code": hpe.EVENT_REARING, "start_video_s": 4.0, "end_video_s": 16.4, "peak_video_s": 9.0, "valid": True}])
+        self.assertAlmostEqual(hpe.recompute_hotpad_timings(climb)["summary"]["animal_time_s"], 14.5)
+
+        cut = dict(base, t_end_sec=32.0, cutoff_reached=True, latency_mode="reaction", score_cap_sec=0)
         self.assertAlmostEqual(hpe.recompute_hotpad_timings(cut)["summary"]["animal_time_s"], 30.0)
 
     def test_trial_observation_flags_missing_placement_and_removal(self):
@@ -1160,10 +1168,63 @@ class TestHotpadEngine(unittest.TestCase):
             "removal_observed": False, "trial_warnings": ["Kivétel nem látszik (a videó előbb ér véget)"],
             "events": [],
         }
-        sm = hpe.recompute_hotpad_timings(res)["summary"]
+        sm = hpe.recompute_hotpad_timings(dict(res, score_cap_sec=0))["summary"]
         self.assertAlmostEqual(sm["animal_time_s"], 26.1, delta=0.01)
         self.assertIn("Videó vége", sm["animal_time_source"])
         self.assertIn("Kivétel nem látszik", sm["warnings"])
+        # with the default 20 s scoring cap the censored 26.1 s is a valid 20 s
+        sm20 = hpe.recompute_hotpad_timings(dict(res))["summary"]
+        self.assertAlmostEqual(sm20["animal_time_s"], 20.0)
+        self.assertTrue(sm20["animal_time_source"].startswith("Max 20 s"))
+
+    def test_score_cap_20s_keeps_raw_removal_latency(self):
+        res = {"t0_sec": 2.0, "t_end_sec": 24.4, "duration_s": 30.0, "cutoff_sec": 30.0, "cutoff_reached": False,
+               "events": []}
+        sm = hpe.recompute_hotpad_timings(dict(res))["summary"]
+        self.assertAlmostEqual(sm["animal_time_s"], 20.0)
+        self.assertIn("Kivétel: 22.40 s", sm["animal_time_source"])
+        self.assertAlmostEqual(sm["removal_latency_s"], 22.4)
+        below = hpe.recompute_hotpad_timings(dict(res, t_end_sec=18.0))["summary"]
+        self.assertAlmostEqual(below["animal_time_s"], 16.0)
+        self.assertEqual(below["animal_time_source"], "Kivétel")
+        cut = hpe.recompute_hotpad_timings(dict(res, t_end_sec=33.0, cutoff_reached=True))["summary"]
+        self.assertAlmostEqual(cut["animal_time_s"], 20.0)
+        self.assertIn("Cutoff", cut["animal_time_source"])
+
+
+class TestStretchedWallRearing(unittest.TestCase):
+    def _feats(self, n=300, fps=30.0):
+        one = np.ones(n, dtype=np.float64)
+        return {
+            "secs": np.arange(n) / fps,
+            "baseline_bl": 100.0 * one,
+            "body_len_ratio": 1.0 * one, "torso_major_ratio": 1.0 * one, "torso_aspect": 3.0 * one,
+            "aspect": 3.0 * one, "head_scale_ratio": 1.0 * one, "ear_dist_ratio": 1.0 * one,
+            "head_sil_ratio": 0.9 * one, "head_tri_ratio": one.copy(), "nose_protrusion_ratio": one.copy(),
+            "head_missing_flag": 0.0 * one, "over_wall_frac": 0.0 * one, "nose_hip_ratio": one.copy(),
+            "spine_bend_deg": 5.0 * one, "wall_dist_bl": 0.2 * one, "wall_dist_px": 20.0 * one,
+            "center_speed_bl": 0.3 * one, "head_rel_speed_bl": 0.1 * one, "body_accel_bl": 0.5 * one,
+            "disp_02s_bl": 0.02 * one, "head_outward_cos": 0.0 * one, "bright_head_ratio": one.copy(),
+            "area_ratio": one.copy(), "pink_score": 0.0 * one, "cx": 100.0 * one, "cy": 100.0 * one,
+            "hx": 100.0 * one, "hy": 60.0 * one,
+        }
+
+    def test_short_stretched_rearing_detected_and_wall_walk_ignored(self):
+        f = self._feats()
+        sl = slice(120, 133)  # 0.4 s: against the wall, head raised (enlarged silhouette)
+        f["wall_dist_bl"][sl] = 0.0
+        f["over_wall_frac"][sl] = 0.08
+        f["head_sil_ratio"][sl] = 1.6
+        sl2 = slice(200, 240)  # walking along the wall, head at normal size -> no rearing
+        f["wall_dist_bl"][sl2] = 0.0
+        f["over_wall_frac"][sl2] = 0.06
+        recs = [{"frame_idx": i} for i in range(len(f["secs"]))]
+        evs = hpe.detect_hotpad_events(f, recs, t0_sec=0.0, t_end_sec=9.9, use_ml_classifier=False)
+        rear = [e for e in evs if e["type_code"] == hpe.EVENT_REARING]
+        self.assertEqual(len(rear), 1, rear)
+        self.assertAlmostEqual(rear[0]["start_rel_s"], 4.0, delta=0.1)
+        self.assertGreaterEqual(rear[0]["duration_s"], 0.3)
+
 
 if __name__ == "__main__":
     unittest.main()

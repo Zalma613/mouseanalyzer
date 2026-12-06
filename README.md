@@ -119,7 +119,19 @@ ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geomet
 
 ---
 
-## 📦 Release Notes (`v1.6.9`)
+## 📦 Release Notes (`v1.6.10`)
+
+* **🪜 Robust ladder registration (`ladder_geometry.py` · `register_ladder_model_to_panorama`):** the 1st-round batch showed that the `ladder_model.json` match failed or landed on a periodic alias on about half of the recordings (ghosted rods, a 20 mm rung grid with only a few 10 mm doublets), so those runs fell back to heuristic timing. Now:
+  * the mouse nose trajectory over the detected runs (`estimate_nose_trajectory_extent_u_s`) is an independent prior: the search is confined to gate positions consistent with it and candidates are ranked by pattern score minus a small deviation penalty (`trajectory_dev`, `candidate_margin` logged and saved);
+  * fine 2.5 px coarse grid, several basins per start, and the final score keeps the better of the search / re-extracted rod signal (`0. nap/10`: −0.02 → 0.62 confidence);
+  * the rig's usual orientation is preferred (`preferred_flipped`, roi_cfg `ladder_flipped`, default unflipped); wide pans (whole room in the panorama) keep the prior (absolute span floor).
+  * Result: 58/58 registrations valid, all unflipped; 166/179 runs timed by the nose gates (the rest — the nose never crosses both gates inside the detected run — are flagged `HEURISTIC_*`).
+* **🦶 Missed paw slips (`moving_camera_engine.py` · `detect_panorama_bg_dip`):** a leg hanging through the ladder below the pose bounding box was discarded by a "too far below the mouse" guard; the guard is now relative to the fault line as well. A blob far below a confidently tracked nose is labelled as a paw, not a nose poke (`0. nap/10` run 3 @ 103.84 s: missed → `FOREPAW`).
+* **🔥 Hotpad scoring cap (`hotpad_engine.py`, `--score-cap`):** the animal may stay on the plate up to the 30 s cutoff, but the reported animal time is capped at **20 s** (`Allat_Ideje_mp` = 20, source e.g. `Max 20 s (Kivétel: 22.41 s)`; raw removal time stays in `Kivetel_Latencia_mp`). A recording that ends after 20 s without the removal is then a valid 20 s.
+* **🔥 Stretched wall / tube rearing:** body stays long from above, only a small part reaches over the plate edge, but the mouse is at the wall with an enlarged head silhouette → now detected, including 0.3–0.5 s bouts. Pre-removal reaction also accepts a bout still ongoing when the window opens (up to 2× the window).
+* **✅ Verified:** full 1st round on macOS — 37 hotpad videos and 61 ladder recordings (58 moving-camera recordings, 179 runs, 35 time-stamped paw faults reviewed on the fault sheets); 91 unit tests pass. Change report: `docs/MouseAnalyzer_v1.6.10_valtozasnaplo.pdf`.
+
+### Previous Release (`v1.6.9`)
 
 * **🪜 Ladder metrics on the calibrated window (`moving_camera_engine.py` · `_recompute_run_metrics_in_gate_window`):** after the v1.6.8 nose-gate timing, path length, average / max speed, freezes, micro-hesitations, net moving time, velocity CV, jerk, postural sway, the Start/Middle/Goal zone times and the plotted trajectory are now recomputed on exactly the same start→goal window, with distances on the ladder-millimetre axis. Before, they still described the longer heuristic window (e.g. `0. nap/9` run 1: 7.32 s transit but 16 s of zone time and 77 cm path on a 53 cm ladder → now 7.32 s / 7.32 s / 52 cm).
 * **🔥 Hotpad: censored trials are flagged (`hotpad_engine.py` · `assess_trial_observation`):** new `Figyelmeztetes` column. If the camera reaches the plate after the mouse is already on it, the placement is not observed (t0 uncertain, latency under-estimated); if the recording stops before the mouse is taken out, the animal time source becomes `Videó vége (≥, nincs kivétel)` instead of `Kivétel`. Frames flagged as "hand" while the camera moves / settles no longer count as a placement.

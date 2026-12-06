@@ -26,6 +26,7 @@ LATENCY_MODE_REMOVAL = "removal"
 LATENCY_MODE_REACTION = "reaction"
 LATENCY_MODES = (LATENCY_MODE_REMOVAL, LATENCY_MODE_REACTION)
 DEFAULT_LATENCY_MODE = LATENCY_MODE_REMOVAL
+DEFAULT_SCORE_CAP_SEC = 20.0  # reported animal time is capped here (protocol: > 20 s is scored as 20 s)
 DEFAULT_REACTION_WINDOW_S = 3.0  # a reaction counts as "pre-removal" within this many s of t_end
 DEFAULT_DLC_MODEL = "hrnet_w32"
 DEFAULT_SAM_MODEL = "sam2.1_t.pt"
@@ -2659,7 +2660,18 @@ def detect_hotpad_events(
     # elongated (it stretches up the tube), so the foreshortening cues above miss it; a large,
     # sustained share of the torso lying beyond the plate edge is the reliable cue.
     rear_climb = (over_wall >= (0.18 - 0.03 * (sens - 1.0))) & (spd <= 1.20)
-    rear_raw = active & (~normal_4paw) & (rear_wall | rear_free | rear_climb)
+    # Stretched wall / tube rearing: from above the body stays long (no foreshortening) and only a
+    # small part of it reaches beyond the plate edge, but the mouse is against the wall and its head
+    # silhouette is clearly enlarged (head raised toward the camera). Missed by the cues above
+    # (1st-round félidő 14 / 16: 0.5-1.5 s rearings right before removal went undetected).
+    rear_stretch = (
+        (w_bl <= 0.04)
+        & (over_wall >= 0.04)
+        & (hsil_r >= (1.25 - 0.05 * (sens - 1.0)))
+        & (spd <= 1.0)
+    )
+    rear_raw = active & (rear_stretch | ((~normal_4paw) & (rear_wall | rear_free | rear_climb)))
+
 
     head_enlarge = np.maximum(hs_r, ed_r)
     rear_score_raw = np.clip(
@@ -2684,6 +2696,8 @@ def detect_hotpad_events(
     rear_score_raw = np.maximum(rear_score_raw, rear_vert_score)
     rear_climb_score = np.where(rear_climb, np.clip(0.60 + 0.40 * (over_wall - 0.18) / 0.20, 0.0, 1.0), 0.0)
     rear_score_raw = np.maximum(rear_score_raw, rear_climb_score)
+    rear_stretch_score = np.where(rear_stretch, np.clip(0.60 + 0.40 * (hsil_r - 1.25) / 0.45, 0.0, 1.0), 0.0)
+    rear_score_raw = np.maximum(rear_score_raw, rear_stretch_score)
 
     # 2. PAW_LICKING: stationary + compact/rounded + head shrinks / tucks under / disappears
     stationary = spd <= (0.68 + 0.14 * (sens - 1.0))
@@ -2760,6 +2774,21 @@ def detect_hotpad_events(
     )
     jump_score = np.clip(0.45 * (spd / 5.5) + 0.35 * (acc / 45.0) + 0.20 * (disp_02 / 0.70), 0.0, 1.0)
 
+    # Short stretched wall/tube rearings (0.3-0.5 s) are real but the 0.35 s smoothing + 0.5 s minimum
+    # duration erase them: accept them on their own (unsmoothed) mask with a 0.3 s minimum.
+    stretch_mask = active & post_settle & rear_stretch
+    if np.any(stretch_mask):
+        acc_mask = np.zeros(n, dtype=bool)
+        for s_i, e_i, _p, _c in _merge_intervals(rear_mask, rear_score, secs, min_dur_s=0.50, merge_gap_s=merge_gap_s):
+            acc_mask[s_i:e_i + 1] = True
+        for s_i, e_i, _p, _c in _merge_intervals(stretch_mask, rear_stretch_score, secs, min_dur_s=0.30, merge_gap_s=0.20):
+            acc_mask[s_i:e_i + 1] = True
+        rear_mask = acc_mask
+        rear_score = np.maximum(rear_score, np.where(stretch_mask, rear_stretch_score, 0.0))
+        rear_min_dur = 0.30
+    else:
+        rear_min_dur = 0.50
+
     # Disambiguate overlapping rearing vs paw-licking frames by stronger score
     both_rl = rear_mask & lick_mask
     if np.any(both_rl):
@@ -2769,7 +2798,7 @@ def detect_hotpad_events(
 
     candidates = []
     for code, mask, sc_arr, min_dur in [
-        (EVENT_REARING, rear_mask, rear_score, 0.50),
+        (EVENT_REARING, rear_mask, rear_score, rear_min_dur),
         (EVENT_PAW_LICKING, lick_mask, lick_score, 0.50),
         (EVENT_JUMP_FLINCH, jump_mask, jump_score, 0.10),
     ]:
@@ -2994,9 +3023,19 @@ def recompute_hotpad_timings(res: dict[str, Any], new_t0_sec: Optional[float] = 
     if mode not in LATENCY_MODES:
         mode = DEFAULT_LATENCY_MODE
     removal_lat = min(cutoff, max(0.0, t_end - t0))
+    # A reaction that started shortly before the window but is still going on when the window opens
+    # counts too (félidő 8. egér: rearing 10.6-14.4 s, removal 14.6 s, hand-timed 11.85 s); very long
+    # bouts (> 2x window before the removal, e.g. sustained climbing) do not.
     pre_removal = [
         e for e in valid_events
-        if (t_end - win - 0.05) <= float(e["start_video_s"]) <= (t_end + 0.05)
+        if float(e["start_video_s"]) <= (t_end + 0.05)
+        and (
+            float(e["start_video_s"]) >= (t_end - win - 0.05)
+            or (
+                float(e.get("end_video_s", e["start_video_s"])) >= (t_end - win - 0.05)
+                and float(e["start_video_s"]) >= (t_end - 2.0 * win - 0.05)
+            )
+        )
     ]
     last_react = max(pre_removal, key=lambda e: float(e["start_video_s"])) if pre_removal else None
     if res.get("cutoff_reached"):
@@ -3008,6 +3047,14 @@ def recompute_hotpad_timings(res: dict[str, Any], new_t0_sec: Optional[float] = 
         animal_time, source = float(last_react["start_rel_s"]), f"Reakció ({last_react['type_label_hu']})"
     else:
         animal_time, source = removal_lat, "Kivétel"
+    # Scoring cap: the animal may stay on the plate up to `cutoff_sec` (30 s), but anything longer
+    # than `score_cap_sec` (20 s) is scored as 20 s. A recording that stops after the cap is then no
+    # longer censored. 0 / None disables the cap.
+    cap_raw = res.get("score_cap_sec", DEFAULT_SCORE_CAP_SEC)
+    score_cap = float(cap_raw) if cap_raw else 0.0
+    if score_cap > 0.0 and animal_time >= score_cap - 1e-6:
+        source = f"Max {score_cap:g} s ({source}: {animal_time:.2f} s)"
+        animal_time = score_cap
     res["latency_mode"] = mode
     res["summary"].update({
         "removal_latency_s": removal_lat,
@@ -3037,6 +3084,7 @@ def analyze_hotpad_video(
     stride: int = 1,
     latency_mode: str = DEFAULT_LATENCY_MODE,
     reaction_window_s: float = DEFAULT_REACTION_WINDOW_S,
+    score_cap_sec: Optional[float] = DEFAULT_SCORE_CAP_SEC,
     uid: Optional[str] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     status_cb: Optional[Callable[[str], None]] = None,
@@ -3231,6 +3279,7 @@ def analyze_hotpad_video(
         "stride": stride,
         "duration_s": presence["duration_s"],
         "cutoff_sec": float(cutoff_sec),
+        "score_cap_sec": float(score_cap_sec) if score_cap_sec else 0.0,
         "latency_mode": latency_mode,
         "reaction_window_s": float(reaction_window_s),
         "t0_sec": t0_sec,

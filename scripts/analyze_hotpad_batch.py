@@ -135,6 +135,7 @@ def main() -> int:
         "--latency-mode", default=hpe.DEFAULT_LATENCY_MODE, choices=list(hpe.LATENCY_MODES),
         help="Animal time: 'removal' = assistant takes the animal out (default), 'reaction' = reaction just before removal",
     )
+    parser.add_argument("--score-cap", type=float, default=hpe.DEFAULT_SCORE_CAP_SEC, help="Reported animal time is capped at this many seconds (default 20.0; 0 = no cap). The cutoff stays the max time on the plate.")
     parser.add_argument("--reaction-window", type=float, default=hpe.DEFAULT_REACTION_WINDOW_S, help="Seconds before removal searched for the pre-removal reaction (default 3.0)")
     parser.add_argument("--stride", type=int, default=1, help="Frame stride (default 1)")
     parser.add_argument("--audit-video", dest="audit_video", action="store_true", default=True, help="Write annotated audit MP4 (default)")
@@ -186,6 +187,7 @@ def main() -> int:
             stride=args.stride,
             latency_mode=args.latency_mode,
             reaction_window_s=args.reaction_window,
+            score_cap_sec=args.score_cap,
             log_cb=print,
         )
         if res is not None:
