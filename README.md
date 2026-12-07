@@ -119,7 +119,18 @@ ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geomet
 
 ---
 
-## 📦 Release Notes (`v1.6.10`)
+## 📦 Release Notes (`v1.6.11`)
+
+* **🎬 Several animals in one hotpad recording (`scripts/split_hotpad_multi.py`):** 2nd-round takes such as `1-5Diab.MOV`, `6-10Kontroll.MOV`, `19,20Kontroll.MOV` hold one trial per animal. The splitter reads the animal IDs from the file name (`1-5` → 1…5, `19,20`, the rest of the name is kept as a suffix), finds the trials from a motion signal (plate pixels changing between ~0.2 s samples, held ±3 s — a static background fails because droppings accumulate and the exposure jumps), drops short start/stop bursts of the camera, cuts one clip per trial with stream copy (padded into the empty gaps) and links single-animal files unchanged, so the output folder goes straight into `analyze_hotpad_batch.py --videos`. `_felosztas.csv` lists every clip with its source time range; a trial count that does not match the IDs is cut as `<name>_trial<k>` and flagged.
+  ```bash
+  python scripts/split_hotpad_multi.py --videos "<recordings>" --out "<clips>"
+  python scripts/analyze_hotpad_batch.py --videos "<clips>" --out "<results>"
+  ```
+* **💡 Room-light changes (`hotpad_engine.py` · `_compensate_illumination`):** a light switched on/off mid-recording made every frame look like a camera move, so t0 was found after the change (2nd round `23Diab`: 39.4 s → 2.5 s; `19Diab`: 67.2 s → 53.6 s). A per-channel gain toward the empty-plate background is measured on the walls in the four image quadrants and applied only when all quadrants agree (a mouse leaping toward the camera or a hand changes only part of them — 1st round `IMG_9253` stays 17.04 s) and the gain differs from 1 by > 8 %.
+* **⏹ Removal vs. end of recording (`assess_trial_observation`):** when the trial ends < 2 s before the last frame, the frames after t_end decide: mouse still seen → the removal was not recorded (`Videó vége`, warning); plate empty → removal (`11Diab`: lifted out at the top edge). 1st round `IMG_9245` is now correctly `Videó vége`.
+* **✅ Verified:** 1st round (37 hotpad videos) re-run: identical to v1.6.10 except `IMG_9245` (correct) and ≤ 0.06 s on two videos. 2nd round (Teams / OneDrive): 0. nap 27 files → 49 clips, 5th week 6 videos. 94 unit tests pass. Change report: `docs/MouseAnalyzer_v1.6.11_valtozasnaplo.pdf`.
+
+### Previous Release (`v1.6.10`)
 
 * **🪜 Robust ladder registration (`ladder_geometry.py` · `register_ladder_model_to_panorama`):** the 1st-round batch showed that the `ladder_model.json` match failed or landed on a periodic alias on about half of the recordings (ghosted rods, a 20 mm rung grid with only a few 10 mm doublets), so those runs fell back to heuristic timing. Now:
   * the mouse nose trajectory over the detected runs (`estimate_nose_trajectory_extent_u_s`) is an independent prior: the search is confined to gate positions consistent with it and candidates are ranked by pattern score minus a small deviation penalty (`trajectory_dev`, `candidate_margin` logged and saved);

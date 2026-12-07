@@ -573,6 +573,53 @@ def _scale_box_xywh(box: tuple[int, int, int, int], inv: float, max_w: int, max_
     return (x1, y1, x2 - x1, y2 - y1)
 
 
+def _compensate_illumination(
+    frame_bgr: np.ndarray, bg_bgr: np.ndarray, search_mask: Optional[np.ndarray] = None
+) -> np.ndarray:
+    """Per-channel gain correction of the frame toward the empty-plate background.
+
+    A room light switched on/off or an exposure / white-balance jump changes the whole scene; without
+    correction more than 42 % of the pixels differ from the background, every frame is flagged as
+    "camera moved", and the trial start is found only after the light changes back (2nd round
+    19Diab: t0 67.2 s instead of ~51 s; 23Diab: t0 39.4 s, after the removal).
+
+    The gain is measured on the cardboard walls / surroundings outside the search arena, separately
+    in the four image quadrants. A real light change shifts all of them alike; a mouse leaping toward
+    the camera or a hand covers only part of them (1st round IMG_9253: jump at 18.9 s), so when the
+    quadrant gains disagree by more than 0.12 the frame is left untouched. The gain is clipped to
+    0.7-1.45 and applied only when it differs from 1 by more than 8 %.
+    """
+    if frame_bgr is None or bg_bgr is None or frame_bgr.shape != bg_bgr.shape:
+        return frame_bgr
+    h, w = frame_bgr.shape[:2]
+    if search_mask is not None and search_mask.shape[:2] == (h, w):
+        ref = search_mask == 0
+        if int(np.count_nonzero(ref)) < 0.08 * ref.size:
+            ref = np.ones((h, w), dtype=bool)
+    else:
+        ref = np.ones((h, w), dtype=bool)
+    yy, xx = np.mgrid[0:h, 0:w]
+    gains = []
+    for qy in (yy < h // 2, yy >= h // 2):
+        for qx in (xx < w // 2, xx >= w // 2):
+            m = ref & qy & qx
+            if int(np.count_nonzero(m)) < 0.01 * ref.size:
+                continue
+            fr_med = np.median(frame_bgr[m][::3], axis=0).astype(np.float32)
+            bg_med = np.median(bg_bgr[m][::3], axis=0).astype(np.float32)
+            gains.append(bg_med / np.maximum(fr_med, 1.0))
+    if len(gains) < 2:
+        return frame_bgr
+    g = np.asarray(gains)
+    spread = float(np.max(g.mean(axis=1)) - np.min(g.mean(axis=1)))
+    if spread > 0.12:
+        return frame_bgr
+    gain = np.clip(np.median(g, axis=0), 0.7, 1.45)
+    if float(np.max(np.abs(gain - 1.0))) <= 0.08:
+        return frame_bgr
+    return np.clip(frame_bgr.astype(np.float32) * gain[None, None, :], 0, 255).astype(np.uint8)
+
+
 def _detect_hand_and_mouse(
     frame_bgr: np.ndarray,
     bg_bgr: np.ndarray,
@@ -614,6 +661,7 @@ def _detect_hand_and_mouse(
         prev_c_work = prev_centroid
         h, w = orig_h, orig_w
 
+    fr_work = _compensate_illumination(fr_work, bg_work, search_mask)
     hsv = cv2.cvtColor(fr_work, cv2.COLOR_BGR2HSV)
     gray = cv2.cvtColor(fr_work, cv2.COLOR_BGR2GRAY)
     diff_bgr = cv2.absdiff(fr_work, bg_work)
@@ -2931,7 +2979,13 @@ def assess_trial_observation(
 
     post = (secs >= t_end_sec - 0.4) & (secs <= t_end_sec + 1.5)
     hand_after = bool(np.any(steady_hand[post]))
-    at_video_end = (duration_s - t_end_sec) < 0.5
+    # The trial can end a moment before the last frame (e.g. a jump flagged as hand) while the mouse
+    # is still on the plate when the recording stops (2nd round 19Diab: t_end 1 s before the end).
+    # Decide from what follows t_end: mouse still seen in most of the remaining frames -> the removal
+    # was not recorded; plate mostly empty (lifted out at the top edge, 11Diab) -> it was.
+    tail = (secs > t_end_sec + 0.1) & ~hand
+    mouse_after = bool(np.count_nonzero(tail) >= 3 and np.mean(mouse[tail]) >= 0.6)
+    at_video_end = (duration_s - t_end_sec) < 0.5 or ((duration_s - t_end_sec) < 2.0 and mouse_after)
     removal_observed = bool(cutoff_reached or hand_after or not at_video_end)
 
     warnings: list[str] = []

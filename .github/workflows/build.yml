@@ -43,7 +43,7 @@ jobs:
       - name: Run Linter & Automated Unit / Security Tests (Windows)
         shell: pwsh
         run: |
-          ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py scripts/hotpad_pose_trainer.py scripts/train_hotpad_behavior.py
+          ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py scripts/hotpad_pose_trainer.py scripts/train_hotpad_behavior.py scripts/split_hotpad_multi.py tests/test_split_hotpad.py
           python -m unittest discover -s tests -v
 
       - name: Build Windows Executable with PyInstaller
@@ -103,7 +103,7 @@ jobs:
 
       - name: Run Linter & Automated Unit / Security Tests (macOS)
         run: |
-          ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py scripts/hotpad_pose_trainer.py scripts/train_hotpad_behavior.py
+          ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py scripts/hotpad_pose_trainer.py scripts/train_hotpad_behavior.py scripts/split_hotpad_multi.py tests/test_split_hotpad.py
           python3 -m unittest discover -s tests -v
 
       - name: Build macOS .app Bundle with PyInstaller

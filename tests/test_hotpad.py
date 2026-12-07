@@ -1161,6 +1161,30 @@ class TestHotpadEngine(unittest.TestCase):
         self.assertFalse(ob2["placement_observed"])
         self.assertFalse(ob2["removal_observed"])
         self.assertEqual(len(ob2["warnings"]), 2)
+        # trial ends 1 s before the last frame, mouse still on the plate -> removal not seen;
+        # the same ending with an empty plate at the end -> removal seen
+        late = recs([(i * dt, 1.0 <= i * dt < 2.0, False, i * dt >= 1.5) for i in range(150)])
+        self.assertFalse(hpe.assess_trial_observation(late, 2.0, 14.0, 15.0, False)["removal_observed"])
+        gone = recs([(i * dt, 1.0 <= i * dt < 2.0, False, 1.5 <= i * dt < 14.2) for i in range(150)])
+        self.assertTrue(hpe.assess_trial_observation(gone, 2.0, 14.0, 15.0, False)["removal_observed"])
+        # lifted out at the top edge, a few stray "mouse" flags on the empty plate afterwards
+        stray = recs([(i * dt, 1.0 <= i * dt < 2.0, False, 1.5 <= i * dt < 14.0 or i in (146, 149))
+                      for i in range(150)])
+        self.assertTrue(hpe.assess_trial_observation(stray, 2.0, 14.0, 15.0, False)["removal_observed"])
+
+    def test_illumination_compensation(self):
+        rng = np.random.default_rng(0)
+        bg = rng.integers(60, 200, size=(60, 80, 3), dtype=np.uint8)
+        mask = np.zeros((60, 80), np.uint8)
+        mask[10:50, 20:60] = 255
+        dim = (bg.astype(np.float32) * np.array([0.7, 0.75, 0.8])).astype(np.uint8)  # room light dimmed
+        fixed = hpe._compensate_illumination(dim, bg, mask)
+        self.assertLess(float(np.mean(np.abs(fixed.astype(int) - bg.astype(int)))), 3.0)
+        same = bg.copy()
+        self.assertIs(hpe._compensate_illumination(same, bg, mask), same)  # steady light: untouched
+        leap = bg.copy()
+        leap[:, :20] = 10  # dark mouse leaping toward the camera over the left wall only
+        self.assertIs(hpe._compensate_illumination(leap, bg, mask), leap)
 
     def test_animal_time_is_marked_censored_when_removal_not_recorded(self):
         res = {
