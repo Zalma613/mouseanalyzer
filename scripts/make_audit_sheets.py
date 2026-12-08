@@ -21,13 +21,11 @@ def key(p):
     if not m:
         return (9, 0, "", 0, 0)
     eid = m.group(1)
-    d = eid.startswith("diab_")
-    rest = (eid[5:] if d else eid).split("_")
-    try:
-        n = int(rest[0])
-    except ValueError:
-        n = 999
-    return (1 if d else 0, n, "_".join(rest[1:]), int(m.group(2)), int(m.group(3)))
+    mm = re.match(r"^(?:([A-Za-z]+)_)?(\d+)(?:_(.*))?$", eid)
+    if not mm:
+        return (2, eid.lower(), 999, "", int(m.group(2)), int(m.group(3)))
+    prefix = (mm.group(1) or "").lower()
+    return (1 if prefix else 0, prefix, int(mm.group(2)), mm.group(3) or "", int(m.group(2)), int(m.group(3)))
 
 
 imgs = sorted(glob.glob(os.path.join(out_dir, "Egyed_*_eredmenyek", "*_lenyulas_*.jpg")), key=key)

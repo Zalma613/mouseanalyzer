@@ -5,9 +5,10 @@ Trains and evaluates the scikit-learn ML behavioral classifier for Hotpad
 
 Usage:
     python3 scripts/train_hotpad_behavior.py \
-        --videos "/Users/zalma/Dokumentumok/AOK/1. round/hotpad" \
+        --videos "/path/to/hotpad_videos" \
         --feedback "/path/to/hotpad_feedback.json" \
-        --out "/Users/zalma/Dokumentumok/AOK/MouseAnalyzer/assets/hotpad_behavior_clf.joblib"
+        --negatives VIDEO_X.MOV VIDEO_Y.MOV \
+        --out assets/hotpad_behavior_clf.joblib
 """
 
 from __future__ import annotations
@@ -32,11 +33,9 @@ if REPO_DIR not in sys.path:
 import hotpad_engine as hpe  # noqa: E402
 from scripts.analyze_hotpad_batch import discover_hotpad_videos  # noqa: E402
 
-DEFAULT_FEEDBACK_JSON = (
-    "/Users/zalma/.gemini/antigravity/brain/908b48bb-611c-41b5-8f34-672e6d50e251/scratch/hotpad_feedback.json"
-)
+DEFAULT_FEEDBACK_JSON = os.path.join(REPO_DIR, "hotpad_feedback.json")
 DEFAULT_OUT_JOBLIB = os.path.join(REPO_DIR, "assets", hpe.DEFAULT_HOTPAD_BEHAVIOR_MODEL)
-DEFAULT_NEGATIVES = ("27.mov", "28.mov")
+DEFAULT_NEGATIVES: tuple[str, ...] = ()  # verified negative-control videos: pass with --negatives
 
 
 def _extract_full_video_features(
@@ -283,7 +282,7 @@ def export_rf_to_npz(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train ML Hotpad behavior classifier")
-    parser.add_argument("--videos", default="/Users/zalma/Dokumentumok/AOK/1. round/hotpad", help="Hotpad video root")
+    parser.add_argument("--videos", required=True, help="Hotpad video root")
     parser.add_argument("--feedback", default=DEFAULT_FEEDBACK_JSON, help="Human review JSON path")
     parser.add_argument("--negatives", nargs="*", default=list(DEFAULT_NEGATIVES), help="Verified negative-control videos")
     parser.add_argument("--yolo-pose", default=None, help="Optional YOLO-Pose .pt path")

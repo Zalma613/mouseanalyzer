@@ -5,10 +5,10 @@ Fej nélküli (GUI nélküli) kötegelt elemzés a MouseTracker motorral.
 Használat:
     python3 scripts/batch_analyze.py --videos "/út/a/videokhoz" \
         [--out ~/Documents/MouseAnalyzer_Eredmenyek] [--mirror "/út/a/masolathoz"] \
-        [--workers 6] [--only 13_1.MOV diab_2.MOV] [--keep-existing]
+        [--workers 6] [--only 3_1.MOV B_2.MOV] [--keep-existing]
 
 Lépések:
-  1. Videók beolvasása természetes sorrendben (1, 2, ..., 20, diab_1, ..., diab_23).
+  1. Videók beolvasása természetes sorrendben (1, 2, ..., 20, majd az előtagos nevek: B_1, B_2, ...).
   2. Videónkénti automatikus kalibráció (auto_calib=True), 3 futásos L->R protokoll.
   3. Párhuzamos feldolgozás (execute_parallel_processing).
   4. Automatikus képminőség-szűrés (elmosódott / kézzel takart / háttér / statikus fokcsúcs).
@@ -23,6 +23,7 @@ import csv
 import glob
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -40,17 +41,20 @@ VIDEO_EXTS = (".mov", ".mp4", ".avi", ".mkv", ".m4v", ".mts", ".m2ts")
 
 
 def subject_key(name):
-    """Természetes rendezés: előbb a sima számok (1, 2, 13_1, ...), utána diab_N."""
+    """Természetes rendezés: előbb a sima számok (1, 2, 3_1, ...), utána az előtagos nevek (B_1, B_2, ...)."""
     b = os.path.splitext(os.path.basename(name))[0]
     if b.startswith("Egyed_") and b.endswith("_eredmenyek"):
         b = b[len("Egyed_"):-len("_eredmenyek")]
-    is_diab = b.startswith("diab_")
-    rest = (b[5:] if is_diab else b).split("_")
-    try:
-        num = int(rest[0])
-    except ValueError:
-        num = 999
-    return (1 if is_diab else 0, num, "_".join(rest[1:]))
+    return natural_id_key(b)
+
+
+def natural_id_key(b):
+    """'12_folyt' -> (0, '', 12, 'folyt'); 'B_3' -> (1, 'b', 3, '')."""
+    m = re.match(r"^(?:([A-Za-z]+)_)?(\d+)(?:_(.*))?$", b)
+    if not m:
+        return (2, b.lower(), 999, "")
+    prefix = (m.group(1) or "").lower()
+    return (1 if prefix else 0, prefix, int(m.group(2)), m.group(3) or "")
 
 
 def quality_filter(pending_results):

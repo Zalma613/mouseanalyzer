@@ -4,7 +4,7 @@
 The hotpad analyzer expects one trial (one animal) per video. In some sessions several animals
 were recorded in one take, with the animal IDs in the file name:
 
-    1-5Diab.MOV          -> 1Diab, 2Diab, 3Diab, 4Diab, 5Diab
+    1-5Kezelt.MOV        -> 1Kezelt, 2Kezelt, 3Kezelt, 4Kezelt, 5Kezelt
     19,20Kontroll.MOV    -> 19Kontroll, 20Kontroll
     1-5Kontroll megegy   -> 1Kontroll megegy, ... (the rest of the name is kept as a suffix)
 
@@ -41,7 +41,7 @@ def _norm(s: str) -> str:
 
 
 def parse_ids(stem: str) -> tuple[list[int], str]:
-    """'1-5Diab' -> ([1..5], 'Diab'); '19,20Kontroll' -> ([19, 20], 'Kontroll'); '18Diab' -> ([18], 'Diab')."""
+    """'1-5Kezelt' -> ([1..5], 'Kezelt'); '19,20Kontroll' -> ([19, 20], 'Kontroll'); '18Kezelt' -> ([18], 'Kezelt')."""
     stem = _norm(stem).strip()
     m = re.match(r"^\s*(\d+)\s*-\s*(\d+)(.*)$", stem)
     if m:
@@ -61,7 +61,7 @@ def presence_signal(path: str, sample_fps: float = 5.0, diff_thr: int = 18, hold
                     ) -> tuple[np.ndarray, np.ndarray, float]:
     """Motion-based occupancy: share of plate pixels changing between ~0.2 s samples, held by a
     +-`hold_s` rolling maximum. A static background model fails here: droppings accumulate on the
-    plate and the exposure jumps after the hand passes (1-5Kontroll: empty-plate level 0.009-0.052),
+    plate and the exposure jumps after the hand passes (a test recording: empty-plate level 0.009-0.052),
     while the empty plate is static and a mouse on the hot plate is never still for long."""
     cap = cv2.VideoCapture(path)
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
@@ -119,7 +119,7 @@ def find_trials(ts: np.ndarray, frac: np.ndarray, occ_thr: float = 0.02, min_tri
             merged.append(r)
     trials = [(a, b) for a, b in merged if b - a >= min_trial_s]
     # Short motion bursts touching the start / end of the recording are the operator starting or
-    # stopping the camera, not a trial (19,20Kontroll: 4 s burst in the last seconds).
+    # stopping the camera, not a trial (a test recording: 4 s burst in the last seconds).
     t_first, t_last = float(ts[0]), float(ts[-1])
     return [
         (a, b) for a, b in trials

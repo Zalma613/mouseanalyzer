@@ -886,7 +886,7 @@ class TestHotpadEngine(unittest.TestCase):
         self.assertAlmostEqual(det_hd["centroid"][1], 960.0, delta=12.0)
         self.assertGreater(det_hd["area"], 15000.0)
 
-        # 2. IMG_9252-like scenario: real mouse (even mostly near border) beats empty-plate bedding speck
+        # 2. Border scenario: real mouse (even mostly near border) beats empty-plate bedding speck
         bg = _make_synthetic_bg(w=360, h=640)
         pi = hpe.detect_hotpad_plate_roi(bg)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1031,7 +1031,7 @@ class TestHotpadEngine(unittest.TestCase):
         self.assertGreater(sc_flip, sc_good + 1.0)
 
     def test_plate_roi_hull_fills_edge_leaking_glare_bay_and_cool_tint(self):
-        # Real 0. nap recordings: blue-white glare leaks to the plate edge, so the raw dark
+        # Real recordings: blue-white glare leaks to the plate edge, so the raw dark
         # contour has a deep bay; the plate mask must still cover the glare (convex hull).
         bg = np.full((640, 360, 3), (145, 195, 225), dtype=np.uint8)
         cv2.rectangle(bg, (55, 20), (305, 610), (70, 52, 40), -1)  # cool-tinted dark plate (B>R)

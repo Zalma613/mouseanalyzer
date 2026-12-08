@@ -1447,13 +1447,13 @@ class TestWindowsPlatformCompatibility(unittest.TestCase):
 
     def test_recursive_folder_discovery_disambiguates_ids_and_uids(self):
         with tempfile.TemporaryDirectory() as tmp:
-            os.makedirs(os.path.join(tmp, "0. nap"))
-            os.makedirs(os.path.join(tmp, "07.20"))
+            os.makedirs(os.path.join(tmp, "t0"))
+            os.makedirs(os.path.join(tmp, "t1"))
             os.makedirs(os.path.join(tmp, "Egyed_1_eredmenyek"))
-            v1 = os.path.join(tmp, "0. nap", "1.MTS")
-            v2 = os.path.join(tmp, "07.20", "1.MTS")
-            v3 = os.path.join(tmp, "0. nap", "10 felulrol.MOV")
-            ign_dot = os.path.join(tmp, "0. nap", "._1.MTS")
+            v1 = os.path.join(tmp, "t0", "1.MTS")
+            v2 = os.path.join(tmp, "t1", "1.MTS")
+            v3 = os.path.join(tmp, "t0", "10 felulrol.MOV")
+            ign_dot = os.path.join(tmp, "t0", "._1.MTS")
             ign_out = os.path.join(tmp, "Egyed_1_eredmenyek", "ignored.mp4")
             for p in (v1, v2, v3, ign_dot, ign_out):
                 with open(p, "wb") as f:
@@ -1477,8 +1477,8 @@ class TestWindowsPlatformCompatibility(unittest.TestCase):
                 self.assertEqual(added, 3)
                 ids = [it["id"] for it in app.video_data]
                 self.assertEqual(len(ids), len(set(ids)))
-                self.assertIn("0_nap__1", ids)
-                self.assertIn("07_20__1", ids)
+                self.assertIn("t0__1", ids)
+                self.assertIn("t1__1", ids)
 
                 # Deleting middle row and adding another file must never collide on Treeview uid
                 first_uid = app.video_data[0]["uid"]
@@ -1535,7 +1535,7 @@ class TestWindowsPlatformCompatibility(unittest.TestCase):
         import hotpad_engine as hpe
         import moving_camera_engine as mce
         with tempfile.TemporaryDirectory() as tmp:
-            acc_dir = os.path.join(tmp, "1. kör", "félidő")
+            acc_dir = os.path.join(tmp, "ékezetes mappa", "időpont")
             p_mc = os.path.join(acc_dir, "teszt_őű_pano.jpg")
             p_hp = os.path.join(acc_dir, "teszt_őű_hotpad.jpg")
             img = np.full((60, 80, 3), 120, dtype=np.uint8)

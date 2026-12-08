@@ -580,12 +580,12 @@ def _compensate_illumination(
 
     A room light switched on/off or an exposure / white-balance jump changes the whole scene; without
     correction more than 42 % of the pixels differ from the background, every frame is flagged as
-    "camera moved", and the trial start is found only after the light changes back (2nd round
-    19Diab: t0 67.2 s instead of ~51 s; 23Diab: t0 39.4 s, after the removal).
+    "camera moved", and the trial start is found only after the light changes back (in a test
+    recording t0 was found ~16 s late, in another one only after the removal).
 
     The gain is measured on the cardboard walls / surroundings outside the search arena, separately
     in the four image quadrants. A real light change shifts all of them alike; a mouse leaping toward
-    the camera or a hand covers only part of them (1st round IMG_9253: jump at 18.9 s), so when the
+    the camera or a hand covers only part of them (a test recording: jump at 18.9 s), so when the
     quadrant gains disagree by more than 0.12 the frame is left untouched. The gain is clipped to
     0.7-1.45 and applied only when it differs from 1 by more than 8 %.
     """
@@ -907,7 +907,7 @@ def scan_video_presence(
     duration_s = records[-1]["sec"] + step_dt
 
     # Plausibility uses the tail-stripped torso area: a long tail stretched to the frame edge
-    # right after release doubled the raw silhouette area and delayed t0 by ~1 s (27.mov).
+    # right after release doubled the raw silhouette area and delayed t0 by ~1 s in a test recording.
     def _core_area(rec: dict[str, Any]) -> float:
         ta = float(rec.get("torso_area") or 0.0)
         return ta if ta > 0.0 else float(rec.get("area") or 0.0)
@@ -935,7 +935,7 @@ def scan_video_presence(
 
     # Debounced hand flag: a real experimenter hand (placement / pickup) is visible for well
     # over 0.2 s, whereas isolated 1-3 frame "hand" hits are glare/fur false positives. A single
-    # spurious frame used to terminate the trial early (e.g. 28.mov: t_end 15.1 s instead of 23.2 s).
+    # spurious frame used to terminate the trial early (a test recording: t_end 15.1 s instead of 23.2 s).
     hand_raw = np.array([bool(r["hand_present"]) for r in records], dtype=bool)
     cam_raw = np.array([bool(r["camera_moved"]) for r in records], dtype=bool)
     min_hand_steps = max(1, int(round(0.20 / step_dt)))
@@ -1037,7 +1037,7 @@ def scan_video_presence(
     trim_end = min(end_rec_i - 1, t0_rec_i + max_trim_steps)
     init_win_end = min(trim_end, t0_rec_i + max(1, int(round(1.50 / step_dt))))
     # Only border hits that look like a real drop-in (hand nearby or an oversized hand+mouse
-    # blob) delay t0; a tail tip brushing the frame edge after release must not (27.mov: +0.9 s).
+    # blob) delay t0; a tail tip brushing the frame edge after release must not (a test recording: +0.9 s).
     near_hand_steps = max(1, int(round(0.35 / step_dt)))
 
     def _dropin_border(k_i: int) -> bool:
@@ -2711,7 +2711,7 @@ def detect_hotpad_events(
     # Stretched wall / tube rearing: from above the body stays long (no foreshortening) and only a
     # small part of it reaches beyond the plate edge, but the mouse is against the wall and its head
     # silhouette is clearly enlarged (head raised toward the camera). Missed by the cues above
-    # (1st-round félidő 14 / 16: 0.5-1.5 s rearings right before removal went undetected).
+    # (test recordings: 0.5-1.5 s rearings right before removal went undetected).
     rear_stretch = (
         (w_bl <= 0.04)
         & (over_wall >= 0.04)
@@ -2980,9 +2980,9 @@ def assess_trial_observation(
     post = (secs >= t_end_sec - 0.4) & (secs <= t_end_sec + 1.5)
     hand_after = bool(np.any(steady_hand[post]))
     # The trial can end a moment before the last frame (e.g. a jump flagged as hand) while the mouse
-    # is still on the plate when the recording stops (2nd round 19Diab: t_end 1 s before the end).
+    # is still on the plate when the recording stops (a test recording: t_end 1 s before the end).
     # Decide from what follows t_end: mouse still seen in most of the remaining frames -> the removal
-    # was not recorded; plate mostly empty (lifted out at the top edge, 11Diab) -> it was.
+    # was not recorded; plate mostly empty (e.g. lifted out at the top edge) -> it was.
     tail = (secs > t_end_sec + 0.1) & ~hand
     mouse_after = bool(np.count_nonzero(tail) >= 3 and np.mean(mouse[tail]) >= 0.6)
     at_video_end = (duration_s - t_end_sec) < 0.5 or ((duration_s - t_end_sec) < 2.0 and mouse_after)
@@ -3078,7 +3078,7 @@ def recompute_hotpad_timings(res: dict[str, Any], new_t0_sec: Optional[float] = 
         mode = DEFAULT_LATENCY_MODE
     removal_lat = min(cutoff, max(0.0, t_end - t0))
     # A reaction that started shortly before the window but is still going on when the window opens
-    # counts too (félidő 8. egér: rearing 10.6-14.4 s, removal 14.6 s, hand-timed 11.85 s); very long
+    # counts too (a test recording: rearing 10.6-14.4 s, removal 14.6 s, hand-timed 11.85 s); very long
     # bouts (> 2x window before the removal, e.g. sustained climbing) do not.
     pre_removal = [
         e for e in valid_events

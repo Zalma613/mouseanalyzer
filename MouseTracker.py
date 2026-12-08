@@ -58,7 +58,7 @@ except ImportError:
         return decorator
 
 APP_NAME = "MouseAnalyzer PRO"
-APP_ID = "com.zalma.mouseanalyzer.pro"
+APP_ID = "io.github.mousekinetics.mouseanalyzer"
 APP_VERSION = "3.6"
 
 

@@ -35,3 +35,6 @@ statisztika*/
 *.MTS
 *.mp4
 *.xlsx
+
+# Változásnapló PDF-ek csak helyben
+docs/*_valtozasnaplo.pdf

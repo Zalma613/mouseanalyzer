@@ -1956,7 +1956,7 @@ def detect_panorama_bg_dip(
             dip_gx = rx1_g + int(xs_b[max_i])
             dip_gy = ry1_g + int(ys_b[max_i])
             # The pose bbox often stops at the belly and leaves out a leg hanging through the ladder
-            # (0. nap/10 run 3 @103.84 s: hind leg ~15 px below the fault line was rejected here), so
+            # (a test recording: hind leg ~15 px below the fault line was rejected here), so
             # the "too far below the mouse" guard is relative to the fault line as well (depth <= 62 px).
             if dip_gy > max(by + bh + 52, rail_y_fn(float(dip_gx)) + float(fault_offset_px) + 62.0):
                 continue
@@ -2015,7 +2015,7 @@ def detect_panorama_bg_dip(
             subcode = _resolve_subcode(part_code, part_label)
 
         # A panorama-diff blob far below a confidently tracked nose is a limb hanging through the
-        # ladder, not a nose poke (0. nap/10 run 3 @103.84 s: forepaw 150 px below the nose was
+        # ladder, not a nose poke (a test recording: forepaw 150 px below the nose was
         # labelled "ORR (Exploráció)" because it lay at the nose's x position).
         nose_kp = kpts.get("nose_pt")
         if (

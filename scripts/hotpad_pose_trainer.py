@@ -131,10 +131,13 @@ def select_balanced_videos(items: list[dict[str, str]], max_videos: int = 12) ->
     if max_videos <= 0 or len(items) <= max_videos:
         return list(items)
 
-    anchors_0nap = ("28", "3. egér", "27", "2. egér")
-    anchors_mid = ("IMG_9245", "IMG_9258")
+    # Optional must-include videos (name fragments), e.g. from earlier calibration checks.
+    anchors_0nap: tuple[str, ...] = tuple(a for a in os.environ.get("HOTPAD_ANCHORS_FIRST", "").split(",") if a)
+    anchors_mid: tuple[str, ...] = tuple(a for a in os.environ.get("HOTPAD_ANCHORS_OTHER", "").split(",") if a)
 
-    day0 = [it for it in items if "0. nap" in it["path"] or "0_nap" in it["path"]]
+    # First time point = the alphabetically first parent folder of the recordings
+    parents = sorted({os.path.dirname(it["path"]) for it in items})
+    day0 = [it for it in items if parents and os.path.dirname(it["path"]) == parents[0]]
     other = [it for it in items if it not in day0]
     mid_img = [it for it in other if it["name"].upper().startswith("IMG_")]
     mid_named = [it for it in other if it not in mid_img]

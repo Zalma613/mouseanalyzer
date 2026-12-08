@@ -16,7 +16,7 @@ python scripts/statisztika_jelentes.py --validacio kitoltott_pontozolap.csv --er
 | `Egyed_ID` | `D14` | ugyanaz az azonosító, mint a fájl-/mappanévben |
 | csoportoszlopok | `Allapot=Kezelt`, `Csoport=K_MED`, `Dozis=2` | tetszőleges oszlopok, a config hivatkozik rájuk |
 | `Bevon` | `igen` / `nem` | `nem` = kimarad az elemzésből |
-| kovariáns (opcionális) | `Kovarians_t1` | a config `glucose_cols` mezője köti időponthoz |
+| kovariáns (opcionális) | `Kovarians_t1` | a config `covariate_cols` mezője köti időponthoz |
 
 **`statisztika_config.json`**
 
@@ -32,7 +32,7 @@ python scripts/statisztika_jelentes.py --validacio kitoltott_pontozolap.csv --er
     {"name": "Kezelt vs Kontroll", "factor": "Allapot"},
     {"name": "Dózis-trend – Kezelt", "factor": "Dozis", "type": "numeric", "where": {"Allapot": "Kezelt"}}
   ],
-  "glucose_cols": {"t1": "Kovarians_t1"}
+  "covariate_cols": {"t1": "Kovarians_t1"}
 }
 ```
 

@@ -5,7 +5,7 @@ overhead perspective (*felulrol*.MOV) ladder recordings.
 
 Usage:
     python3 scripts/analyze_moving_batch.py \
-        --input "/path/to/1. round/letra videok" \
+        --input "/path/to/ladder_videos" \
         --out "/path/to/output" \
         [--only 10 1] [--gate-cm 60.0] [--corridor-width-cm 8.0] \
         [--stride 2] [--runs 3] [--workers 2] [--audit-video] [--no-overhead]
@@ -66,7 +66,7 @@ def discover_paired_recordings(input_root: str) -> list[dict]:
             if os.path.splitext(f)[1].lower() in SIDE_EXTS:
                 mts_files.append(os.path.join(root, f))
 
-    # Check if raw stems collide across folders (e.g. multiple timepoints 0. nap / 07.20)
+    # Check if raw stems collide across folders (e.g. the same animal at several time points)
     raw_stems = [os.path.splitext(os.path.basename(p))[0] for p in mts_files]
     has_collisions = len(raw_stems) != len(set(raw_stems))
 

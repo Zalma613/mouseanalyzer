@@ -1,19 +1,18 @@
 # Automata kötegelt futtatás – útmutató (AI és ember számára)
 
-Ez a leírás a 2026-10 „diabtea létra” videók elemzéséhez készült (45 videó), de bármely hasonló
-vízszintes-létra (horizontal ladder) felvételsorozatra használható. Cél: a futtatás pontosan
+Ez a leírás bármely vízszintes-létra (horizontal ladder) felvételsorozatra használható. Cél: a futtatás pontosan
 megismételhető legyen GUI nélkül.
 
 ## 1. Környezet
 
 | Elem | Érték |
 |---|---|
-| Kód | `/Users/zalma/Dokumentumok/AOK/MouseAnalyzer` (`MouseTracker.py`) |
-| Videók | `/Users/zalma/Dokumentumok/AOK/2026-10 diabtea letra videok 0` (45 db `.MOV`) |
-| Fő kimenet | `/Users/zalma/Documents/MouseAnalyzer_Eredmenyek` |
-| Tükör | `/Users/zalma/Dokumentumok/AOK/2026-10 diabtea letra videok 0_eredmenyek` |
-| Gép | macOS, Apple Silicon, GPU: Metal (MPS) |
-| Futásidő | ~25 perc teljes futás (45 videó, 6 szál); ~40 perc a 12 leghosszabb újrafuttatása |
+| Kód | a repó gyökere (`MouseTracker.py`) |
+| Videók | `<VIDEO_MAPPA>` (`.MOV` / `.MP4` / `.MTS`) |
+| Fő kimenet | `<KIMENET>` (pl. `~/Documents/MouseAnalyzer_Eredmenyek`) |
+| Tükör (opcionális) | `<TUKOR>` – a kimenet másolata, pl. a videók mellé |
+| Gép | macOS (Apple Silicon, MPS) vagy Windows / Linux (CUDA vagy CPU) |
+| Futásidő | nagyságrendileg 0,5 perc / videó 6 szálon |
 
 **AI-ügynöknek:** a videómappa és a kimeneti mappák a munkaterületen kívül vannak, ezért az ezeket
 olvasó/író parancsokat sandbox nélkül kell futtatni (felhasználói jóváhagyás kell).
@@ -22,23 +21,23 @@ A tesztek és a lint sandboxban is futnak.
 ## 2. Futtatás
 
 ```bash
-cd /Users/zalma/Dokumentumok/AOK/MouseAnalyzer
+cd <repó gyökere>
 
 # Teljes futás (TÖRLI a kimeneti mappa Egyed_* mappáit és a fő CSV-t!)
 python3 scripts/batch_analyze.py \
-  --videos "/Users/zalma/Dokumentumok/AOK/2026-10 diabtea letra videok 0" \
-  --out /Users/zalma/Documents/MouseAnalyzer_Eredmenyek \
-  --mirror "/Users/zalma/Dokumentumok/AOK/2026-10 diabtea letra videok 0_eredmenyek" \
+  --videos "<VIDEO_MAPPA>" \
+  --out "<KIMENET>" \
+  --mirror "<TUKOR>" \
   --workers 6
 
 # Csak néhány videó újrafuttatása (a többi egyed érintetlen marad, a fő CSV újraépül)
-python3 scripts/batch_analyze.py --videos "..." --only 13_1.MOV diab_2.MOV --mirror "..."
+python3 scripts/batch_analyze.py --videos "..." --only 3_1.MOV B_2.MOV --mirror "..."
 
 # Ellenőrzés
-python3 scripts/verify_exports.py /Users/zalma/Documents/MouseAnalyzer_Eredmenyek
+python3 scripts/verify_exports.py "<KIMENET>"
 
 # Áttekintő képlapok a lenyúlásokról (szemrevételezéshez)
-python3 scripts/make_audit_sheets.py /Users/zalma/Documents/MouseAnalyzer_Eredmenyek /tmp/audit
+python3 scripts/make_audit_sheets.py "<KIMENET>" /tmp/audit
 ```
 
 A futás hosszú: AI-ügynökként háttérfeladatként indítsd, és várd meg az értesítést.
@@ -56,29 +55,27 @@ A futás hosszú: AI-ügynökként háttérfeladatként indítsd, és várd meg 
 | Review ablak | **ki** (automata mód) | kézi jóváhagyáshoz lásd 6. pont |
 | Tizedesjel | `.` | |
 
-## 3. Az adatsor sajátosságai
+## 3. Az adatsorral kapcsolatos tudnivalók
 
-- **Két kameraállás:** `1`–`17` (kivéve `13_1`) 30 fps, a létra y≈545–575 px.
-  `13_1`, `18`–`20`, `diab_1`–`diab_23` 60 fps, a létra y≈595–644 px. Az automatikus kalibráció
-  ezt videónként jól kezeli (ROI magasság 280 px, hibavonal 70%).
-- **Egyed-azonosító = fájlnév törzse** (`diab_9_folyt`, `13_1`, `5_folyt` stb.).
-- **Felbontott felvételek:** `5` + `5_folyt` és `diab_9` + `diab_9_folyt` ugyanannak az ülésnek a
-  két része → külön egyedként jelennek meg 1+2, illetve 2+1 futással. Ez helyes.
-- **`18.MOV`:** a 215 s-os videóban csak 2 teljes átkelés van.
-- Elvárt eredmény: **128 futás, 45 egyed**.
+- **Több kameraállás / képkockasebesség egy sorozatban:** az automatikus kalibráció videónként fut,
+  ezért ezt jól kezeli (ROI magasság 280 px, hibavonal 70%).
+- **Egyed-azonosító = fájlnév törzse** (`3_1`, `5_folyt`, `B_9` stb.).
+- **Felbontott felvételek:** `5` + `5_folyt` ugyanannak az ülésnek a két része; a kötegelt futás külön
+  egyedként adja ki őket, az összesítő statisztika (`stats_engine.py`) összevonja.
+- Futtatás előtt érdemes leírni az elvárt futás- és egyedszámot, és a végén összevetni.
 
 ## 4. A kódban (MouseTracker.py) végzett javítások – ezek nélkül hibás az eredmény
 
 1. **Numba összeomlás (exit 134):** `_skin_chromaticity_numba_core` → `parallel=True/prange` helyett
    `nogil=True/range` (párhuzamos szálakból hívva összeomlott).
-2. **Egyed-ID ütközés:** `_append_video_list` megtartja a leíró fájlnevet (`diab_1` ≠ `1`);
+2. **Egyed-ID ütközés:** `_append_video_list` megtartja a leíró fájlnevet (`B_1` ≠ `1`);
    csak kamera-előtagoknál (`IMG_`, `VID_`) vesz számot.
 3. **Láb vs. farok:** `classify_dip_with_anatomy` / `classify_dip_features` – mély (≥18 px), rózsaszín
    vagy keskeny függőleges hátsó csúszás HÁTSÓ LÁB, nem FAROK.
 4. **Hamis lenyúlás szűrése** (`_check_real_dip_below_line`): a lenyúlás csúcsa nem lehet világos
    háttér vagy változatlan létrafok-csúcs (a háttérhez képest ±14 px függőleges, ±3 px vízszintes
    eltolással keres).
-5. **Futás-életciklus (a fő hiba, 10 videót érintett):**
+5. **Futás-életciklus (a fő hiba):**
    - korábban a kísérletező keze/árnyéka a jobb kapunál 0,03–0,2 s-os „célba érést” okozott; a futás
      nem mentődött, de a számláló lépett → elveszett a valódi 3. futás;
    - most: egyképkockás nagy ugrás (> max(360 px, 750 px/s)) elvetve; a felső sávot nagy területen
@@ -87,7 +84,7 @@ A futás hosszú: AI-ügynökként háttérfeladatként indítsd, és várd meg 
      érvénytelen célba érés nem lépteti a számlálót;
    - ha a startnál megindult egér 4 s-ig nem látszik és alig haladt, visszaáll várakozásra.
 
-Ellenőrzés: `python3 -m unittest discover -s tests` (41 teszt, 1 kihagyva headless Tk miatt) és
+Ellenőrzés: `python3 -m unittest discover -s tests` és
 `ruff check --select E9,F,B MouseTracker.py tests/test_mousetracker.py scripts/`.
 
 ## 5. Automatikus képminőség-szűrés (a szkriptben, export előtt)
@@ -106,25 +103,9 @@ Kizárt lenyúlás nem kerül a CSV-be és nem készül róla kép.
 
 ## 6. Ismert korlát – a lábhiba-szám NEM megbízható emberi ellenőrzés nélkül
 
-Az automata futás után a 2026-10-es adatsorban **58 mancshiba** maradt. Az áttekintő lapok
-szemrevételezése alapján ennek nagy része hamis volt (a mancs a létrafokon állt, vagy a start-doboz
-papírjára esett a pont). Egyszeri, kézi utólagos törléssel 41 lenyúlás lett kivéve → **20 mancshiba**
-(3 mellső, 17 hátsó), 126 orr, 4 farok, 150 lenyúlás összesen. Ezt a lépést a
-`batch_analyze.py` **nem** ismétli meg – egy újrafuttatás ismét a nyers (~58) értéket adja.
-
-A kézzel kivett lenyúlások listája (egyed, futás: lenyúlás-sorszámok a nyers exportban):
-`2` R3: 2 · `5` R1: 1,2 · `7` R2: 1 · `7` R3: 2 · `12` R2: 3 · `17` R1: 1 · `17` R2: 3 · `17` R3: 1,3,5 ·
-`18` R1: 6,7,8,9,13 · `diab_1` R2: 2 · `diab_2` R3: 1,4 · `diab_3` R1: 1 · `diab_8` R3: 1 ·
-`diab_9` R1: 1,3,4 · `diab_14` R1: 1 · `diab_15` R3: 3,4,5,6 · `diab_16` R1: 1 · `diab_16` R3: 1 ·
-`diab_17` R2: 5 · `diab_18` R2: 2 · `diab_20` R3: 1,4 · `diab_21` R1: 1,2 · `diab_21` R3: 1 ·
-`diab_23` R1: 2 · `diab_23` R2: 4 · `diab_23` R3: 1.
-
-Ennek a kézi lépésnek a hiányosságai:
-- egy AI döntött kicsinyített képek alapján, ember nem hagyta jóvá;
-- a kimaradt (fel nem ismert) valódi csúszásokat senki nem kereste;
-- 4 futásnál az enyhe/mély besorolás becsült (`18` R1, `diab_1` R2, `diab_15` R3, `diab_23` R2);
-- ezeknél a futásoknál a `*_osszefoglalo.jpg` képeken csak a fejléc frissült, a törölt lenyúlások
-  piros körei és a halvány hőtérképek nem.
+Az automata futás a mancshibák jelentős részét tévesen jelölheti: a mancs a létrafokon áll, vagy a
+start-doboz papírjára esik a pont. A `batch_analyze.py` ezt nem szűri ki teljesen, ezért a nyers
+mancshiba-szám emberi átnézés nélkül túlbecsült lehet.
 
 **Ajánlott pontos eljárás:** futtatás a Review ablakkal (GUI, `var_enable_review=True`), ahol a
 felhasználó minden lenyúlást maga hagy jóvá (1 = mellső, 2 = hátsó, 3 = orr, 4 = farok,
@@ -154,7 +135,7 @@ lenyúlásainak összege, a futásszámok egyedenként 1-től folytonosak.
 | Tünet | Ok / teendő |
 |---|---|
 | Exit code 134 (SIGABRT) | Numba párhuzamos mag – lásd 4/1 |
-| `diab_1` és `1` egy mappába kerül | ID ütközés – lásd 4/2 |
+| `B_1` és `1` egy mappába kerül | ID ütközés – lásd 4/2 |
 | Egy videó < 3 futás, a naplóban 0,0x s-os „Run completed” | fantom célba érés – lásd 4/5 |
 | `Operation not permitted` a kimeneti mappán | sandboxon kívül kell futtatni |
 | Ultralytics settings.json írási hiba | ártalmatlan, figyelmen kívül hagyható |

@@ -10,11 +10,11 @@ import split_hotpad_multi as sp  # noqa: E402
 
 class TestSplitHotpadMulti(unittest.TestCase):
     def test_parse_ids(self):
-        self.assertEqual(sp.parse_ids("1-5Diab"), ([1, 2, 3, 4, 5], "Diab"))
+        self.assertEqual(sp.parse_ids("1-5Kezelt"), ([1, 2, 3, 4, 5], "Kezelt"))
         self.assertEqual(sp.parse_ids("1-5Kontroll megegy"), ([1, 2, 3, 4, 5], "Kontroll megegy"))
         self.assertEqual(sp.parse_ids("19,20Kontroll"), ([19, 20], "Kontroll"))
         self.assertEqual(sp.parse_ids("16-17Kontroll"), ([16, 17], "Kontroll"))
-        self.assertEqual(sp.parse_ids("9Diab elso"), ([9], "Diab elso"))
+        self.assertEqual(sp.parse_ids("9Kezelt elso"), ([9], "Kezelt elso"))
         self.assertEqual(sp.parse_ids("plusz egy allat"), ([], "plusz egy allat"))
 
     def test_find_trials_and_windows(self):

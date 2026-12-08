@@ -125,7 +125,7 @@ class RoundConfig:
     color: Optional[str] = None  # column used for colours / KM groups (e.g. "Csoport")
     color_order: list[str] = field(default_factory=list)  # e.g. dose groups low -> high (sequential colours)
     comparisons: list[dict[str, Any]] = field(default_factory=list)
-    glucose_cols: dict[str, str] = field(default_factory=dict)  # time -> column of the animal table
+    covariate_cols: dict[str, str] = field(default_factory=dict)  # time -> numeric column of the animal table
     seed: int = 2026
 
     @classmethod
@@ -629,13 +629,13 @@ def fig_slip_heatmap(events: pd.DataFrame, runs: pd.DataFrame, cfg: RoundConfig)
     return fig
 
 
-def fig_glucose(means: pd.DataFrame, animals: pd.DataFrame, cfg: RoundConfig, metric: dict[str, Any]):
+def fig_covariate(means: pd.DataFrame, animals: pd.DataFrame, cfg: RoundConfig, metric: dict[str, Any]):
     import matplotlib.pyplot as plt  # noqa: PLC0415
 
-    if not cfg.glucose_cols or len(cfg.times) < 2:
+    if not cfg.covariate_cols or len(cfg.times) < 2:
         return None
     last = cfg.times[-1]
-    gcol = cfg.glucose_cols.get(last)
+    gcol = cfg.covariate_cols.get(last)
     if not gcol or gcol not in animals.columns:
         return None
     w = means.pivot(index="Egyed_ID", columns="Ido", values=metric["col"])
@@ -785,7 +785,7 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
     if hm is not None:
         figs.append(("letra_hiba_hoterkep", hm))
     for m in metrics[:3]:
-        g = fig_glucose(means, animals, cfg, m)
+        g = fig_covariate(means, animals, cfg, m)
         if g is not None:
             figs.append((f"kovarians_{m['col']}", g))
     for name, f in figs:

@@ -448,7 +448,7 @@ def register_ladder_model_to_panorama(
     if trajectory_u_s is not None:
         t_lo, t_hi = float(trajectory_u_s[0]), float(trajectory_u_s[1])
         t_span = t_hi - t_lo
-        # absolute floor: a wide pan (0. nap/23: whole room in the panorama) makes the ladder a
+        # absolute floor: a wide pan (whole room in the panorama) makes the ladder a
         # small fraction of the panorama width, so a pw-relative threshold dropped the prior there
         if t_span >= max(250.0, 0.15 * pw):
             if trajectory_dir >= 0:
@@ -590,7 +590,7 @@ def register_ladder_model_to_panorama(
 
         # Re-extract rod signal using refined optical center & focal length for final sub-pixel polish.
         # The re-extraction can pick a worse rod slant / vanishing point than the search signal; then a
-        # correct match was scored on a degraded signal and rejected as invalid (0. nap/10:
+        # correct match was scored on a degraded signal and rejected as invalid (a test recording:
         # 0.48 pattern score on the search signal, -0.02 on the re-extracted one). Keep the better one.
         sig_final_raw, slant_k_re, _ = extract_rung_rod_signal(pano_gray_s, pano_valid_s, rail_y_s, uc, fv, ps=ps)
         sig_final = gaussian_filter1d(sig_final_raw, sigma=0.9)

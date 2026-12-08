@@ -111,7 +111,7 @@ jobs:
           pyinstaller --noconfirm --clean --windowed \
             --name "MouseAnalyzer PRO" \
             --icon "assets/icon.icns" \
-            --osx-bundle-identifier "com.zalma.mouseanalyzer.pro" \
+            --osx-bundle-identifier "io.github.mousekinetics.mouseanalyzer" \
             --add-data "assets/icon.icns:assets" \
             --add-data "assets/icon.ico:assets" \
             --add-data "assets/mouse_pose_ai.pt:assets" \

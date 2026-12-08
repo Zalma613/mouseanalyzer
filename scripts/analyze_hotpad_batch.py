@@ -6,7 +6,7 @@ Usage:
     python3 scripts/analyze_hotpad_batch.py \
         --videos "/path/to/hotpad" \
         --out "/path/to/hotpad_eredmenyek" \
-        [--only IMG_9245.MOV IMG_9258.MOV] \
+        [--only VIDEO_A.MOV VIDEO_B.MOV] \
         [--cutoff 30.0] [--latency-mode removal|reaction] [--dlc | --no-dlc] [--model hrnet_w32] \
         [--sensitivity 1.0] [--stride 1] [--audit-video | --no-audit-video] [--decimal .|,]
 """
@@ -34,7 +34,7 @@ def _clean_subject_id(video_path: str, input_root: str) -> str:
     norm = unicodedata.normalize("NFC", stem).strip()
     # Keep descriptive names intact; strip trailing commas/whitespace
     cleaned = re.sub(r"[\s,]+$", "", norm)
-    # If nested in subfolders (e.g., "0. nap", "félidő (07.07.)"), prefix subfolder only on collision
+    # If nested in subfolders (e.g. one per time point), prefix subfolder only on collision
     return cleaned or "subject"
 
 
