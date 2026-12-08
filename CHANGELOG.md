@@ -2,6 +2,9 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## Unreleased
+- The ladder pose model (`assets/mouse_pose_ai.pt`) no longer carries a local folder path in its metadata; weights and predictions are unchanged
+
 ## v1.6.12
 - Round statistics and report
 
