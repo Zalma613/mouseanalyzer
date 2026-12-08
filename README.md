@@ -114,12 +114,25 @@ python -m unittest discover -s tests -v
 Run static analysis / linting (`ruff`):
 
 ```bash
-ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py
+ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py stats_engine.py scripts/statisztika_jelentes.py tests/test_stats_engine.py
 ```
 
 ---
 
-## 📦 Release Notes (`v1.6.11`)
+## 📦 Release Notes (`v1.6.12`)
+
+* **📊 Round statistics and report (`stats_engine.py`, `scripts/statisztika_jelentes.py`):** one command turns all ladder and hotpad results of an experimental round into group comparisons, figures, a blinded validation sample and a PDF report. The round folder holds `allatok.csv` (animal → group / dose / covariate, `Bevon` to exclude) and `statisztika_config.json` (time points, result folders, comparisons).
+  ```bash
+  python scripts/statisztika_jelentes.py "<round>/statisztika_config.json" --out "<round>/statisztika_v1.6.12"
+  ```
+  * Ladder: every run is a row; linear mixed model `metric ~ time × group + (1 | animal)`, time × group interaction by likelihood-ratio test (times log-, counts sqrt-transformed; only time points where all groups were measured). Fallback without statsmodels: change of animal means, Kruskal–Wallis / Spearman.
+  * Hotpad: the 20 s score is right-censored (cap reached, or video ended before removal), so Kaplan–Meier curves and log-rank tests (trend test for dose) instead of means of capped values. Verified against lifelines.
+  * All p values of a round are FDR-corrected together (Benjamini–Hochberg `q`).
+  * Raw IDs are cleaned and every decision is listed: retests (`_ujra`, `_megegy`) dropped (first exposure counts), `_elso` preferred, `_folyt` runs merged, `13_1` over `13_2`, `13-as` → `13`, top-view `_felulrol` and free text excluded.
+  * Figures: per-animal lines + group medians per time point (dose groups on a sequential scale), Kaplan–Meier per time point, ladder fault heat map by rung, covariate vs. change. Validation: stratified 12 % blinded video sample + scoring sheet; `--validacio` computes ICC(2,1) and Bland–Altman from the filled sheet.
+* **✅ Verified:** 8 new unit tests on synthetic data (102 total); log-rank matches the lifelines reference. Experimental data, animal tables and reports stay in the local round folders and are never committed. Method notes: `docs/STATISZTIKA.md`. Change report: `docs/MouseAnalyzer_v1.6.12_valtozasnaplo.pdf`.
+
+### Previous Release (`v1.6.11`)
 
 * **🎬 Several animals in one hotpad recording (`scripts/split_hotpad_multi.py`):** 2nd-round takes such as `1-5Diab.MOV`, `6-10Kontroll.MOV`, `19,20Kontroll.MOV` hold one trial per animal. The splitter reads the animal IDs from the file name (`1-5` → 1…5, `19,20`, the rest of the name is kept as a suffix), finds the trials from a motion signal (plate pixels changing between ~0.2 s samples, held ±3 s — a static background fails because droppings accumulate and the exposure jumps), drops short start/stop bursts of the camera, cuts one clip per trial with stream copy (padded into the empty gaps) and links single-animal files unchanged, so the output folder goes straight into `analyze_hotpad_batch.py --videos`. `_felosztas.csv` lists every clip with its source time range; a trial count that does not match the IDs is cut as `<name>_trial<k>` and flagged.
   ```bash

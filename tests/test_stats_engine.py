@@ -1,0 +1,143 @@
+"""Tests for the round statistics module (stats_engine)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import stats_engine as se  # noqa: E402
+
+HAS_MPL = importlib.util.find_spec("matplotlib") is not None
+
+
+class TestIds(unittest.TestCase):
+    def test_parse_raw_id(self) -> None:
+        self.assertEqual(se.parse_raw_id("B7_ujra"), ("B7", "ujra"))
+        self.assertEqual(se.parse_raw_id("4 egér"), ("4", "egér"))
+        self.assertEqual(se.parse_raw_id("b2_elso"), ("B2", "elso"))
+        self.assertEqual(se.parse_raw_id("5_folyt"), ("5", "folyt"))
+        self.assertEqual(se.parse_raw_id("13_2"), ("13", "2"))
+        self.assertEqual(se.parse_raw_id("9-es"), ("9", None))
+        self.assertEqual(se.parse_raw_id("4_felulrol"), ("4", "felulrol"))
+        self.assertEqual(se.parse_raw_id("a 3. egér, valójában a 2."), (None, None))
+
+    def test_hotpad_keeps_first_exposure(self) -> None:
+        used, dec = se.select_measurements(["B7", "B7_ujra", "1_megegy", "1", "B2", "B2_elso", "4", "4 egér", "egy pótlólagos állat"], "hotpad")
+        self.assertEqual(used["B7"], ["B7"])
+        self.assertEqual(used["1"], ["1"])
+        self.assertEqual(used["B2"], ["B2_elso"])
+        self.assertEqual(used["4"], ["4"])
+        left_out = {d["nyers_id"] for d in dec}
+        self.assertEqual(left_out, {"B7_ujra", "1_megegy", "B2", "4 egér", "egy pótlólagos állat"})
+
+    def test_ladder_merges_continuation(self) -> None:
+        used, dec = se.select_measurements(["5", "5_folyt", "8_1", "8_2"], "ladder")
+        self.assertEqual(used["5"], ["5", "5_folyt"])
+        self.assertEqual(used["8"], ["8_1"])
+        self.assertEqual({d["dontes"] for d in dec}, {"összevonva", "kihagyva"})
+
+
+class TestStats(unittest.TestCase):
+    def test_bh_fdr(self) -> None:
+        q = se.bh_fdr([0.01, 0.04, 0.03, 0.2, float("nan")])
+        np.testing.assert_allclose(q[:4], [0.04, 0.0533333, 0.0533333, 0.2], rtol=1e-5)
+        self.assertTrue(np.isnan(q[4]))
+
+    def test_logrank_matches_reference(self) -> None:
+        # reference: lifelines.multivariate_logrank_test -> chi2 0.582248, p 0.747423
+        t = np.array([5, 8, 12, 20, 20, 3, 9, 15, 20, 7, 11, 20, 14, 20, 6], float)
+        e = np.array([1, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 0, 1])
+        g = np.array(list("AAAAABBBBBCCCCC"))
+        chi, p, df = se.logrank(t, e, g)
+        self.assertAlmostEqual(chi, 0.5822476548, places=6)
+        self.assertAlmostEqual(p, 0.7474231208, places=6)
+        self.assertEqual(df, 2)
+        tt, s = se.kaplan_meier(t, e)
+        self.assertAlmostEqual(s[-1], 1 / 3, places=6)
+
+    def test_logrank_trend_detects_dose_effect(self) -> None:
+        rng = np.random.default_rng(1)
+        t, e, g = [], [], []
+        for dose in range(4):
+            x = rng.exponential(6 + 6 * dose, 12)
+            t += list(np.minimum(x, 20.0))
+            e += list((x < 20).astype(int))
+            g += [dose] * 12
+        _, p, df = se.logrank(np.array(t), np.array(e), np.array(g), weights={d: float(d) for d in range(4)})
+        self.assertEqual(df, 1)
+        self.assertLess(p, 0.05)
+
+    def test_agreement(self) -> None:
+        a = np.array([10.0, 12.0, 8.0, 15.0, 20.0])
+        r = se.agreement(a, a + 1.0)
+        self.assertAlmostEqual(r["bias"], -1.0)
+        self.assertGreater(r["icc"], 0.9)
+
+
+@unittest.skipUnless(HAS_MPL, "matplotlib needed for the report")
+class TestRound(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="stats_round_"))
+        rng = np.random.default_rng(3)
+        animals = []
+        for i in range(1, 13):
+            grp = "A" if i <= 6 else "B"
+            animals.append({"Egyed_ID": str(i), "Csoport": grp, "Allapot": "X", "Bevon": "igen"})
+        pd.DataFrame(animals).to_csv(self.tmp / "allatok.csv", sep=";", index=False)
+        hot = []
+        for tm, folder in [("t0", "nap0"), ("t1", "het5")]:
+            for a in animals:
+                d = self.tmp / folder / f"Egyed_{a['Egyed_ID']}_eredmenyek"
+                d.mkdir(parents=True)
+                slow = 1.0 if (a["Csoport"] == "B" and tm == "t1") else 0.0
+                rows = [{"Egyed_ID": a["Egyed_ID"], "Video_Fajl": f"{a['Egyed_ID']}.MOV", "Futas_Sorszam": r + 1,
+                         "Teljes_Athaladasi_Ido_mp": float(np.exp(2.3 + slow + rng.normal(0, 0.2))),
+                         "Mancs_Labhiba_Db": int(rng.poisson(1 + 2 * slow))} for r in range(3)]
+                pd.DataFrame(rows).to_csv(d / f"egyed_{a['Egyed_ID']}_meresi_adatok.csv", sep=";", index=False)
+                if tm == "t0":
+                    x = float(rng.uniform(5, 25))
+                    hot.append({"Egyed_ID": a["Egyed_ID"], "Allat_Ideje_mp": min(x, 20.0),
+                                "Allat_Ideje_Forras": "Max 20 s (Kivétel: 22 s)" if x >= 20 else "Kivétel"})
+        (self.tmp / "hp").mkdir()
+        pd.DataFrame(hot + [{"Egyed_ID": "3_megegy", "Allat_Ideje_mp": 4.0, "Allat_Ideje_Forras": "Kivétel"}]).to_csv(
+            self.tmp / "hp" / "Hotpad_Osszesito.csv", sep=";", index=False)
+        cfg = {"name": "teszt kör", "times": ["t0", "t1"],
+               "ladder_sources": [{"time": "t0", "glob": "nap0/Egyed_*_eredmenyek"}, {"time": "t1", "glob": "het5/Egyed_*_eredmenyek"}],
+               "hotpad_sources": [{"time": "t0", "csv": "hp/Hotpad_Osszesito.csv"}],
+               "facet": "Allapot", "color": "Csoport", "color_order": ["A", "B"],
+               "comparisons": [{"name": "A vs B", "factor": "Csoport"}]}
+        (self.tmp / "statisztika_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_round_report(self) -> None:
+        cfg = se.RoundConfig.load(self.tmp / "statisztika_config.json")
+        out = self.tmp / "ki"
+        summ = se.run_round(cfg, out, metrics=[m for m in se.LADDER_METRICS if m["col"] in ("Teljes_Athaladasi_Ido_mp", "Mancs_Labhiba_Db")])
+        self.assertEqual(summ["runs"], 72)
+        self.assertEqual(summ["hotpad"], 12)
+        res = pd.read_csv(out / "statisztika.csv", sep=";")
+        t = res[res["mutato"].str.startswith("Teljes")].iloc[0]
+        self.assertLess(t["p"], 0.01)  # group B got slower at t1: strong time x group interaction
+        self.assertIn("q", res.columns)
+        self.assertTrue((out / "jelentes_teszt_kör.pdf").is_file())
+        self.assertTrue((out / "validacios_pontozolap.csv").is_file())
+        dec = pd.read_csv(out / "azonositas_dontesek.csv", sep=";")
+        self.assertIn("3_megegy", set(dec["nyers_id"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

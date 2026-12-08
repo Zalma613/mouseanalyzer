@@ -1,0 +1,861 @@
+"""Group statistics and report for MouseAnalyzer results (ladder + hotpad, one experimental round).
+
+A round is described by a small JSON config (``statisztika_config.json`` in the round folder) and an
+animal table (``allatok.csv``: one row per animal with its group factors). From the per-video result
+files the module builds tidy tables, runs the group comparisons and writes figures, a validation
+sample and a multi-page PDF report.
+
+Statistics
+- Ladder: every run is a row; ``metric ~ time * factor + (1 | animal)`` linear mixed model, the
+  time x factor interaction (did the groups change differently?) tested by a likelihood-ratio test.
+  Times are log-transformed. Fallback when the model cannot be fitted: change of the animal means
+  (last - first time) tested with Kruskal-Wallis (categorical factor) or Spearman (numeric factor).
+- Hotpad: the 20 s scored time is right-censored (cap reached, or the video ended before the mouse
+  was removed). Kaplan-Meier curves per group and a log-rank test (trend test for a numeric factor)
+  instead of means of capped values.
+- All p values of a round are corrected together (Benjamini-Hochberg FDR, column ``q``).
+
+Only numpy / pandas / scipy / matplotlib are required; statsmodels is used when installed.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+
+STATS_ENGINE_VERSION = "1.0"
+
+LADDER_METRICS: list[dict[str, Any]] = [
+    {"col": "Teljes_Athaladasi_Ido_mp", "label": "Teljes áthaladási idő (s)", "transform": "log"},
+    {"col": "Netto_Mozgasi_Ido_mp", "label": "Nettó mozgási idő (s)", "transform": "log"},
+    {"col": "Megallasok_OsszIdeje_mp", "label": "Megállások össz. ideje (s)", "transform": "log1p"},
+    {"col": "Mancs_Labhiba_Db", "label": "Lábhibák / futás (db)", "transform": "sqrt"},
+    {"col": "Orr_Lenezes_Db", "label": "Orr-lenézések / futás (db)", "transform": "sqrt"},
+    {"col": "Atlagsebesseg_cm_mp", "label": "Átlagsebesség (cm/s)", "transform": "none"},
+]
+
+HOTPAD_CAP_S = 20.0
+
+# Suffixes in raw IDs (file / folder names). Retests are left out: the first exposure is the
+# measurement (a repeated hot plate exposure is no longer naive).
+_ID_RE = re.compile(
+    r"^(?P<base>[A-Za-z]?\d+)(?:-?(?:as|es|os|ös|ás|és))?"  # "13-as", "17-es": Hungarian suffix of a plain number
+    r"(?:[ _.-]*(?P<tag>ujra|újra|megegy|elso|első|folyt|egér|eger|felulrol|felülről|\d))?$",
+    re.I,
+)
+_TAG_RANK = {"elso": 0, "első": 0, None: 1, "egér": 2, "eger": 2, "1": 2, "folyt": 9}
+_RETEST_TAGS = {"ujra", "újra", "megegy"}
+_OTHER_VIEW_TAGS = {"felulrol", "felülről"}  # top-view recording: a different measurement geometry
+
+
+# --------------------------------------------------------------------------------------------- IDs
+def parse_raw_id(raw: Any) -> tuple[Optional[str], Optional[str]]:
+    """'B7_ujra' -> ('B7', 'ujra'); '4 egér' -> ('4', 'egér'); free text -> (None, None)."""
+    s = str(raw).strip()
+    m = _ID_RE.match(s)
+    if not m:
+        return None, None
+    base = m.group("base").upper()
+    tag = m.group("tag").lower() if m.group("tag") else None
+    return base, tag
+
+
+def select_measurements(raw_ids: list[str], kind: str) -> tuple[dict[str, list[str]], list[dict[str, str]]]:
+    """Decide which raw files belong to which animal.
+
+    Returns ({animal: [raw ids used]}, decisions) — every raw id that was left out or merged gets a
+    decision row, so the report can list it.
+    kind == 'hotpad': one measurement per animal (first exposure; retests dropped).
+    kind == 'ladder': '_folyt' continuation files are merged with the base; of '_1' / '_2' only '_1'.
+    """
+    groups: dict[str, list[tuple[str, Optional[str]]]] = {}
+    decisions: list[dict[str, str]] = []
+    for raw in raw_ids:
+        base, tag = parse_raw_id(raw)
+        if base is None:
+            decisions.append({"nyers_id": str(raw), "dontes": "kihagyva", "ok": "nem egyértelmű azonosító"})
+            continue
+        if tag in _RETEST_TAGS:
+            decisions.append({"nyers_id": str(raw), "dontes": "kihagyva", "ok": "ismételt mérés (az első számít)"})
+            continue
+        if tag in _OTHER_VIEW_TAGS:
+            decisions.append({"nyers_id": str(raw), "dontes": "kihagyva", "ok": "felülnézeti felvétel (más geometria)"})
+            continue
+        groups.setdefault(base, []).append((str(raw), tag))
+
+    used: dict[str, list[str]] = {}
+    for base, items in groups.items():
+        if kind == "ladder":
+            cont = [r for r, t in items if t == "folyt"]
+            main = sorted([(r, t) for r, t in items if t != "folyt"], key=lambda x: (_TAG_RANK.get(x[1], 5), x[0]))
+            if not main:
+                main, cont = [(cont[0], None)], cont[1:]
+            keep = [main[0][0]] + cont
+            for r, _ in main[1:]:
+                decisions.append({"nyers_id": r, "dontes": "kihagyva", "ok": f"ugyanaz az állat: {main[0][0]} használva"})
+            for r in cont:
+                decisions.append({"nyers_id": r, "dontes": "összevonva", "ok": f"folytatás, a futások {main[0][0]} után számozva"})
+            used[base] = keep
+        else:
+            items = sorted(items, key=lambda x: (_TAG_RANK.get(x[1], 5), x[0]))
+            used[base] = [items[0][0]]
+            for r, _ in items[1:]:
+                decisions.append({"nyers_id": r, "dontes": "kihagyva", "ok": f"ugyanaz az állat: {items[0][0]} használva"})
+    return used, decisions
+
+
+# ------------------------------------------------------------------------------------------ config
+@dataclass
+class RoundConfig:
+    name: str
+    root: Path
+    times: list[str]
+    ladder_sources: list[dict[str, str]] = field(default_factory=list)  # {"time", "glob"}
+    hotpad_sources: list[dict[str, str]] = field(default_factory=list)  # {"time", "csv"}
+    animals_csv: str = "allatok.csv"
+    facet: Optional[str] = None  # column of the animal table used for panels (e.g. "Allapot")
+    color: Optional[str] = None  # column used for colours / KM groups (e.g. "Csoport")
+    color_order: list[str] = field(default_factory=list)  # e.g. dose groups low -> high (sequential colours)
+    comparisons: list[dict[str, Any]] = field(default_factory=list)
+    glucose_cols: dict[str, str] = field(default_factory=dict)  # time -> column of the animal table
+    seed: int = 2026
+
+    @classmethod
+    def load(cls, path: Path) -> "RoundConfig":
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        root = Path(raw.pop("root", Path(path).parent))
+        if not root.is_absolute():
+            root = (Path(path).parent / root).resolve()
+        return cls(root=root, **raw)
+
+
+def load_animals(cfg: RoundConfig) -> pd.DataFrame:
+    p = cfg.root / cfg.animals_csv
+    df = pd.read_csv(p, sep=None, engine="python", encoding="utf-8-sig", dtype={"Egyed_ID": str})
+    df["Egyed_ID"] = df["Egyed_ID"].astype(str).str.strip().str.upper()
+    if "Bevon" in df.columns:
+        df = df[df["Bevon"].astype(str).str.lower().isin(["igen", "1", "true", "i", "yes"])]
+    return df.reset_index(drop=True)
+
+
+# ------------------------------------------------------------------------------------------- data
+def _raw_id_from_folder(folder: str) -> str:
+    name = Path(folder).name
+    name = re.sub(r"^Egyed_", "", name)
+    name = re.sub(r"_eredmenyek$", "", name)
+    return name.split("__")[-1]
+
+
+def load_ladder(cfg: RoundConfig) -> tuple[pd.DataFrame, pd.DataFrame, list[dict[str, str]]]:
+    """Run-level ladder table (+ slip events if present) for every time point of the round."""
+    rows: list[pd.DataFrame] = []
+    events: list[pd.DataFrame] = []
+    decisions: list[dict[str, str]] = []
+    for src in cfg.ladder_sources:
+        folders = {_raw_id_from_folder(f): f for f in sorted(glob.glob(str(cfg.root / src["glob"]))) if Path(f).is_dir()}
+        used, dec = select_measurements(list(folders), "ladder")
+        for d in dec:
+            d.update({"teszt": "létra", "ido": src["time"]})
+        decisions += dec
+        for animal, raws in used.items():
+            run_offset = 0
+            for raw in raws:
+                folder = Path(folders[raw])
+                csvs = sorted(p for p in folder.glob("*meresi_adatok.csv") if not p.name.startswith("._"))
+                if not csvs:
+                    continue
+                d = pd.read_csv(csvs[0], sep=";", encoding="utf-8-sig")
+                if d.empty:
+                    continue
+                d = d.copy()
+                d["Futas"] = pd.to_numeric(d["Futas_Sorszam"], errors="coerce") + run_offset
+                run_offset = int(d["Futas"].max())
+                d["Egyed_ID"] = animal
+                d["Ido"] = src["time"]
+                d["Forras"] = raw
+                rows.append(d)
+                hib = sorted(p for p in folder.glob("*letra_hibak.csv") if not p.name.startswith("._"))
+                if hib:
+                    e = pd.read_csv(hib[0], sep=";", encoding="utf-8-sig")
+                    if not e.empty:
+                        e = e.copy()
+                        e["Egyed_ID"] = animal
+                        e["Ido"] = src["time"]
+                        events.append(e)
+    runs = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+    ev = pd.concat(events, ignore_index=True) if events else pd.DataFrame()
+    return runs, ev, decisions
+
+
+def load_hotpad(cfg: RoundConfig) -> tuple[pd.DataFrame, list[dict[str, str]]]:
+    out: list[dict[str, Any]] = []
+    decisions: list[dict[str, str]] = []
+    for src in cfg.hotpad_sources:
+        p = cfg.root / src["csv"]
+        if not p.is_file():
+            continue
+        d = pd.read_csv(p, sep=";", encoding="utf-8-sig", dtype={"Egyed_ID": str})
+        by_raw = {str(r["Egyed_ID"]).strip(): r for _, r in d.iterrows()}
+        used, dec = select_measurements(list(by_raw), "hotpad")
+        for x in dec:
+            x.update({"teszt": "hotpad", "ido": src["time"]})
+        decisions += dec
+        for animal, raws in used.items():
+            r = by_raw[raws[0]]
+            t = pd.to_numeric(r.get("Allat_Ideje_mp"), errors="coerce")
+            if pd.isna(t):
+                continue
+            src_txt = str(r.get("Allat_Ideje_Forras", ""))
+            censored = src_txt.startswith("Max") or "Videó vége" in src_txt or float(t) >= HOTPAD_CAP_S - 1e-6
+            out.append({
+                "Egyed_ID": animal, "Ido": src["time"], "Ido_s": min(float(t), HOTPAD_CAP_S),
+                "Esemeny": 0 if censored else 1, "Forras": raws[0], "Megjegyzes": src_txt,
+            })
+    return pd.DataFrame(out), decisions
+
+
+def attach_animals(df: pd.DataFrame, animals: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    if df.empty:
+        return df, []
+    known = set(animals["Egyed_ID"])
+    missing = sorted(set(df["Egyed_ID"]) - known)
+    merged = df[df["Egyed_ID"].isin(known)].merge(animals, on="Egyed_ID", how="left")
+    return merged, missing
+
+
+def animal_means(runs: pd.DataFrame, metrics: list[dict[str, Any]]) -> pd.DataFrame:
+    cols = [m["col"] for m in metrics if m["col"] in runs.columns]
+    num = runs[["Egyed_ID", "Ido"] + cols].copy()
+    for c in cols:
+        num[c] = pd.to_numeric(num[c], errors="coerce")
+    g = num.groupby(["Egyed_ID", "Ido"], as_index=False)[cols].mean()
+    g["Futasok_Szama"] = num.groupby(["Egyed_ID", "Ido"]).size().values
+    return g
+
+
+# ------------------------------------------------------------------------------------------ stats
+def bh_fdr(p: list[float]) -> list[float]:
+    """Benjamini-Hochberg adjusted p values (NaN kept)."""
+    arr = np.asarray(p, dtype=float)
+    out = np.full(arr.shape, np.nan)
+    ok = ~np.isnan(arr)
+    if not ok.any():
+        return out.tolist()
+    pv = arr[ok]
+    n = len(pv)
+    order = np.argsort(pv)
+    ranked = pv[order] * n / (np.arange(n) + 1)
+    ranked = np.minimum.accumulate(ranked[::-1])[::-1]
+    adj = np.empty(n)
+    adj[order] = np.clip(ranked, 0, 1)
+    out[ok] = adj
+    return out.tolist()
+
+
+def _transform(y: pd.Series, how: str) -> pd.Series:
+    y = pd.to_numeric(y, errors="coerce")
+    if how == "log":
+        return np.log(y.where(y > 0))
+    if how == "log1p":
+        return np.log1p(y.clip(lower=0))
+    if how == "sqrt":
+        return np.sqrt(y.clip(lower=0))
+    return y
+
+
+def _subset(df: pd.DataFrame, where: dict[str, Any]) -> pd.DataFrame:
+    for k, v in (where or {}).items():
+        vals = v if isinstance(v, list) else [v]
+        df = df[df[k].astype(str).isin([str(x) for x in vals])]
+    return df
+
+
+def ladder_comparison(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str, Any], times: list[str]) -> dict[str, Any]:
+    """Time x factor interaction for one metric (mixed model, fallback on animal-mean changes)."""
+    factor, ftype = comp["factor"], comp.get("type", "categorical")
+    d = _subset(runs, comp.get("where", {})).copy()
+    d = d[d["Ido"].isin(times)]
+    d["y"] = _transform(d[metric["col"]], metric.get("transform", "none"))
+    d = d.dropna(subset=["y", factor])
+    res: dict[str, Any] = {"teszt": "létra", "osszehasonlitas": comp["name"], "mutato": metric["label"],
+                           "n_allat": int(d["Egyed_ID"].nunique()), "n_futas": int(len(d)), "modszer": "kevés adat", "p": np.nan}
+    # only time points where every group was measured (e.g. one group not filmed at baseline)
+    n_lv = d[factor].nunique()
+    present_times = [t for t in times if d.loc[d["Ido"] == t, factor].nunique() == n_lv]
+    d = d[d["Ido"].isin(present_times)]
+    if len(present_times) < 2 or n_lv < 2 or d["Egyed_ID"].nunique() < 4:
+        res["modszer"] = "kevés adat"
+        return res
+    if d["y"].nunique() < 3:
+        res["modszer"] = "nincs szórás az adatban"
+        return res
+    res["n_allat"] = int(d["Egyed_ID"].nunique())
+    res["idopontok"] = " → ".join(present_times)
+    d["ti"] = d["Ido"].map({t: i for i, t in enumerate(present_times)})
+    if ftype == "numeric":
+        d["f"] = pd.to_numeric(d[factor], errors="coerce")
+        fterm = "f"
+    else:
+        d["f"] = d[factor].astype(str)
+        fterm = "C(f)"
+    # effect summary on the raw scale: median change of animal means, per factor level
+    am = d.groupby(["Egyed_ID", "ti"], as_index=False).agg(v=(metric["col"], "mean"), f=("f", "first"))
+    wide = am.pivot(index="Egyed_ID", columns="ti", values="v")
+    first, last = 0, len(present_times) - 1
+    if first in wide and last in wide:
+        chg = (wide[last] - wide[first]).dropna()
+        lev = am.drop_duplicates("Egyed_ID").set_index("Egyed_ID")["f"]
+        summ = chg.groupby(lev.reindex(chg.index)).median()
+        res["valtozas_median"] = "; ".join(f"{k}: {v:+.2f}" for k, v in summ.items())
+    try:
+        import warnings  # noqa: PLC0415
+
+        import statsmodels.formula.api as smf  # noqa: PLC0415
+
+        with warnings.catch_warnings():
+            # a near-zero animal variance (singular random effect) is common with few runs per animal
+            warnings.simplefilter("ignore")
+            full = _fit_mixed(smf, f"y ~ C(ti) * {fterm}", d)
+            red = _fit_mixed(smf, f"y ~ C(ti) + {fterm}", d)
+        lr = 2.0 * (full.llf - red.llf)
+        dfd = len(full.fe_params) - len(red.fe_params)
+        if not np.isfinite(lr) or dfd <= 0:
+            raise ValueError("degenerate model")
+        res["p"] = float(stats.chi2.sf(max(lr, 0.0), dfd))
+        res["modszer"] = f"kevert modell, idő×{factor} (LRT, df={dfd})"
+        if ftype == "numeric":
+            terms = [k for k in full.fe_params.index if ":f" in k]
+            if terms:
+                res["becsles"] = f"{full.fe_params[terms[-1]]:+.3f} (transzformált skála / dózisegység)"
+        return res
+    except Exception:  # noqa: BLE001  - fall back to a simple test below
+        pass
+    if first not in wide or last not in wide:
+        res["modszer"] = "kevés adat"
+        return res
+    chg = (wide[last] - wide[first]).dropna()
+    lev = am.drop_duplicates("Egyed_ID").set_index("Egyed_ID")["f"].reindex(chg.index)
+    if ftype == "numeric":
+        rho, p = stats.spearmanr(lev.astype(float), chg)
+        res.update({"p": float(p), "modszer": f"változás vs {factor}, Spearman ρ={rho:+.2f}"})
+    else:
+        groups = [chg[lev == k].values for k in lev.unique() if (lev == k).sum() >= 2]
+        if len(groups) >= 2:
+            res.update({"p": float(stats.kruskal(*groups).pvalue), "modszer": "változás, Kruskal–Wallis"})
+    return res
+
+
+def _fit_mixed(smf: Any, formula: str, d: pd.DataFrame) -> Any:
+    """ML fit of a random-intercept model; Powell when the gradient optimisers hit a singular matrix."""
+    model = smf.mixedlm(formula, d, groups=d["Egyed_ID"])
+    try:
+        return model.fit(reml=False)
+    except (np.linalg.LinAlgError, ValueError):
+        return model.fit(reml=False, method="powell")
+
+
+def kaplan_meier(t: np.ndarray, e: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Step function of the share of mice still on the plate. Returns (times, survival)."""
+    t = np.asarray(t, float)
+    e = np.asarray(e, int)
+    times = np.unique(t[e == 1])
+    s, surv = 1.0, []
+    for u in times:
+        at_risk = np.sum(t >= u)
+        d = np.sum((t == u) & (e == 1))
+        s *= 1.0 - d / at_risk if at_risk else 1.0
+        surv.append(s)
+    return np.concatenate([[0.0], times]), np.concatenate([[1.0], surv])
+
+
+def logrank(t: np.ndarray, e: np.ndarray, g: np.ndarray, weights: Optional[dict[Any, float]] = None) -> tuple[float, float, int]:
+    """K-sample log-rank test; with ``weights`` (numeric level per group) the 1-df trend test.
+
+    Returns (chi2, p, df).
+    """
+    t = np.asarray(t, float)
+    e = np.asarray(e, int)
+    g = np.asarray(g)
+    levels = list(pd.unique(g))
+    k = len(levels)
+    if k < 2:
+        return float("nan"), float("nan"), 0
+    o_e = np.zeros(k)
+    v = np.zeros((k, k))
+    for u in np.unique(t[e == 1]):
+        risk = t >= u
+        n = risk.sum()
+        d = ((t == u) & (e == 1)).sum()
+        if n < 2:
+            continue
+        nj = np.array([(risk & (g == lv)).sum() for lv in levels], float)
+        dj = np.array([((t == u) & (e == 1) & (g == lv)).sum() for lv in levels], float)
+        o_e += dj - d * nj / n
+        f = d * (n - d) / (n - 1) / n
+        v += f * (np.diag(nj) - np.outer(nj, nj) / n)
+    if weights is not None:
+        w = np.array([float(weights[lv]) for lv in levels])
+        den = float(w @ v @ w)
+        if den <= 0:
+            return float("nan"), float("nan"), 1
+        chi = float((w @ o_e) ** 2 / den)
+        return chi, float(stats.chi2.sf(chi, 1)), 1
+    oe, vv = o_e[:-1], v[:-1, :-1]
+    try:
+        chi = float(oe @ np.linalg.solve(vv, oe))
+    except np.linalg.LinAlgError:
+        chi = float(oe @ np.linalg.pinv(vv) @ oe)
+    return chi, float(stats.chi2.sf(chi, k - 1)), k - 1
+
+
+def hotpad_comparison(hp: pd.DataFrame, comp: dict[str, Any], time: str) -> dict[str, Any]:
+    factor, ftype = comp["factor"], comp.get("type", "categorical")
+    d = _subset(hp[hp["Ido"] == time], comp.get("where", {})).dropna(subset=[factor])
+    res: dict[str, Any] = {"teszt": "hotpad", "osszehasonlitas": comp["name"], "mutato": f"Lapon töltött idő ({time})",
+                           "n_allat": int(len(d)), "n_futas": int(len(d)), "modszer": "", "p": np.nan}
+    if d[factor].nunique() < 2 or len(d) < 4:
+        res["modszer"] = "kevés adat"
+        return res
+    med = d.groupby(factor).apply(lambda x: _km_median(x["Ido_s"].values, x["Esemeny"].values), include_groups=False)
+    res["valtozas_median"] = "medián: " + "; ".join(f"{k}: {('>' + format(HOTPAD_CAP_S, '.0f')) if np.isnan(v) else format(v, '.1f')} s" for k, v in med.items())
+    if ftype == "numeric":
+        w = {lv: float(lv) for lv in d[factor].unique()}
+        chi, p, df = logrank(d["Ido_s"].values, d["Esemeny"].values, d[factor].values, weights=w)
+        res["modszer"] = f"log-rank trend (df={df})"
+    else:
+        chi, p, df = logrank(d["Ido_s"].values, d["Esemeny"].values, d[factor].astype(str).values)
+        res["modszer"] = f"log-rank (df={df})"
+    res["p"] = p
+    return res
+
+
+def _km_median(t: np.ndarray, e: np.ndarray) -> float:
+    tt, s = kaplan_meier(t, e)
+    below = np.where(s <= 0.5)[0]
+    return float(tt[below[0]]) if len(below) else float("nan")
+
+
+# ------------------------------------------------------------------------------------ validation
+def validation_sample(runs: pd.DataFrame, hp: pd.DataFrame, strata: list[str], frac: float = 0.12, seed: int = 2026) -> pd.DataFrame:
+    """Blinded stratified sample of videos for manual scoring (≥ 1 per stratum)."""
+    rng = np.random.default_rng(seed)
+    items = []
+    if not runs.empty:
+        vids = runs.drop_duplicates(["Egyed_ID", "Ido", "Forras"])[["Egyed_ID", "Ido", "Forras", "Video_Fajl"] + strata]
+        vids = vids.assign(Teszt="létra")
+        items.append(vids)
+    if not hp.empty:
+        items.append(hp[["Egyed_ID", "Ido", "Forras"] + strata].assign(Teszt="hotpad", Video_Fajl=hp["Forras"]))
+    if not items:
+        return pd.DataFrame()
+    allv = pd.concat(items, ignore_index=True)
+    picks = []
+    for _, grp in allv.groupby(["Teszt", "Ido"] + strata, dropna=False):
+        n = max(1, int(round(len(grp) * frac)))
+        picks.append(grp.iloc[rng.choice(len(grp), size=min(n, len(grp)), replace=False)])
+    s = pd.concat(picks).sample(frac=1.0, random_state=seed).reset_index(drop=True)
+    s.insert(0, "Kod", [f"V{i + 1:03d}" for i in range(len(s))])
+    return s
+
+
+def agreement(auto: np.ndarray, manual: np.ndarray) -> dict[str, float]:
+    """ICC(2,1) absolute agreement + Bland-Altman bias and 95% limits."""
+    a = np.asarray(auto, float)
+    m = np.asarray(manual, float)
+    ok = ~(np.isnan(a) | np.isnan(m))
+    a, m = a[ok], m[ok]
+    n = len(a)
+    if n < 3:
+        return {"n": n, "icc": float("nan"), "bias": float("nan"), "loa_lo": float("nan"), "loa_hi": float("nan")}
+    x = np.column_stack([a, m])
+    gm = x.mean()
+    ssr = 2 * ((x.mean(axis=1) - gm) ** 2).sum()
+    ssc = n * ((x.mean(axis=0) - gm) ** 2).sum()
+    sse = ((x - gm) ** 2).sum() - ssr - ssc
+    msr, msc, mse = ssr / (n - 1), ssc / 1, sse / (n - 1)
+    icc = (msr - mse) / (msr + mse + 2 * (msc - mse) / n)
+    diff = a - m
+    bias, sd = diff.mean(), diff.std(ddof=1)
+    return {"n": n, "icc": float(icc), "bias": float(bias), "loa_lo": float(bias - 1.96 * sd), "loa_hi": float(bias + 1.96 * sd)}
+
+
+# --------------------------------------------------------------------------------------- figures
+_PALETTE = ["#4C72B0", "#DD8452", "#55A868", "#C44E52", "#8172B3", "#937860", "#DA8BC3", "#8C8C8C"]
+
+
+def _colors(levels: list[Any], ordered: bool = False) -> dict[Any, str]:
+    if ordered and len(levels) > 1:
+        import matplotlib  # noqa: PLC0415
+
+        cmap = matplotlib.colormaps["viridis"]
+        return {lv: matplotlib.colors.to_hex(cmap(0.88 * i / (len(levels) - 1))) for i, lv in enumerate(levels)}
+    return {lv: _PALETTE[i % len(_PALETTE)] for i, lv in enumerate(levels)}
+
+
+def _levels(df: pd.DataFrame, cfg: RoundConfig) -> list[Any]:
+    if not cfg.color:
+        return [None]
+    present = [x for x in df[cfg.color].dropna().unique()]
+    if cfg.color_order:
+        order = [x for x in cfg.color_order if x in present]
+        return order + sorted([x for x in present if x not in order], key=str)
+    return sorted(present, key=str)
+
+
+def _facet_colors(df: pd.DataFrame, cfg: RoundConfig) -> dict[Any, str]:
+    """Colours per group; with ``color_order`` a sequential scale restarting in every facet (dose low → high)."""
+    levels = _levels(df, cfg)
+    if not cfg.color_order or not cfg.facet:
+        return _colors(levels, ordered=bool(cfg.color_order))
+    out: dict[Any, str] = {}
+    for fv in df[cfg.facet].dropna().unique():
+        lv = [x for x in levels if x in set(df.loc[df[cfg.facet] == fv, cfg.color])]
+        out.update(_colors(lv, ordered=True))
+    return out
+
+
+def fig_ladder_metric(means: pd.DataFrame, metric: dict[str, Any], cfg: RoundConfig):
+    import matplotlib.pyplot as plt  # noqa: PLC0415
+
+    facets = sorted(means[cfg.facet].dropna().unique()) if cfg.facet else [None]
+    levels = _levels(means, cfg)
+    col = _facet_colors(means, cfg)
+    fig, axes = plt.subplots(1, len(facets), figsize=(5.2 * len(facets), 4.2), sharey=True, squeeze=False)
+    xi = {t: i for i, t in enumerate(cfg.times)}
+    for ax, fv in zip(axes[0], facets, strict=False):
+        sub = means if fv is None else means[means[cfg.facet] == fv]
+        lv_here = [lv for lv in levels if lv is None or lv in set(sub[cfg.color])]
+        nlv = max(1, len(lv_here))
+        for j, lv in enumerate(lv_here):
+            s = sub if lv is None else sub[sub[cfg.color] == lv]
+            off = (j - (nlv - 1) / 2) * 0.09
+            for _, a in s.groupby("Egyed_ID"):
+                a = a[a["Ido"].isin(xi)].sort_values("Ido", key=lambda c: c.map(xi))
+                ax.plot(a["Ido"].map(xi) + off, a[metric["col"]], "-o", color=col[lv], alpha=0.35, lw=1, ms=3.5)
+            med = s.groupby("Ido")[metric["col"]].median().reindex(cfg.times)
+            ax.plot(np.arange(len(cfg.times)) + off, med.values, "-", color=col[lv], lw=3,
+                    label=f"{lv} (n={s['Egyed_ID'].nunique()})" if lv is not None else None)
+        ax.set_xticks(range(len(cfg.times)), cfg.times)
+        ax.set_title(str(fv) if fv is not None else "")
+        ax.grid(axis="y", alpha=0.3)
+        if lv_here and lv_here[0] is not None:
+            ax.legend(fontsize=8, frameon=False)
+    axes[0][0].set_ylabel(metric["label"])
+    fig.suptitle(f"{metric['label']} — állatonkénti átlag (vékony vonal) és csoportmedián (vastag)", fontsize=10)
+    fig.tight_layout()
+    return fig
+
+
+def fig_hotpad_km(hp: pd.DataFrame, cfg: RoundConfig):
+    import matplotlib.pyplot as plt  # noqa: PLC0415
+
+    times = [t for t in cfg.times if t in set(hp["Ido"])]
+    facets = sorted(hp[cfg.facet].dropna().unique()) if cfg.facet else [None]
+    levels = _levels(hp, cfg)
+    col = _facet_colors(hp, cfg)
+    fig, axes = plt.subplots(len(times), len(facets), figsize=(5.0 * len(facets), 3.6 * len(times)), squeeze=False, sharex=True, sharey=True)
+    for i, tm in enumerate(times):
+        for j, fv in enumerate(facets):
+            ax = axes[i][j]
+            sub = hp[hp["Ido"] == tm]
+            if fv is not None:
+                sub = sub[sub[cfg.facet] == fv]
+            for lv in levels:
+                s = sub if lv is None else sub[sub[cfg.color] == lv]
+                if s.empty:
+                    continue
+                tt, sv = kaplan_meier(s["Ido_s"].values, s["Esemeny"].values)
+                tt = np.append(tt, HOTPAD_CAP_S)
+                sv = np.append(sv, sv[-1])
+                ax.step(tt, sv, where="post", color=col[lv], lw=2, label=f"{lv} (n={len(s)})" if lv is not None else f"n={len(s)}")
+                cen = s[s["Esemeny"] == 0]
+                if len(cen):
+                    yv = [sv[np.searchsorted(tt, c, side="right") - 1] for c in cen["Ido_s"]]
+                    ax.plot(cen["Ido_s"], yv, "|", color=col[lv], ms=9)
+            if sub.empty:
+                ax.text(0.5, 0.5, "nincs adat", transform=ax.transAxes, ha="center", color="0.5")
+            ax.set_title(f"{tm}" + (f" · {fv}" if fv is not None else ""), fontsize=10)
+            ax.set_xlim(0, HOTPAD_CAP_S + 0.5)
+            ax.set_ylim(-0.02, 1.05)
+            ax.grid(alpha=0.3)
+            if ax.get_legend_handles_labels()[0]:
+                ax.legend(fontsize=7, frameon=False, loc="lower left")
+    for ax in axes[-1]:
+        ax.set_xlabel("idő a lapon (s)")
+    for row in axes:
+        row[0].set_ylabel("lapon maradt egerek aránya")
+    fig.suptitle("Hotpad — Kaplan–Meier (| = lecenzúrázott: 20 s elérve vagy a videó előbb véget ért)", fontsize=10)
+    fig.tight_layout()
+    return fig
+
+
+def fig_slip_heatmap(events: pd.DataFrame, runs: pd.DataFrame, cfg: RoundConfig):
+    import matplotlib.pyplot as plt  # noqa: PLC0415
+
+    if events.empty or "Letrafok_ID" not in events.columns:
+        return None
+    ev = events[pd.to_numeric(events["Letrafok_ID"], errors="coerce").notna()].copy()
+    if ev.empty:
+        return None
+    ev["fok"] = pd.to_numeric(ev["Letrafok_ID"]).astype(int)
+    key = cfg.color or cfg.facet
+    if key is None or key not in ev.columns:
+        ev["_g"] = "mind"
+        key = "_g"
+    n_runs = runs.groupby([key, "Ido"]).size() if key in runs.columns else runs.groupby(["Ido"]).size()
+    rows, labels = [], []
+    maxf = int(ev["fok"].max())
+    for (g, tm), s in ev.groupby([key, "Ido"]):
+        cnt = np.bincount(s["fok"], minlength=maxf + 1).astype(float)
+        nr = n_runs.get((g, tm), np.nan) if key in runs.columns else n_runs.get(tm, np.nan)
+        rows.append(cnt / nr if nr and nr == nr else cnt)
+        labels.append(f"{g} · {tm}")
+    m = np.vstack(rows)
+    fig, ax = plt.subplots(figsize=(10, 0.45 * len(rows) + 1.6))
+    im = ax.imshow(m, aspect="auto", cmap="magma_r")
+    ax.set_yticks(range(len(labels)), labels, fontsize=8)
+    ax.set_xlabel("létrafok sorszáma (start → cél)")
+    fig.colorbar(im, ax=ax, label="hibaesemény / futás")
+    ax.set_title("Hol hibáznak a létrán? (csoport × időpont)", fontsize=10)
+    fig.tight_layout()
+    return fig
+
+
+def fig_glucose(means: pd.DataFrame, animals: pd.DataFrame, cfg: RoundConfig, metric: dict[str, Any]):
+    import matplotlib.pyplot as plt  # noqa: PLC0415
+
+    if not cfg.glucose_cols or len(cfg.times) < 2:
+        return None
+    last = cfg.times[-1]
+    gcol = cfg.glucose_cols.get(last)
+    if not gcol or gcol not in animals.columns:
+        return None
+    w = means.pivot(index="Egyed_ID", columns="Ido", values=metric["col"])
+    if cfg.times[0] not in w or last not in w:
+        return None
+    chg = (w[last] - w[cfg.times[0]]).rename("chg").reset_index()
+    d = chg.merge(animals, on="Egyed_ID").dropna(subset=["chg", gcol])
+    d[gcol] = pd.to_numeric(d[gcol], errors="coerce")
+    d = d.dropna(subset=[gcol])
+    if len(d) < 5:
+        return None
+    levels = _levels(d, cfg)
+    col = _colors(levels)
+    fig, ax = plt.subplots(figsize=(5.6, 4.2))
+    for lv in levels:
+        s = d if lv is None else d[d[cfg.color] == lv]
+        ax.scatter(s[gcol], s["chg"], color=col[lv], label=str(lv), s=30)
+    rho, p = stats.spearmanr(d[gcol], d["chg"])
+    ax.set_xlabel(f"{gcol} ({last})")
+    ax.set_ylabel(f"változás: {metric['label']}")
+    ax.set_title(f"Kovariáns vs. változás (Spearman ρ={rho:+.2f}, p={p:.3f}, n={len(d)})", fontsize=9)
+    ax.axhline(0, color="k", lw=0.6)
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=7, frameon=False)
+    fig.tight_layout()
+    return fig
+
+
+# ---------------------------------------------------------------------------------------- report
+def _text_page(title: str, lines: list[str]):
+    import matplotlib.pyplot as plt  # noqa: PLC0415
+
+    fig = plt.figure(figsize=(8.27, 11.69))
+    fig.text(0.07, 0.95, title, fontsize=15, weight="bold", va="top")
+    y = 0.91
+    for ln in lines:
+        bold = ln.startswith("## ")
+        txt = ln[3:] if bold else ln
+        fig.text(0.07, y, txt, fontsize=10.5 if bold else 8.6, weight="bold" if bold else "normal", va="top", family="DejaVu Sans")
+        y -= 0.024 if bold else 0.0175
+        if y < 0.04:
+            break
+    return fig
+
+
+def _table_pages(df: pd.DataFrame, title: str, per_page: int = 34):
+    import matplotlib.pyplot as plt  # noqa: PLC0415
+
+    figs = []
+    cols = ["teszt", "osszehasonlitas", "mutato", "n_allat", "valtozas_median", "p", "q", "modszer"]
+    show = df.reindex(columns=cols).copy()
+    if "idopontok" in df.columns:
+        show["modszer"] = [f"{m} [{t}]" if isinstance(t, str) and t else m for m, t in zip(show["modszer"], df["idopontok"], strict=False)]
+    show["p"] = show["p"].map(lambda v: "" if pd.isna(v) else f"{v:.3f}")
+    show["q"] = show["q"].map(lambda v: "" if pd.isna(v) else f"{v:.3f}")
+    show = show.fillna("")
+    heads = ["Teszt", "Összehasonlítás", "Mutató", "n", "Változás / medián", "p", "q (FDR)", "Módszer"]
+    for start in range(0, max(1, len(show)), per_page):
+        part = show.iloc[start:start + per_page]
+        fig = plt.figure(figsize=(11.69, 8.27))
+        fig.text(0.03, 0.96, title + (f" ({start // per_page + 1}.)" if len(show) > per_page else ""), fontsize=13, weight="bold", va="top")
+        ax = fig.add_axes([0.02, 0.04, 0.96, 0.88])
+        ax.axis("off")
+        cells = [[str(v)[:60] for v in r] for r in part.values.tolist()] or [[""] * len(heads)]
+        tb = ax.table(cellText=cells, colLabels=heads, loc="upper left", cellLoc="left",
+                      colWidths=[0.05, 0.17, 0.17, 0.03, 0.27, 0.05, 0.06, 0.20])
+        tb.auto_set_font_size(False)
+        tb.set_fontsize(6.6)
+        tb.scale(1, 1.25)
+        for (r, _c), cell in tb.get_celld().items():
+            if r == 0:
+                cell.set_facecolor("#e8edf3")
+                cell.set_text_props(weight="bold")
+            elif r - 1 < len(part):
+                q = part.iloc[r - 1]["q"]
+                if q not in ("", None) and float(q) < 0.05:
+                    cell.set_facecolor("#e3f2e1")
+        figs.append(fig)
+    return figs
+
+
+def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+    """Build tables, statistics, figures and the PDF report of one round. Returns a summary dict."""
+    import matplotlib  # noqa: PLC0415
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt  # noqa: PLC0415
+    from matplotlib.backends.backend_pdf import PdfPages  # noqa: PLC0415
+
+    metrics = metrics or LADDER_METRICS
+    out_dir = Path(out_dir)
+    (out_dir / "abrak").mkdir(parents=True, exist_ok=True)
+    animals = load_animals(cfg)
+
+    runs, events, dec_l = load_ladder(cfg)
+    hp, dec_h = load_hotpad(cfg)
+    runs, miss_l = attach_animals(runs, animals)
+    hp, miss_h = attach_animals(hp, animals)
+    if not events.empty:
+        events = events.merge(animals, on="Egyed_ID", how="inner")
+    metrics = [m for m in metrics if not runs.empty and m["col"] in runs.columns]
+    means = animal_means(runs, metrics).merge(animals, on="Egyed_ID", how="left") if not runs.empty else pd.DataFrame()
+
+    results: list[dict[str, Any]] = []
+    for comp in cfg.comparisons:
+        if comp.get("ladder", True) and not runs.empty:
+            for m in metrics:
+                results.append(ladder_comparison(runs, m, comp, cfg.times))
+        if comp.get("hotpad", True) and not hp.empty:
+            for tm in cfg.times:
+                if tm in set(hp["Ido"]):
+                    results.append(hotpad_comparison(hp, comp, tm))
+    res = pd.DataFrame(results)
+    if not res.empty:
+        res["q"] = bh_fdr(res["p"].tolist())
+
+    decisions = pd.DataFrame(dec_l + dec_h)
+    for mid in miss_l:
+        decisions = pd.concat([decisions, pd.DataFrame([{"nyers_id": mid, "teszt": "létra", "dontes": "kihagyva", "ok": "nincs az allatok.csv-ben"}])])
+    for mid in miss_h:
+        decisions = pd.concat([decisions, pd.DataFrame([{"nyers_id": mid, "teszt": "hotpad", "dontes": "kihagyva", "ok": "nincs az allatok.csv-ben"}])])
+
+    strata = [c for c in [cfg.facet, cfg.color] if c]
+    strata = list(dict.fromkeys(strata))
+    val = validation_sample(runs, hp, strata, seed=cfg.seed)
+    if not val.empty:
+        sheet = val[["Kod", "Teszt", "Ido", "Video_Fajl"]].copy()
+        for c in ["Kezi_Athaladasi_Ido_mp", "Kezi_Labhiba_Db", "Kezi_Megallasok_OsszIdeje_mp", "Kezi_Hotpad_Ido_mp", "Pontozo", "Megjegyzes"]:
+            sheet[c] = ""
+        sheet.to_csv(out_dir / "validacios_pontozolap.csv", sep=";", index=False, encoding="utf-8-sig")
+        val.to_csv(out_dir / "validacios_kulcs_NE_NYISD_MEG_pontozas_elott.csv", sep=";", index=False, encoding="utf-8-sig")
+
+    if not runs.empty:
+        runs.to_csv(out_dir / "letra_futasok.csv", sep=";", index=False, encoding="utf-8-sig")
+        means.to_csv(out_dir / "letra_allat_atlagok.csv", sep=";", index=False, encoding="utf-8-sig")
+    if not hp.empty:
+        hp.to_csv(out_dir / "hotpad_allatok.csv", sep=";", index=False, encoding="utf-8-sig")
+    res.to_csv(out_dir / "statisztika.csv", sep=";", index=False, encoding="utf-8-sig")
+    decisions.to_csv(out_dir / "azonositas_dontesek.csv", sep=";", index=False, encoding="utf-8-sig")
+
+    figs: list[tuple[str, Any]] = []
+    for m in metrics:
+        figs.append((f"letra_{m['col']}", fig_ladder_metric(means, m, cfg)))
+    if not hp.empty:
+        figs.append(("hotpad_kaplan_meier", fig_hotpad_km(hp, cfg)))
+    hm = fig_slip_heatmap(events, runs, cfg)
+    if hm is not None:
+        figs.append(("letra_hiba_hoterkep", hm))
+    for m in metrics[:3]:
+        g = fig_glucose(means, animals, cfg, m)
+        if g is not None:
+            figs.append((f"kovarians_{m['col']}", g))
+    for name, f in figs:
+        f.savefig(out_dir / "abrak" / f"{name}.png", dpi=150)
+
+    # --- report
+    n_l = runs.groupby("Ido")["Egyed_ID"].nunique().reindex(cfg.times).fillna(0).astype(int) if not runs.empty else pd.Series(dtype=int)
+    n_h = hp.groupby("Ido")["Egyed_ID"].nunique().reindex(cfg.times).fillna(0).astype(int) if not hp.empty else pd.Series(dtype=int)
+    sig = res[(res["q"] < 0.05)] if not res.empty else res
+    nom = res[(res["p"] < 0.05) & ~(res["q"] < 0.05)] if not res.empty else res
+    lines = [f"Kör: {cfg.name}   ·   statisztikai modul v{STATS_ENGINE_VERSION}", "",
+             "## Adatok",
+             "Létra (állatok száma időpontonként): " + ", ".join(f"{t}: {n}" for t, n in n_l.items()),
+             "Hotpad (állatok száma időpontonként): " + ", ".join(f"{t}: {n}" for t, n in n_h.items()),
+             f"Létrafutások összesen: {len(runs)}   ·   csoportok: {', '.join(map(str, _levels(animals, cfg))) if cfg.color else '-'}",
+             "", "## Eredmény röviden",
+             f"FDR után szignifikáns (q < 0,05): {len(sig)} teszt a(z) {res['p'].notna().sum() if not res.empty else 0} közül."]
+    for _, r in sig.iterrows():
+        lines.append(f"  • {r['osszehasonlitas']} — {r['mutato']}: p={r['p']:.3f}, q={r['q']:.3f}")
+    lines.append(f"Csak korrekció nélkül szignifikáns (p < 0,05, de q ≥ 0,05): {len(nom)}")
+    for _, r in nom.head(12).iterrows():
+        lines.append(f"  • {r['osszehasonlitas']} — {r['mutato']}: p={r['p']:.3f}, q={r['q']:.3f}")
+    lines += ["", "## Módszer",
+              "Létra: minden futás egy sor; kevert modell: mutató ~ idő × csoport + (1 | állat). A kérdés: másképp változott-e",
+              "a csoport az idő során (idő×csoport kölcsönhatás, likelihood-arány teszt). Időket log-, darabszámokat gyök-",
+              "transzformálva. Ha a modell nem illeszthető: állatátlagok változása, Kruskal–Wallis / Spearman.",
+              "Hotpad: a 20 s-os pontszám lecenzúrázott adat (20 s elérve, vagy a videó a levétel előtt véget ért), ezért",
+              "Kaplan–Meier görbe és log-rank próba (dózisnál trendpróba), nem az értékek átlaga.",
+              "Egy időponton belüli hotpad-különbség a kiinduló (0. napi) méréskor még nem kezeléshatás, hanem",
+              "a csoportok közti kiinduló eltérés.",
+              "Minden p-érték együtt korrigálva (Benjamini–Hochberg FDR → q).",
+              "", "## Azonosítási döntések (részletesen: azonositas_dontesek.csv)"]
+    for _, r in decisions.head(18).iterrows():
+        lines.append(f"  • {r.get('teszt', '')} {r.get('ido', '') if pd.notna(r.get('ido', '')) else ''}: {r['nyers_id']} → {r['dontes']} ({r['ok']})")
+    if len(decisions) > 18:
+        lines.append(f"  … és még {len(decisions) - 18}")
+    lines += ["", "## Validálás",
+              f"Vak validációs minta: {len(val)} videó (validacios_pontozolap.csv). A kitöltött lapot a",
+              "`--validacio` kapcsolóval visszaadva a program ICC-t és Bland–Altman eltérést számol."]
+    slug = re.sub(r"\W+", "_", cfg.name).strip("_")
+    with PdfPages(out_dir / f"jelentes_{slug}.pdf") as pdf:
+        pdf.savefig(_text_page(f"Összesítő jelentés — {cfg.name}", lines))
+        if not res.empty:
+            for f in _table_pages(res, "Statisztikai tesztek (zöld: q < 0,05)"):
+                pdf.savefig(f)
+        for _, f in figs:
+            pdf.savefig(f)
+    plt.close("all")
+    return {"runs": len(runs), "hotpad": len(hp), "tests": len(res), "significant_q05": int(len(sig)),
+            "nominal_p05": int(len(nom)), "validation_videos": int(len(val)), "decisions": int(len(decisions))}
+
+
+def evaluate_validation(filled_csv: Path, key_csv: Path, runs_csv: Path, hotpad_csv: Optional[Path] = None) -> pd.DataFrame:
+    """Agreement of the manual scores in the filled validation sheet with the program's values."""
+    sheet = pd.read_csv(filled_csv, sep=";", encoding="utf-8-sig")
+    key = pd.read_csv(key_csv, sep=";", encoding="utf-8-sig", dtype={"Egyed_ID": str})
+    d = sheet.merge(key[["Kod", "Egyed_ID", "Ido", "Forras"]], on="Kod", how="left")
+    out = []
+    runs = pd.read_csv(runs_csv, sep=";", encoding="utf-8-sig", dtype={"Egyed_ID": str})
+    rm = runs.groupby(["Egyed_ID", "Ido"], as_index=False)[["Teljes_Athaladasi_Ido_mp", "Mancs_Labhiba_Db", "Megallasok_OsszIdeje_mp"]].mean()
+    lad = d[d["Teszt"] == "létra"].merge(rm, on=["Egyed_ID", "Ido"], how="left")
+    for manual, auto, label in [("Kezi_Athaladasi_Ido_mp", "Teljes_Athaladasi_Ido_mp", "Áthaladási idő"),
+                                ("Kezi_Labhiba_Db", "Mancs_Labhiba_Db", "Lábhibák"),
+                                ("Kezi_Megallasok_OsszIdeje_mp", "Megallasok_OsszIdeje_mp", "Megállások ideje")]:
+        a = agreement(pd.to_numeric(lad[auto], errors="coerce"), pd.to_numeric(lad[manual], errors="coerce"))
+        out.append({"mutato": label, **a})
+    if hotpad_csv is not None and Path(hotpad_csv).is_file():
+        hp = pd.read_csv(hotpad_csv, sep=";", encoding="utf-8-sig", dtype={"Egyed_ID": str})
+        h = d[d["Teszt"] == "hotpad"].merge(hp[["Egyed_ID", "Ido", "Ido_s"]], on=["Egyed_ID", "Ido"], how="left")
+        a = agreement(pd.to_numeric(h["Ido_s"], errors="coerce"), pd.to_numeric(h["Kezi_Hotpad_Ido_mp"], errors="coerce"))
+        out.append({"mutato": "Hotpad idő", **a})
+    return pd.DataFrame(out)
+

@@ -25,3 +25,13 @@ YOLO_Pose_Dataset/
 utolso_kalibracio.json
 Minden_Egyed_Meresi_Adatai.csv
 Egyed_*_eredmenyek/
+
+# Kísérleti adatok és statisztikai kimenetek – soha nem kerülnek a repóba
+allatok.csv
+statisztika_config.json
+statisztika*/
+*.MOV
+*.mov
+*.MTS
+*.mp4
+*.xlsx
