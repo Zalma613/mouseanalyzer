@@ -2,7 +2,8 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
-## Unreleased
+## v1.6.13
+- Ladder faults carry a confidence (`Megbizhatosag`, 0–1) in `egyed_<id>_letra_hibak.csv` (moving-camera and calibrated static ladder): how clearly the fault meets its detection criteria (dip depth, paw-colour score, position along the body). It is a ranking for the review, not a calibrated probability
 - The ladder pose model (`assets/mouse_pose_ai.pt`) no longer carries a local folder path in its metadata; weights and predictions are unchanged
 
 ## v1.6.12

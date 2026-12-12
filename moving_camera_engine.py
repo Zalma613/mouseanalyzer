@@ -3007,6 +3007,34 @@ def _save_gate_crossing_snapshots(run: dict, out_path: str) -> bool:
     return save_image_unicode(out_path, np.hstack(tiles) if len(tiles) == 2 else tiles[0], quality=88)
 
 
+# Where along the body (0 = tail end, 1 = snout) each kind of fault is expected, as in the anatomical classifier.
+_ZONES = {"HIND_TAIL": (0.0, 0.24), "HINDPAW": (0.15, 0.55), "FOREPAW": (0.45, 0.88), "NOSE": (0.80, 1.0)}
+
+
+def dip_confidence(d: dict) -> float:
+    """How clearly a fault meets the criteria it was detected by, 0..1 (a ranking for the review, not a probability).
+
+    Three equally plausible signs, weighted 0.4 / 0.3 / 0.3: how deep the dip is (6 px or less = 0, 20 px or more = 1),
+    how paw-coloured the spot is (the skin score; 12 or more = 1), and whether the spot lies where along the body the
+    classifier expects that kind of fault. A missing sign counts as neutral (0.5), so partly described dips are neither
+    rewarded nor punished. The weights are a judgement, not fitted to annotated data; compare it with reviewers'
+    confirm / reject decisions before relying on it for more than ordering the events.
+    """
+    def _num(key):
+        try:
+            v = float(d.get(key))
+        except (TypeError, ValueError):
+            return None
+        return v if v == v else None  # NaN -> missing
+
+    depth, skin, rel = _num("dip_depth"), _num("paw_skin_score"), _num("rel_pos_norm")
+    depth_t = 0.5 if depth is None else min(1.0, max(0.0, (depth - 6.0) / 14.0))
+    skin_t = 0.5 if skin is None else min(1.0, max(0.0, skin / 12.0))
+    zone = _ZONES.get(str(d.get("dlc_subcode") or "").upper())
+    zone_t = 0.5 if rel is None or zone is None else (1.0 if zone[0] <= rel <= zone[1] else 0.2)
+    return round(0.4 * depth_t + 0.3 * skin_t + 0.3 * zone_t, 3)
+
+
 def write_moving_fault_timestamps_csv(runs: list[dict], out_path: str, animal_id: str, video_name: str) -> str:
     """
     One row per run boundary and per fault with exact timestamps (semicolon CSV, UTF-8 BOM):
@@ -3019,25 +3047,25 @@ def write_moving_fault_timestamps_csv(runs: list[dict], out_path: str, animal_id
     header = [
         "Egyed_ID", "Video_Fajl", "Futas", "Esemeny", "Sorszam", "Tipus_Kod", "Tipus",
         "Video_Ido_mp", "Starttol_mp", "Letrafok_ID", "Pozicio_mm", "Fok_Tavolsag_mm",
-        "Melyseg_px", "Idozites_Forras", "Atlepes_Mintavetel_Res_mp",
+        "Melyseg_px", "Idozites_Forras", "Atlepes_Mintavetel_Res_mp", "Megbizhatosag",
     ]
     rows = []
     for r in runs:
         src = r.get("timing_source", "")
         st = float(r["start_time"])
         rows.append([animal_id, video_name, r["run_num"], "START", "", "", "Orr átlépi a startvonalat",
-                     f"{st:.3f}", "0.000", "", "", "", "", src, r.get("start_bracket_s", "")])
+                     f"{st:.3f}", "0.000", "", "", "", "", src, r.get("start_bracket_s", ""), ""])
         for d in r.get("dips", []):
             rows.append([
                 animal_id, video_name, r["run_num"], "HIBA", d.get("fault_num", ""),
                 d.get("dlc_subcode", d.get("dlc_code", "")), d.get("dlc_part", ""),
                 f"{float(d['sec']):.3f}", f"{float(d['sec']) - st:.3f}",
                 d.get("rung_id", ""), d.get("x_mm", ""), d.get("dist_to_rung_mm", ""),
-                f"{float(d.get('dip_depth', 0.0)):.1f}", src, "",
+                f"{float(d.get('dip_depth', 0.0)):.1f}", src, "", f"{dip_confidence(d):.3f}",
             ])
         en = float(r["end_time"])
         rows.append([animal_id, video_name, r["run_num"], "CEL", "", "", "Orr átlépi a célvonalat",
-                     f"{en:.3f}", f"{en - st:.3f}", "", "", "", "", src, r.get("finish_bracket_s", "")])
+                     f"{en:.3f}", f"{en - st:.3f}", "", "", "", "", src, r.get("finish_bracket_s", ""), ""])
     with open(out_path, "w", newline="", encoding="utf-8-sig") as fh:
         w = _csv.writer(fh, delimiter=";")
         w.writerow(header)
