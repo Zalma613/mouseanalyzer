@@ -488,20 +488,20 @@ def _lmm_interaction_test(d: pd.DataFrame, fterm: str, numeric_factor: bool, tra
     # effect: REML fit of the full model, last time point vs first, with Wald CI
     try:
         reml = _fit_mixed(smf, f_full, d, reml=True, slope=slope)
-        out.update(_lmm_effect(reml, last_t, transform, numeric_factor))
+        out.update(_lmm_effect(reml, last_t, transform, numeric_factor, "" if numeric_factor else str(sorted(d["f"].astype(str).unique())[0])))
     except Exception:  # noqa: BLE001 - the test stands without the REML effect
         pass
     return out
 
 
-def _lmm_effect(fit: Any, last_t: Any, transform: str, numeric_factor: bool) -> dict[str, Any]:
+def _lmm_effect(fit: Any, last_t: Any, transform: str, numeric_factor: bool, ref: str = "") -> dict[str, Any]:
     z = 1.959964
     items = []
     for k in fit.fe_params.index:
         if ":" in k and f"C(ti)[T.{last_t}]" in k:
             b, se = float(fit.fe_params[k]), float(fit.bse_fe[k])
             lab = k.split(":", 1)[1]
-            lab = "dózisegység" if lab == "f" else lab.replace("C(f)[T.", "").rstrip("]")
+            lab = "dózisegység" if lab == "f" else lab.replace("C(f)[T.", "").rstrip("]") + (f" vs {ref}" if ref else "")
             items.append((lab, b, se))
     if not items:
         return {}
@@ -663,13 +663,15 @@ def _glmm_design(d: pd.DataFrame, numeric_factor: bool, interaction: bool) -> tu
 
 
 def _contrast_text(names: list[str], beta: np.ndarray, cov: np.ndarray, last_t: Any, numeric_factor: bool,
-                   what: str) -> tuple[str, Optional[float], Optional[float], Optional[float]]:
+                   what: str, ref: str = "") -> tuple[str, Optional[float], Optional[float], Optional[float]]:
     """Ratio effects (exp of the time x factor terms at the last time point) with Wald 95% CI."""
     items = []
     for i, nm in enumerate(names):
         if nm.startswith(f"t{last_t}:"):
             se = float(np.sqrt(max(cov[i, i], 0.0)))
             lab = nm.split(":", 1)[1]
+            if lab.startswith("f[") and lab.endswith("]"):
+                lab = lab[2:-1] + (f" vs {ref}" if ref else "")
             items.append((lab, float(beta[i]), se))
     if not items:
         return "", None, None, None
@@ -750,7 +752,8 @@ def glmm_interaction_test(d: pd.DataFrame, metric: dict[str, Any], numeric_facto
     what = "arányok hányadosa (utolsó vs első időpont)" if use_offset or fam == "binomial" else "gyakoriság-hányados (utolsó vs első időpont)"
     if fam == "binomial":
         what = "esélyhányados-hányados (utolsó vs első időpont)"
-    txt, est, lo, hi = _contrast_text(names, full["beta"], full["cov"], last_t, numeric_factor, what)
+    ref = "" if numeric_factor else str(sorted(d["f"].unique())[0])
+    txt, est, lo, hi = _contrast_text(names, full["beta"], full["cov"], last_t, numeric_factor, what, ref)
     out.update({"hatasmeret_szoveg": txt, "hatasmeret": est, "ci95_also": lo, "ci95_felso": hi,
                 "hatasmeret_tipus": "arány-hányados" if est is not None else ""})
     return out
@@ -791,7 +794,7 @@ def ladder_ancova(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str, An
     d = d[d["Ido"].isin(times)]
     d["y"] = _ancova_response(d, metric)
     d = d.dropna(subset=["y", factor])
-    if d.empty:
+    if d.empty or d["y"].nunique() < 3:  # no spread in the data: nothing to adjust or test
         return []
     am = d.groupby(["Egyed_ID", "Ido"], as_index=False).agg(y=("y", "mean"), f=(factor, "first"))
     present = [t for t in times if t in set(am["Ido"])]
@@ -811,7 +814,7 @@ def ladder_ancova(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str, An
         else:
             lv = sorted(w["f"].astype(str).unique())
             cols_f = [(w["f"].astype(str) == v).to_numpy(float) for v in lv[1:]]
-            names = [f"{v}" for v in lv[1:]]
+            names = [f"{v} vs {lv[0]}" for v in lv[1:]]
         if not cols_f or len(w) < 4 + len(cols_f) or w["f"].astype(str).nunique() < 2:
             out.append(res)
             continue

@@ -181,6 +181,8 @@ class TestCountGlmm(unittest.TestCase):
         self.assertLess(r["p"], 0.01)
         self.assertGreater(r["hatasmeret"], 1.4)
         self.assertIn("×", r["hatasmeret_szoveg"])
+        self.assertIn("B vs A", r["hatasmeret_szoveg"])  # which group against which reference, not the internal column name
+        self.assertNotIn("f[", r["hatasmeret_szoveg"])
 
 
 def _lmm_data(rng: np.random.Generator, effect: float, n_per: int = 10, n_times: int = 3, slope_sd: float = 0.0) -> pd.DataFrame:
@@ -216,6 +218,7 @@ class TestLinearMixed(unittest.TestCase):
         self.assertLess(r["ci95_also"], r["hatasmeret"])
         self.assertGreater(r["ci95_felso"], r["hatasmeret"])
         self.assertEqual(r["hatasmeret_tipus"], "arány-hányados")
+        self.assertIn("B vs A", r["hatasmeret_szoveg"])
 
     def test_difference_on_untransformed_scale(self) -> None:
         d = _lmm_data(np.random.default_rng(9), effect=0.5, n_per=14, n_times=2)
@@ -276,6 +279,13 @@ class TestAncova(unittest.TestCase):
         n = len(w)
         t_stat = beta[2] / np.sqrt(((w["y_p"] - X @ beta) ** 2).sum() / (n - 3) * np.linalg.inv(X.T @ X)[2, 2])
         self.assertAlmostEqual(r["p"], 2 * stats_t_sf(abs(t_stat), n - 3), places=6)
+
+    def test_labels_name_the_reference_and_constant_data_gives_no_rows(self) -> None:
+        d = _baseline_data(np.random.default_rng(6), effect=0.25)
+        r = se.ladder_ancova(d, self.metric, self.comp, ["t0", "t1"])[0]
+        self.assertIn("B vs A", r["hatasmeret_szoveg"])
+        const = d.assign(Teljes_Athaladasi_Ido_mp=5.0)
+        self.assertEqual(se.ladder_ancova(const, self.metric, self.comp, ["t0", "t1"]), [])
 
     def test_no_baseline_no_rows(self) -> None:
         d = _baseline_data(np.random.default_rng(2), effect=0.0)
