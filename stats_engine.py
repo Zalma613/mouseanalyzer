@@ -343,7 +343,7 @@ def ladder_comparison(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str
     try:
         import warnings  # noqa: PLC0415
 
-        import statsmodels.formula.api as smf  # noqa: PLC0415
+        import statsmodels.formula.api  # noqa: F401, PLC0415  - the mixed model needs statsmodels; ImportError -> visible fallback
 
         with warnings.catch_warnings():
             # a near-zero animal variance (singular random effect) is common with few runs per animal
