@@ -77,7 +77,7 @@ A test függőleges ($y$) irányú kilengését méri a saját mozgóátlagolt p
 $$\text{Imbolygás} = \text{std}\!\left(y_i - \bar{y}_i\right) \quad [\text{px}]$$
 Minél nagyobb, annál erősebb a függőleges billegés/imbolygás lépés közben.
 
-### `Bizonytalansagi_Index_Pct` (0–99.5%)
+### `Mozgasi_Rendezetlenseg_Index` (0–99.5, korábban `Bizonytalansagi_Index_Pct`)
 Összetett, súlyozott mutató, amely a sebesség-ingadozást, megtorpanásokat, megállásokat, orr-lenézéseket, imbolygást, jerk-öt és lábhibákat egyetlen százalékos értékbe sűríti:
 $$U_{\text{raw}} = 14.0 \cdot \min(1.5, \text{CV}) + 3.5 \cdot N_{\text{mikro}} + 8.0 \cdot N_{\text{megállás}} + 2.5 \cdot N_{\text{orr}} + 2.0 \cdot \max(0, \text{Imbolygás} - 1.2) + 0.45 \cdot \text{Jerk}_{\text{score}} + 12.0 \cdot N_{\text{enyhe}} + 22.0 \cdot N_{\text{mély}}$$
 $$\text{Bizonytalanság (\%)} = \text{clip}\!\left(100 \cdot \tanh\!\left(\frac{U_{\text{raw}}}{85.0}\right),\; 0,\; 99.5\right)$$

@@ -77,7 +77,7 @@ Measures vertical ($y$-axis) postural oscillation relative to the animal's own m
 $$\text{Sway} = \text{std}\!\left(y_i - \bar{y}_i\right) \quad [\text{px}]$$
 Higher values indicate greater vertical body wobble/sway while crossing.
 
-### `Bizonytalansagi_Index_Pct` (0–99.5%)
+### `Mozgasi_Rendezetlenseg_Index` (0–99.5, formerly `Bizonytalansagi_Index_Pct`)
 A composite weighted index summarizing all motor and behavioral uncertainty signals into a single percentage:
 $$U_{\text{raw}} = 14.0 \cdot \min(1.5, \text{CV}) + 3.5 \cdot N_{\text{micro}} + 8.0 \cdot N_{\text{freeze}} + 2.5 \cdot N_{\text{nose}} + 2.0 \cdot \max(0, \text{Sway} - 1.2) + 0.45 \cdot \text{Jerk}_{\text{score}} + 12.0 \cdot N_{\text{minor}} + 22.0 \cdot N_{\text{deep}}$$
 $$\text{Uncertainty (\%)} = \text{clip}\!\left(100 \cdot \tanh\!\left(\frac{U_{\text{raw}}}{85.0}\right),\; 0,\; 99.5\right)$$

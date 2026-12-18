@@ -42,7 +42,8 @@ LADDER_METRICS: list[dict[str, Any]] = [
     {"col": "Atlagsebesseg_cm_mp", "label": "Átlagsebesség (cm/s)", "transform": "none"},
 ]
 
-HOTPAD_CAP_S = 20.0
+HOTPAD_CAP_S = 20.0  # only the default for results that do not say which cap they were scored with
+CAP_COL = "Pontozasi_Plafon_mp"  # the analysis writes its score cap (s) into each hot plate row
 
 # Suffixes in raw IDs (file / folder names). Retests are left out: the first exposure is the
 # measurement (a repeated hot plate exposure is no longer naive).
@@ -214,9 +215,11 @@ def load_hotpad(cfg: RoundConfig) -> tuple[pd.DataFrame, list[dict[str, str]]]:
             if pd.isna(t):
                 continue
             src_txt = str(r.get("Allat_Ideje_Forras", ""))
-            censored = src_txt.startswith("Max") or "Videó vége" in src_txt or float(t) >= HOTPAD_CAP_S - 1e-6
+            cap = pd.to_numeric(r.get(CAP_COL), errors="coerce")
+            cap = HOTPAD_CAP_S if pd.isna(cap) or float(cap) <= 0 else float(cap)
+            censored = src_txt.startswith("Max") or "Videó vége" in src_txt or float(t) >= cap - 1e-6
             out.append({
-                "Egyed_ID": animal, "Ido": src["time"], "Ido_s": min(float(t), HOTPAD_CAP_S),
+                "Egyed_ID": animal, "Ido": src["time"], "Ido_s": min(float(t), cap), "Plafon_s": cap,
                 "Esemeny": 0 if censored else 1, "Forras": raws[0], "Megjegyzes": src_txt,
             })
     return pd.DataFrame(out), decisions
@@ -424,8 +427,14 @@ def hotpad_comparison(hp: pd.DataFrame, comp: dict[str, Any], time: str) -> dict
     if d[factor].nunique() < 2 or len(d) < 4:
         res["modszer"] = "kevés adat"
         return res
+    caps = sorted({round(float(c), 3) for c in d["Plafon_s"]}) if "Plafon_s" in d else [HOTPAD_CAP_S]
+    if len(caps) > 1:  # different caps censor differently: the comparison would be silently wrong
+        res["modszer"] = "hiba: eltérő pontozási plafonok az összehasonlításban (" + ", ".join(format(c, "g") + " s" for c in caps) + ")"
+        res["hiba"] = res["modszer"]
+        return res
+    cap = caps[0]
     med = d.groupby(factor).apply(lambda x: _km_median(x["Ido_s"].values, x["Esemeny"].values), include_groups=False)
-    res["valtozas_median"] = "medián: " + "; ".join(f"{k}: {('>' + format(HOTPAD_CAP_S, '.0f')) if np.isnan(v) else format(v, '.1f')} s" for k, v in med.items())
+    res["valtozas_median"] = "medián: " + "; ".join(f"{k}: {('>' + format(cap, '.0f')) if np.isnan(v) else format(v, '.1f')} s" for k, v in med.items())
     if ftype == "numeric":
         w = {lv: float(lv) for lv in d[factor].unique()}
         chi, p, df = logrank(d["Ido_s"].values, d["Esemeny"].values, d[factor].values, weights=w)
@@ -435,6 +444,10 @@ def hotpad_comparison(hp: pd.DataFrame, comp: dict[str, Any], time: str) -> dict
         res["modszer"] = f"log-rank (df={df})"
     res["p"] = p
     return res
+
+
+def _plot_cap(hp: pd.DataFrame) -> float:
+    return float(hp["Plafon_s"].max()) if "Plafon_s" in hp and len(hp) else HOTPAD_CAP_S
 
 
 def _km_median(t: np.ndarray, e: np.ndarray) -> float:
@@ -573,7 +586,7 @@ def fig_hotpad_km(hp: pd.DataFrame, cfg: RoundConfig):
                 if s.empty:
                     continue
                 tt, sv = kaplan_meier(s["Ido_s"].values, s["Esemeny"].values)
-                tt = np.append(tt, HOTPAD_CAP_S)
+                tt = np.append(tt, _plot_cap(hp))
                 sv = np.append(sv, sv[-1])
                 ax.step(tt, sv, where="post", color=col[lv], lw=2, label=f"{lv} (n={len(s)})" if lv is not None else f"n={len(s)}")
                 cen = s[s["Esemeny"] == 0]
@@ -583,7 +596,7 @@ def fig_hotpad_km(hp: pd.DataFrame, cfg: RoundConfig):
             if sub.empty:
                 ax.text(0.5, 0.5, "nincs adat", transform=ax.transAxes, ha="center", color="0.5")
             ax.set_title(f"{tm}" + (f" · {fv}" if fv is not None else ""), fontsize=10)
-            ax.set_xlim(0, HOTPAD_CAP_S + 0.5)
+            ax.set_xlim(0, _plot_cap(hp) + 0.5)
             ax.set_ylim(-0.02, 1.05)
             ax.grid(alpha=0.3)
             if ax.get_legend_handles_labels()[0]:
@@ -796,7 +809,10 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
     n_h = hp.groupby("Ido")["Egyed_ID"].nunique().reindex(cfg.times).fillna(0).astype(int) if not hp.empty else pd.Series(dtype=int)
     sig = res[(res["q"] < 0.05)] if not res.empty else res
     nom = res[(res["p"] < 0.05) & ~(res["q"] < 0.05)] if not res.empty else res
+    note_file = out_dir / "_terv_jegyzet.txt"  # written by the studio: how the settings relate to the locked analysis plan
+    plan_note = note_file.read_text(encoding="utf-8").strip().splitlines() if note_file.is_file() else []
     lines = [f"Kör: {cfg.name}   ·   statisztikai modul v{STATS_ENGINE_VERSION}", "",
+             *(plan_note + [""] if plan_note else []),
              "## Adatok",
              "Létra (állatok száma időpontonként): " + ", ".join(f"{t}: {n}" for t, n in n_l.items()),
              "Hotpad (állatok száma időpontonként): " + ", ".join(f"{t}: {n}" for t, n in n_h.items()),
