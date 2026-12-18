@@ -39,6 +39,23 @@ try:
 except ImportError:
     lg_mod = None
 
+def dip_limb_key(ev: dict) -> str:
+    """The limb a dip belongs to (FOREPAW / HINDPAW / ...): only dips of one limb are one event."""
+    return str(ev.get("dlc_subcode") or ev.get("dlc_code") or "")
+
+
+def dip_merges_into_previous(dt_active: float, dt_prev: float, dx_prev: float, in_event: bool,
+                             eff_cooldown: float, eff_min_dist: int) -> bool:
+    """Whether a dip detection continues the previous dip *of the same limb* (the caller picks that previous dip).
+
+    A fore paw and a hind paw that dip at the same rung 0.6 s apart are two faults, not one."""
+    return bool(
+        in_event
+        or dt_active < eff_cooldown
+        or (dx_prev < max(50, int(eff_min_dist * 1.5)) and dt_prev < max(2.5, eff_cooldown * 4.0))
+    )
+
+
 # Configure standard application logger without clobbering existing test/host handlers
 if not logging.getLogger().handlers:
     logging.basicConfig(
@@ -6320,8 +6337,8 @@ class PerVideoIDTrackerApp:
             run_direction = 1.0  # In L->R protocol, direction is strictly Forward (+1.0)
 
             dip_events = []
-            in_any_dip_event = False
-            last_any_dip_sec = -999.0
+            in_dip_by_limb: dict[str, bool] = {}  # per limb: the dip is still going on
+            last_dip_sec_by_limb: dict[str, float] = {}
 
             freeze_events = []
             micro_hesitation_events = []
@@ -6507,8 +6524,8 @@ class PerVideoIDTrackerApp:
                                 current_run_roi.fill(255)
 
                                 dip_events = []
-                                in_any_dip_event = False
-                                last_any_dip_sec = -999.0
+                                in_dip_by_limb.clear()
+                                last_dip_sec_by_limb.clear()
 
                                 freeze_events = []
                                 micro_hesitation_events = []
@@ -6613,32 +6630,34 @@ class PerVideoIDTrackerApp:
                                     "_peak_score": peak_score,
                                 }
 
+                                # Only a dip of the same limb can continue an event (fore and hind paw are separate)
+                                limb = dip_limb_key(candidate_event)
+                                prev_idx = next(
+                                    (i for i in range(len(dip_events) - 1, -1, -1) if dip_limb_key(dip_events[i]) == limb), None
+                                )
                                 merge_into_prev = False
-                                if dip_events:
-                                    prev_ev = dip_events[-1]
-                                    dt_prev = current_sec - prev_ev["sec"]
-                                    dt_active = current_sec - last_any_dip_sec
-                                    dx_prev = abs(dip_x_glob - prev_ev["x"])
-                                    if (
-                                        in_any_dip_event
-                                        or (dt_active < eff_cooldown)
-                                        or (dx_prev < max(50, int(eff_min_dist * 1.5)) and dt_prev < max(2.5, eff_cooldown * 4.0))
-                                    ):
-                                        merge_into_prev = True
+                                if prev_idx is not None:
+                                    prev_ev = dip_events[prev_idx]
+                                    merge_into_prev = dip_merges_into_previous(
+                                        dt_active=current_sec - last_dip_sec_by_limb.get(limb, -999.0),
+                                        dt_prev=current_sec - prev_ev["sec"],
+                                        dx_prev=abs(dip_x_glob - prev_ev["x"]),
+                                        in_event=in_dip_by_limb.get(limb, False),
+                                        eff_cooldown=eff_cooldown, eff_min_dist=eff_min_dist,
+                                    )
 
+                                in_dip_by_limb.clear()  # another limb's dip ends the continuity of the others
+                                in_dip_by_limb[limb] = True
+                                last_dip_sec_by_limb[limb] = current_sec
                                 if merge_into_prev:
-                                    in_any_dip_event = True
-                                    last_any_dip_sec = current_sec
-                                    if peak_score > dip_events[-1].get("_peak_score", -999.0):
+                                    if peak_score > dip_events[prev_idx].get("_peak_score", -999.0):
                                         candidate_event["frame_buf"] = encode_frame_compressed(frame)
-                                        dip_events[-1] = candidate_event
+                                        dip_events[prev_idx] = candidate_event
                                 else:
-                                    in_any_dip_event = True
-                                    last_any_dip_sec = current_sec
                                     candidate_event["frame_buf"] = encode_frame_compressed(frame)
                                     dip_events.append(candidate_event)
                             else:
-                                in_any_dip_event = False
+                                in_dip_by_limb.clear()
 
                             # Stillness & micro-hesitation detector
                             if prev_mouse_x is not None:

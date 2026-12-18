@@ -2,6 +2,9 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.18
+- Ladder: a fore paw and a hind paw that slip at the same rung are two faults. Dip detections are merged into one event only when they belong to the same limb (static and moving camera); before, the hind paw stepping where the fore paw had been was counted as the same event and the higher-scoring one was kept. The time and distance windows of the merge are unchanged (they move to millimetres with the other thresholds)
+
 ## v1.6.17
 - Silent fall-backs now leave a trace: `_kalibracio/kalibracio.csv` gets `Kalibracio_forras` (`auto`, `egyedi`, `elso_video`, `elso_video_fallback` when the automatic calibration failed and the first video's was used, `mozgo_kamera`), `Skala_forras` (`kapu`, or `tartalek_40` for the fixed 40 px/cm of a moving-camera video with nothing to measure from), `FPS_forras` (`container` or `default_30` / `default_25` when the file gave no frame rate) and `Visszaeses` (`igen`/`nem`). The batch script prints a warning line for each
 - A calibration failure is logged as a warning (it was debug level), and a hot-plate video with an unreadable frame rate gets a warning in its result
