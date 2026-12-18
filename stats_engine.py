@@ -10,6 +10,9 @@ Statistics
   time x factor interaction (did the groups change differently?) tested by a likelihood-ratio test.
   Times are log-transformed. Fallback when the model cannot be fitted: change of the animal means
   (last - first time) tested with Kruskal-Wallis (categorical factor) or Spearman (numeric factor).
+- Ladder counts (foot faults, nose dips): negative-binomial GLMM with a random animal intercept (own
+  Gauss-Hermite maximum likelihood, numpy/scipy only), ``offset = log(steps)`` when the step count is in
+  the data; likelihood-ratio test, optional parametric-bootstrap p, effect = ratio of rate ratios with 95% CI.
 - Hotpad: the 20 s scored time is right-censored (cap reached, or the video ended before the mouse
   was removed). Kaplan-Meier curves per group and a log-rank test (trend test for a numeric factor)
   instead of means of capped values.
@@ -31,14 +34,15 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-STATS_ENGINE_VERSION = "1.0"
+STATS_ENGINE_VERSION = "1.1"
 
 LADDER_METRICS: list[dict[str, Any]] = [
     {"col": "Teljes_Athaladasi_Ido_mp", "label": "Teljes áthaladási idő (s)", "transform": "log"},
     {"col": "Netto_Mozgasi_Ido_mp", "label": "Nettó mozgási idő (s)", "transform": "log"},
     {"col": "Megallasok_OsszIdeje_mp", "label": "Megállások össz. ideje (s)", "transform": "log1p"},
-    {"col": "Mancs_Labhiba_Db", "label": "Lábhibák / futás (db)", "transform": "sqrt"},
-    {"col": "Orr_Lenezes_Db", "label": "Orr-lenézések / futás (db)", "transform": "sqrt"},
+    # counts: negative-binomial GLMM; the step count (when the analysis writes one) is the exposure (offset)
+    {"col": "Mancs_Labhiba_Db", "label": "Lábhibák / futás (db)", "transform": "sqrt", "family": "nb", "offset_col": "Lepesek_Db"},
+    {"col": "Orr_Lenezes_Db", "label": "Orr-lenézések / futás (db)", "transform": "sqrt", "family": "nb"},
     {"col": "Atlagsebesseg_cm_mp", "label": "Átlagsebesség (cm/s)", "transform": "none"},
 ]
 
@@ -318,6 +322,20 @@ def ladder_comparison(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str
         lev = am.drop_duplicates("Egyed_ID").set_index("Egyed_ID")["f"]
         summ = chg.groupby(lev.reindex(chg.index)).median()
         res["valtozas_median"] = "; ".join(f"{k}: {v:+.2f}" for k, v in summ.items())
+    if metric.get("family") in GLMM_FAMILIES:
+        try:
+            g = glmm_interaction_test(d, metric, ftype == "numeric", n_boot=int(comp.get("bootstrap", 0) or 0))
+            if not g["converged"]:
+                raise RuntimeError("az illesztés nem konvergált")
+            res["p"] = g["p_boot"] if g.get("p_boot") is not None else g["p"]
+            boot = f", parametrikus bootstrap p ({g['n_boot']} minta)" if g.get("p_boot") is not None else ""
+            res["modszer"] = f"{g['modszer_resz']}, idő×{factor} (LRT, df={g['df']}{boot})"
+            for k in ("hatasmeret_tipus", "hatasmeret", "ci95_also", "ci95_felso", "hatasmeret_szoveg"):
+                res[k] = g[k]
+            res["p_lrt_chi2"] = g["p"]
+            return res
+        except Exception as exc:  # noqa: BLE001 - fall back to the linear model on the transformed counts, visibly
+            res["modell_megjegyzes"] = f"GLMM nem futott ({type(exc).__name__}: {str(exc)[:80]}), gyök-transzformált LMM"
     try:
         import warnings  # noqa: PLC0415
 
@@ -366,6 +384,232 @@ def _fit_mixed(smf: Any, formula: str, d: pd.DataFrame) -> Any:
         return model.fit(reml=False)
     except (np.linalg.LinAlgError, ValueError):
         return model.fit(reml=False, method="powell")
+
+
+# ----------------------------------------------------------------------------------------- count GLMM
+GLMM_FAMILIES = ("poisson", "nb", "binomial")
+_GH_NODES, _GH_WEIGHTS = np.polynomial.hermite.hermgauss(15)
+
+
+def _log_pmf(family: str, y: np.ndarray, eta: np.ndarray, alpha: float, trials: Optional[np.ndarray]) -> np.ndarray:
+    """log P(y | linear predictor eta); ``eta`` may have a trailing quadrature axis."""
+    from scipy.special import gammaln  # noqa: PLC0415
+
+    if family == "binomial":
+        n = trials if eta.ndim == 1 else trials[:, None]
+        yy = y if eta.ndim == 1 else y[:, None]
+        return gammaln(n + 1) - gammaln(yy + 1) - gammaln(n - yy + 1) - yy * np.logaddexp(0.0, -eta) - (n - yy) * np.logaddexp(0.0, eta)
+    yy = y if eta.ndim == 1 else y[:, None]
+    eta = np.clip(eta, -30.0, 30.0)
+    if family == "poisson":
+        return yy * eta - np.exp(eta) - gammaln(yy + 1)
+    r = 1.0 / alpha  # negative binomial (NB2): var = mu + alpha * mu^2
+    log_mu = eta
+    log_r_mu = np.logaddexp(np.log(r), log_mu)
+    return gammaln(yy + r) - gammaln(r) - gammaln(yy + 1) + r * (np.log(r) - log_r_mu) + yy * (log_mu - log_r_mu)
+
+
+def _glmm_negll(theta: np.ndarray, family: str, y: np.ndarray, X: np.ndarray, starts: np.ndarray, offset: np.ndarray,
+                trials: Optional[np.ndarray]) -> float:
+    p = X.shape[1]
+    beta, sigma = theta[:p], float(np.exp(theta[p]))
+    alpha = float(np.exp(theta[p + 1])) if family == "nb" else 0.0
+    eta = (X @ beta + offset)[:, None] + sigma * np.sqrt(2.0) * _GH_NODES[None, :]
+    lp = _log_pmf(family, y, eta, alpha, trials)
+    per_group = np.add.reduceat(lp, starts, axis=0)  # rows are sorted by animal
+    m = per_group + np.log(_GH_WEIGHTS / np.sqrt(np.pi))[None, :]
+    mx = m.max(axis=1)
+    ll = float(np.sum(mx + np.log(np.exp(m - mx[:, None]).sum(axis=1))))
+    return -ll if np.isfinite(ll) else 1e12
+
+
+def fit_glmm(y: np.ndarray, X: np.ndarray, groups: np.ndarray, family: str = "nb", offset: Optional[np.ndarray] = None,
+             trials: Optional[np.ndarray] = None, start: Optional[np.ndarray] = None) -> dict[str, Any]:
+    """Random-intercept GLMM by maximum likelihood (adaptive-free Gauss-Hermite, 15 nodes).
+
+    ``family``: ``poisson``, ``nb`` (negative binomial with log link) or ``binomial`` (logit link, ``trials`` needed).
+    ``offset`` is added to the linear predictor (log exposure). Returns the fixed effects with their covariance,
+    the animal SD (``sigma``), the NB dispersion (``alpha``), the log-likelihood and whether the optimiser converged.
+    """
+    from scipy.optimize import minimize  # noqa: PLC0415
+
+    if family not in GLMM_FAMILIES:
+        raise ValueError(f"unknown family {family!r}")
+    y = np.asarray(y, float)
+    X = np.asarray(X, float)
+    n, p = X.shape
+    order = np.argsort(np.asarray(groups).astype(str), kind="stable")
+    y, X = y[order], X[order]
+    off = np.zeros(n) if offset is None else np.asarray(offset, float)[order]
+    tr = None if trials is None else np.asarray(trials, float)[order]
+    g = np.asarray(groups).astype(str)[order]
+    starts = np.flatnonzero(np.r_[True, g[1:] != g[:-1]])
+    if start is None:
+        if family == "binomial":
+            z = np.log((y + 0.5) / (tr - y + 0.5))
+        else:
+            z = np.log(y + 0.5) - off
+        b0 = np.linalg.lstsq(X, z, rcond=None)[0]
+        start = np.r_[b0, np.log(0.5), np.log(0.3) if family == "nb" else []]
+    args = (family, y, X, starts, off, tr)
+    npar = p + 1 + (1 if family == "nb" else 0)
+    bounds = [(None, None)] * p + [(-7.0, 2.5)] + ([(-7.0, 4.0)] if family == "nb" else [])
+    best = None
+    for st in (start, np.r_[start[:p], -3.0, np.log(1.0) if family == "nb" else []][:npar]):
+        res = minimize(_glmm_negll, st, args=args, method="L-BFGS-B", bounds=bounds)
+        if best is None or res.fun < best.fun:
+            best = res
+    theta = best.x
+    hess = _num_hessian(lambda t: _glmm_negll(t, *args), theta)
+    try:
+        cov_all = np.linalg.inv(hess)
+        if not np.all(np.isfinite(cov_all)) or np.any(np.diag(cov_all)[:p] < 0):
+            raise np.linalg.LinAlgError
+    except np.linalg.LinAlgError:
+        cov_all = np.linalg.pinv(hess)
+    return {"beta": theta[:p], "cov": cov_all[:p, :p], "sigma": float(np.exp(theta[p])),
+            "alpha": float(np.exp(theta[p + 1])) if family == "nb" else float("nan"),
+            "llf": float(-best.fun), "converged": bool(best.success), "n_par": npar, "family": family}
+
+
+def _num_hessian(f: Any, x: np.ndarray, h: float = 1e-3) -> np.ndarray:
+    k = len(x)
+    H = np.zeros((k, k))
+    f0 = f(x)
+    for i in range(k):
+        ei = np.zeros(k)
+        ei[i] = h
+        H[i, i] = (f(x + ei) - 2 * f0 + f(x - ei)) / h**2
+        for j in range(i + 1, k):
+            ej = np.zeros(k)
+            ej[j] = h
+            H[i, j] = H[j, i] = (f(x + ei + ej) - f(x + ei - ej) - f(x - ei + ej) + f(x - ei - ej)) / (4 * h * h)
+    return H
+
+
+def simulate_glmm(fit: dict[str, Any], X: np.ndarray, groups: np.ndarray, offset: Optional[np.ndarray],
+                  trials: Optional[np.ndarray], rng: np.random.Generator) -> np.ndarray:
+    """Draw a response vector from a fitted GLMM (new animal effects each time): parametric bootstrap."""
+    X = np.asarray(X, float)
+    g = np.asarray(groups).astype(str)
+    uniq, inv = np.unique(g, return_inverse=True)
+    eta = X @ fit["beta"] + (0.0 if offset is None else np.asarray(offset, float)) + rng.normal(0, fit["sigma"], len(uniq))[inv]
+    if fit["family"] == "binomial":
+        return rng.binomial(np.asarray(trials, int), 1.0 / (1.0 + np.exp(-eta))).astype(float)
+    mu = np.exp(np.clip(eta, -30, 30))
+    if fit["family"] == "poisson":
+        return rng.poisson(mu).astype(float)
+    r = 1.0 / fit["alpha"]
+    return rng.poisson(rng.gamma(r, mu / r)).astype(float)
+
+
+def _glmm_design(d: pd.DataFrame, numeric_factor: bool, interaction: bool) -> tuple[np.ndarray, list[str]]:
+    """Intercept + time dummies + factor (dummies or numeric) [+ time x factor]. Reference: first time / first sorted level."""
+    n = len(d)
+    cols, names = [np.ones(n)], ["const"]
+    t_levels = sorted(d["ti"].unique())
+    tdum = {t: (d["ti"].to_numpy() == t).astype(float) for t in t_levels[1:]}
+    for t, v in tdum.items():
+        cols.append(v)
+        names.append(f"t{t}")
+    if numeric_factor:
+        fdum = {"f": d["f"].to_numpy(float)}
+    else:
+        fl = sorted(d["f"].unique())
+        fdum = {f"f[{lv}]": (d["f"].to_numpy() == lv).astype(float) for lv in fl[1:]}
+    for k, v in fdum.items():
+        cols.append(v)
+        names.append(k)
+    if interaction:
+        for tk, tv in tdum.items():
+            for fk, fv in fdum.items():
+                cols.append(tv * fv)
+                names.append(f"t{tk}:{fk}")
+    return np.column_stack(cols), names
+
+
+def _contrast_text(names: list[str], beta: np.ndarray, cov: np.ndarray, last_t: Any, numeric_factor: bool,
+                   what: str) -> tuple[str, Optional[float], Optional[float], Optional[float]]:
+    """Ratio effects (exp of the time x factor terms at the last time point) with Wald 95% CI."""
+    items = []
+    for i, nm in enumerate(names):
+        if nm.startswith(f"t{last_t}:"):
+            se = float(np.sqrt(max(cov[i, i], 0.0)))
+            lab = nm.split(":", 1)[1]
+            items.append((lab, float(beta[i]), se))
+    if not items:
+        return "", None, None, None
+    z = 1.959964
+    txt = "; ".join(f"{lab if lab != 'f' else 'dózisegység'}: ×{np.exp(b):.2f} [{np.exp(b - z * se):.2f}–{np.exp(b + z * se):.2f}]" for lab, b, se in items)
+    if len(items) == 1:
+        _, b, se = items[0]
+        return f"{what}: {txt}", float(np.exp(b)), float(np.exp(b - z * se)), float(np.exp(b + z * se))
+    return f"{what}: {txt}", None, None, None
+
+
+def glmm_interaction_test(d: pd.DataFrame, metric: dict[str, Any], numeric_factor: bool, n_boot: int = 0,
+                          seed: int = 2026) -> dict[str, Any]:
+    """Time x factor interaction of a count metric: GLMM (random animal intercept), LRT, optional bootstrap p.
+
+    ``d`` needs ``Egyed_ID``, ``ti`` (time index), ``f`` (factor) and the raw count in ``metric['col']``.
+    A step count (``offset_col``) turns the count into a rate per step; without it the count per run is modelled.
+    """
+    fam = metric.get("family", "nb")
+    y = pd.to_numeric(d[metric["col"]], errors="coerce")
+    off_col = metric.get("offset_col")
+    use_offset = bool(off_col and off_col in d.columns and pd.to_numeric(d[off_col], errors="coerce").gt(0).all())
+    trials = None
+    offset = None
+    if fam == "binomial":
+        trials = pd.to_numeric(d[metric["trials_col"]], errors="coerce").to_numpy(float)
+        ok = trials > 0
+    else:
+        if use_offset:
+            steps = pd.to_numeric(d[off_col], errors="coerce").to_numpy(float)
+            offset = np.log(steps)
+        ok = np.ones(len(d), bool)
+    ok &= y.notna().to_numpy() & (y.to_numpy() >= 0)
+    d = d[ok]
+    y = y[ok].round().to_numpy(float)
+    if trials is not None:
+        trials = trials[ok]
+    if offset is not None:
+        offset = offset[ok]
+    Xf, names = _glmm_design(d, numeric_factor, True)
+    Xr, _ = _glmm_design(d, numeric_factor, False)
+    g = d["Egyed_ID"].to_numpy()
+    full = fit_glmm(y, Xf, g, fam, offset, trials)
+    red = fit_glmm(y, Xr, g, fam, offset, trials)
+    dfd = Xf.shape[1] - Xr.shape[1]
+    lr = max(2.0 * (full["llf"] - red["llf"]), 0.0)
+    out: dict[str, Any] = {"lr": lr, "df": dfd, "p": float(stats.chi2.sf(lr, dfd)), "fit": full, "converged": full["converged"] and red["converged"],
+                           "offset": use_offset, "family": fam}
+    method = {"nb": "negatív binomiális", "poisson": "Poisson", "binomial": "logit-binomiális"}[fam]
+    out["modszer_resz"] = f"{method} GLMM" + (", offset: log(lépésszám)" if use_offset else ("" if fam == "binomial" else ", lépésszám nélkül (db/futás)"))
+    if n_boot and n_boot > 0:
+        rng = np.random.default_rng(seed)
+        ge, done = 0, 0
+        for _ in range(int(n_boot)):
+            ys = simulate_glmm(red, Xr, g, offset, trials, rng)
+            try:
+                f1 = fit_glmm(ys, Xf, g, fam, offset, trials)
+                f0 = fit_glmm(ys, Xr, g, fam, offset, trials)
+            except Exception:  # noqa: BLE001 - a failed bootstrap replicate is skipped
+                continue
+            done += 1
+            if 2.0 * (f1["llf"] - f0["llf"]) >= lr - 1e-9:
+                ge += 1
+        if done >= max(20, int(0.8 * n_boot)):
+            out["p_boot"] = (ge + 1.0) / (done + 1.0)
+            out["n_boot"] = done
+    last_t = sorted(d["ti"].unique())[-1]
+    what = "arányok hányadosa (utolsó vs első időpont)" if use_offset or fam == "binomial" else "gyakoriság-hányados (utolsó vs első időpont)"
+    if fam == "binomial":
+        what = "esélyhányados-hányados (utolsó vs első időpont)"
+    txt, est, lo, hi = _contrast_text(names, full["beta"], full["cov"], last_t, numeric_factor, what)
+    out.update({"hatasmeret_szoveg": txt, "hatasmeret": est, "ci95_also": lo, "ci95_felso": hi,
+                "hatasmeret_tipus": "arány-hányados" if est is not None else ""})
+    return out
 
 
 def kaplan_meier(t: np.ndarray, e: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -701,23 +945,23 @@ def _table_pages(df: pd.DataFrame, title: str, per_page: int = 34):
     import matplotlib.pyplot as plt  # noqa: PLC0415
 
     figs = []
-    cols = ["teszt", "osszehasonlitas", "mutato", "n_allat", "valtozas_median", "p", "q", "modszer"]
+    cols = ["teszt", "osszehasonlitas", "mutato", "n_allat", "valtozas_median", "hatasmeret_szoveg", "p", "q", "modszer"]
     show = df.reindex(columns=cols).copy()
     if "idopontok" in df.columns:
         show["modszer"] = [f"{m} [{t}]" if isinstance(t, str) and t else m for m, t in zip(show["modszer"], df["idopontok"], strict=False)]
     show["p"] = show["p"].map(lambda v: "" if pd.isna(v) else f"{v:.3f}")
     show["q"] = show["q"].map(lambda v: "" if pd.isna(v) else f"{v:.3f}")
     show = show.fillna("")
-    heads = ["Teszt", "Összehasonlítás", "Mutató", "n", "Változás / medián", "p", "q (FDR)", "Módszer"]
+    heads = ["Teszt", "Összehasonlítás", "Mutató", "n", "Változás / medián", "Hatásméret [95% CI]", "p", "q (FDR)", "Módszer"]
     for start in range(0, max(1, len(show)), per_page):
         part = show.iloc[start:start + per_page]
         fig = plt.figure(figsize=(11.69, 8.27))
         fig.text(0.03, 0.96, title + (f" ({start // per_page + 1}.)" if len(show) > per_page else ""), fontsize=13, weight="bold", va="top")
         ax = fig.add_axes([0.02, 0.04, 0.96, 0.88])
         ax.axis("off")
-        cells = [[str(v)[:60] for v in r] for r in part.values.tolist()] or [[""] * len(heads)]
+        cells = [[str(v)[:70] for v in r] for r in part.values.tolist()] or [[""] * len(heads)]
         tb = ax.table(cellText=cells, colLabels=heads, loc="upper left", cellLoc="left",
-                      colWidths=[0.05, 0.17, 0.17, 0.03, 0.27, 0.05, 0.06, 0.20])
+                      colWidths=[0.05, 0.12, 0.12, 0.03, 0.16, 0.22, 0.05, 0.05, 0.16])
         tb.auto_set_font_size(False)
         tb.set_fontsize(6.6)
         tb.scale(1, 1.25)
@@ -837,8 +1081,10 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
         lines.append(f"  • {r['osszehasonlitas']} — {r['mutato']}: p={r['p']:.3f}, q={r['q']:.3f}")
     lines += ["", "## Módszer",
               "Létra: minden futás egy sor; kevert modell: mutató ~ idő × csoport + (1 | állat). A kérdés: másképp változott-e",
-              "a csoport az idő során (idő×csoport kölcsönhatás, likelihood-arány teszt). Időket log-, darabszámokat gyök-",
-              "transzformálva. Ha a modell nem illeszthető: állatátlagok változása, Kruskal–Wallis / Spearman.",
+              "a csoport az idő során (idő×csoport kölcsönhatás, likelihood-arány teszt). Időket log-transzformálva (lineáris",
+              "kevert modell). A hibaszámok negatív binomiális GLMM-mel (log kapcsolat, állat véletlen intercept); ha a",
+              "lépésszám ismert, log(lépésszám) az offset, így a modell a hibaarányt vizsgálja. Hatásméret: arányok hányadosa",
+              "95%-os CI-vel. Ha a modell nem illeszthető: állatátlagok változása, Kruskal–Wallis / Spearman.",
               "Hotpad: a 20 s-os pontszám lecenzúrázott adat (20 s elérve, vagy a videó a levétel előtt véget ért), ezért",
               "Kaplan–Meier görbe és log-rank próba (dózisnál trendpróba), nem az értékek átlaga.",
               "Egy időponton belüli hotpad-különbség a kiinduló (0. napi) méréskor még nem kezeléshatás, hanem",
