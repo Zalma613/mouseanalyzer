@@ -2,6 +2,10 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.23
+- Statistics, hot plate: every per-time group comparison now also reports the hazard ratio with a 95% CI (Cox model; above 1 = the reaction comes sooner) next to the log-rank p
+- With two or more exposure times a stratified Cox model tests the time x group interaction: each exposure time has its own baseline hazard (so learning or tolerance shared by all groups is not read as a treatment effect) and the standard errors are cluster-robust per animal, which takes the place of a frailty term. The group effect at the last exposure is reported as a hazard ratio. A comparison that mixes score caps is still refused
+
 ## v1.6.22
 - Statistics: besides the time x group interaction every ladder measure gets an ANCOVA (post-measurement ~ baseline + group, on animal means) for each time point after the baseline, usually the stronger test when a baseline exists. Rows are marked `ANCOVA` in the measure and in `q_csalad` and form their own FDR family; the effect is the adjusted difference (ratio for log-scale and count measures) with a 95% CI. `"ancova": false` in a comparison switches it off, `baseline` names another baseline time
 

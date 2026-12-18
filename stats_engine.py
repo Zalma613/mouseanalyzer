@@ -923,6 +923,118 @@ def hotpad_comparison(hp: pd.DataFrame, comp: dict[str, Any], time: str) -> dict
         chi, p, df = logrank(d["Ido_s"].values, d["Esemeny"].values, d[factor].astype(str).values)
         res["modszer"] = f"log-rank (df={df})"
     res["p"] = p
+    eff = cox_hazard_ratios(d, factor, ftype == "numeric")
+    if eff:
+        res.update(eff)
+    return res
+
+
+# --------------------------------------------------------------------------------------------- Cox
+def _cox_design(d: pd.DataFrame, factor: str, numeric: bool) -> tuple[pd.DataFrame, list[str]]:
+    """Factor columns for the Cox model: one dummy per non-reference level, or the numeric value (per dose unit)."""
+    if numeric:
+        return pd.DataFrame({"f": pd.to_numeric(d[factor], errors="coerce").to_numpy(float)}, index=d.index), ["dózisegység"]
+    lv = sorted(d[factor].astype(str).unique())
+    cols = {f"f[{v}]": (d[factor].astype(str) == v).astype(float).to_numpy() for v in lv[1:]}
+    return pd.DataFrame(cols, index=d.index), [f"{v} vs {lv[0]}" for v in lv[1:]]
+
+
+def cox_hazard_ratios(d: pd.DataFrame, factor: str, numeric: bool = False) -> Optional[dict[str, Any]]:
+    """Hazard ratio of each group (vs the first level) or per dose unit, with a Wald 95% CI.
+
+    ``d``: ``Ido_s`` (time on the plate), ``Esemeny`` (1 = reaction, 0 = censored). HR > 1: the reaction comes sooner.
+    Returns None when the model cannot be fitted (too few events, perfect separation, no statsmodels).
+    """
+    try:
+        import warnings  # noqa: PLC0415
+
+        from statsmodels.duration.hazard_regression import PHReg  # noqa: PLC0415
+
+        X, labels = _cox_design(d, factor, numeric)
+        if X.shape[1] == 0 or int(d["Esemeny"].sum()) < 3:
+            return None
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fit = PHReg(d["Ido_s"].to_numpy(float), X.to_numpy(float), status=d["Esemeny"].to_numpy(int), ties="efron").fit()
+        b, se = np.asarray(fit.params, float), np.asarray(fit.bse, float)
+        if not np.all(np.isfinite(b)) or not np.all(np.isfinite(se)) or np.any(se > 20):
+            return None
+    except Exception:  # noqa: BLE001 - the log-rank p stands without the effect size
+        return None
+    z = 1.959964
+    items = [(lab, float(np.exp(bi)), float(np.exp(bi - z * si)), float(np.exp(bi + z * si))) for lab, bi, si in zip(labels, b, se, strict=True)]
+    out: dict[str, Any] = {"hatasmeret_szoveg": "hazárdhányados: " + "; ".join(f"{lab}: {hr:.2f} [{lo:.2f}–{hi:.2f}]" for lab, hr, lo, hi in items)}
+    if len(items) == 1:
+        _, hr, lo, hi = items[0]
+        out.update({"hatasmeret_tipus": "hazárdhányados", "hatasmeret": hr, "ci95_also": lo, "ci95_felso": hi})
+    return out
+
+
+def hotpad_time_interaction(hp: pd.DataFrame, comp: dict[str, Any], times: list[str]) -> Optional[dict[str, Any]]:
+    """Time x factor interaction for repeated hot plate exposures: stratified Cox model, cluster-robust SE per animal.
+
+    Every exposure time has its own baseline hazard (strata), so learning / tolerance that shifts all groups alike is
+    not a treatment effect; the group effect and its change over exposures are estimated and the interaction block is
+    tested with a robust Wald chi-square. Returns None with fewer than two exposure times that have every group.
+    """
+    factor, ftype = comp["factor"], comp.get("type", "categorical")
+    d = _subset(hp[hp["Ido"].isin(times)], comp.get("where", {})).dropna(subset=[factor, "Ido_s", "Esemeny"])
+    n_lv = d[factor].nunique()
+    present = [t for t in times if d.loc[d["Ido"] == t, factor].nunique() == n_lv and (d["Ido"] == t).sum() >= 4]
+    d = d[d["Ido"].isin(present)]
+    res: dict[str, Any] = {"teszt": "hotpad", "osszehasonlitas": comp["name"], "mutato": f"Lapon töltött idő — idő×{factor}",
+                           "n_allat": int(d["Egyed_ID"].nunique()), "n_futas": int(len(d)), "modszer": "kevés adat", "p": np.nan, "elemzes": "Cox"}
+    if len(present) < 2 or n_lv < 2 or d["Egyed_ID"].nunique() < 4:
+        return None
+    caps = sorted({round(float(c), 3) for c in d["Plafon_s"]}) if "Plafon_s" in d else [HOTPAD_CAP_S]
+    if len(caps) > 1:
+        res["modszer"] = res["hiba"] = "hiba: eltérő pontozási plafonok az összehasonlításban (" + ", ".join(format(c, "g") + " s" for c in caps) + ")"
+        return res
+    try:
+        import warnings  # noqa: PLC0415
+
+        from statsmodels.duration.hazard_regression import PHReg  # noqa: PLC0415
+
+        F, _labels = _cox_design(d, factor, ftype == "numeric")
+        main = [F[c].to_numpy(float) for c in F.columns]
+        cols = list(main)
+        inter_idx = []
+        for t in present[1:]:
+            tv = (d["Ido"] == t).to_numpy(float)
+            for c in main:
+                cols.append(c * tv)
+                inter_idx.append(len(cols) - 1)
+        X = np.column_stack(cols)
+        strata = d["Ido"].map({t: i for i, t in enumerate(present)}).to_numpy()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model = PHReg(d["Ido_s"].to_numpy(float), X, status=d["Esemeny"].to_numpy(int), strata=strata, ties="efron")
+            fit = model.fit(groups=d["Egyed_ID"].astype(str).to_numpy())
+        b = np.asarray(fit.params, float)
+        cov = np.asarray(fit.cov_params(), float)
+        if not (np.all(np.isfinite(b)) and np.all(np.isfinite(cov))) or np.any(np.sqrt(np.diag(cov)) > 20):
+            raise ValueError("a modell nem stabil (kevés esemény vagy teljes szeparáció)")
+        bi, ci = b[inter_idx], cov[np.ix_(inter_idx, inter_idx)]
+        chi = float(bi @ np.linalg.solve(ci, bi))
+        res["p"] = float(stats.chi2.sf(max(chi, 0.0), len(inter_idx)))
+        res["modszer"] = f"Cox-modell időpontonként saját alapkockázattal, idő×{factor} (klaszter-robusztus Wald, df={len(inter_idx)}, klaszter: állat)"
+        res["idopontok"] = " → ".join(present)
+        # group effect at the last exposure = main + interaction with the last time
+        z = 1.959964
+        k = F.shape[1]
+        items = []
+        for j in range(k):
+            idx = [j, k * (len(present) - 1) + j]
+            lin = b[idx].sum()
+            se_l = float(np.sqrt(max(cov[np.ix_(idx, idx)].sum(), 0.0)))
+            items.append((_labels[j], float(np.exp(lin)), float(np.exp(lin - z * se_l)), float(np.exp(lin + z * se_l))))
+        res["hatasmeret_szoveg"] = f"hazárdhányados az utolsó időponton ({present[-1]}): " + "; ".join(f"{lab}: {hr:.2f} [{lo:.2f}–{hi:.2f}]" for lab, hr, lo, hi in items)
+        if len(items) == 1:
+            _, hr, lo, hi = items[0]
+            res.update({"hatasmeret_tipus": "hazárdhányados", "hatasmeret": hr, "ci95_also": lo, "ci95_felso": hi})
+    except Exception as exc:  # noqa: BLE001 - reported, never silent
+        res["modszer"] = f"Cox-modell nem futott ({type(exc).__name__}: {str(exc)[:80]})"
+        res["hiba"] = res["modszer"]
     return res
 
 
@@ -1243,6 +1355,9 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
             for tm in cfg.times:
                 if tm in set(hp["Ido"]):
                     results.append(hotpad_comparison(hp, comp, tm))
+            inter = hotpad_time_interaction(hp, comp, cfg.times)
+            if inter is not None:
+                results.append(inter)
     res = pd.DataFrame(results)
     if not res.empty:
         # Tests that fell back to a simpler method answer a different question: their own FDR family
@@ -1325,7 +1440,8 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
               "95%-os CI-vel. Mellette ANCOVA (utó ~ alap + csoport, állatátlagokon) minden alap utáni időpontra: külön FDR-család,",
               "korrigált különbség / arány 95%-os CI-vel. Ha a modell nem illeszthető: állatátlagok változása, Kruskal–Wallis / Spearman.",
               "Hotpad: a 20 s-os pontszám lecenzúrázott adat (20 s elérve, vagy a videó a levétel előtt véget ért), ezért",
-              "Kaplan–Meier görbe és log-rank próba (dózisnál trendpróba), nem az értékek átlaga.",
+              "Kaplan–Meier görbe és log-rank próba (dózisnál trendpróba), nem az értékek átlaga; hatásméret: hazárdhányados 95%-os CI-vel",
+              "(Cox). Ismételt expozíciónál idő×csoport Cox-modell időpontonként saját alapkockázattal, állatonkénti klaszter-robusztus SE-vel.",
               "Egy időponton belüli hotpad-különbség a kiinduló (0. napi) méréskor még nem kezeléshatás, hanem",
               "a csoportok közti kiinduló eltérés.",
               "Minden p-érték együtt korrigálva (Benjamini–Hochberg FDR → q).",

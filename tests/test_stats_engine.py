@@ -295,6 +295,57 @@ def stats_t_sf(x: float, df: int) -> float:
     return float(sps.t.sf(x, df))
 
 
+def _hotpad_data(rng: np.random.Generator, hr_by_time: dict[str, float], n_per: int = 14, cap: float = 20.0) -> pd.DataFrame:
+    """Exponential latencies (baseline rate 0.1/s), group B has the given hazard ratio per exposure; animals repeat across times."""
+    rows = []
+    for i in range(2 * n_per):
+        grp = "A" if i < n_per else "B"
+        frailty = rng.gamma(4.0, 0.25)  # animal-level propensity shared by its exposures
+        for tm, hr in hr_by_time.items():
+            x = rng.exponential(1.0 / (0.1 * frailty * (hr if grp == "B" else 1.0)))
+            rows.append({"Egyed_ID": f"a{i}", "Ido": tm, "Csoport": grp, "Ido_s": min(x, cap), "Plafon_s": cap, "Esemeny": int(x < cap)})
+    return pd.DataFrame(rows)
+
+
+@unittest.skipUnless(importlib.util.find_spec("statsmodels") is not None, "statsmodels needed for the Cox model")
+class TestCox(unittest.TestCase):
+    def test_hazard_ratio_with_ci(self) -> None:
+        d = _hotpad_data(np.random.default_rng(1), {"t0": 3.0}, n_per=40)
+        r = se.cox_hazard_ratios(d, "Csoport")
+        self.assertIsNotNone(r)
+        self.assertAlmostEqual(np.log(r["hatasmeret"]), np.log(3.0), delta=0.5)
+        self.assertLess(r["ci95_also"], r["hatasmeret"])
+        self.assertLess(r["hatasmeret"], r["ci95_felso"])
+        self.assertGreater(r["ci95_also"], 1.0)
+        self.assertEqual(r["hatasmeret_tipus"], "hazárdhányados")
+
+    def test_per_time_comparison_carries_the_hazard_ratio(self) -> None:
+        d = _hotpad_data(np.random.default_rng(1), {"t0": 3.0}, n_per=40)
+        r = se.hotpad_comparison(d, {"name": "A vs B", "factor": "Csoport"}, "t0")
+        self.assertLess(r["p"], 0.05)
+        self.assertIn("hazárdhányados", r["hatasmeret_szoveg"])
+
+    def test_interaction_detects_a_change_over_exposures(self) -> None:
+        d = _hotpad_data(np.random.default_rng(5), {"t0": 1.0, "t1": 4.0}, n_per=30)
+        r = se.hotpad_time_interaction(d, {"name": "A vs B", "factor": "Csoport"}, ["t0", "t1"])
+        self.assertLess(r["p"], 0.05)
+        self.assertIn("klaszter-robusztus", r["modszer"])
+        self.assertGreater(r["hatasmeret"], 1.5)
+
+    def test_interaction_null(self) -> None:
+        d = _hotpad_data(np.random.default_rng(8), {"t0": 1.0, "t1": 1.0}, n_per=30)
+        r = se.hotpad_time_interaction(d, {"name": "A vs B", "factor": "Csoport"}, ["t0", "t1"])
+        self.assertGreater(r["p"], 0.05)
+
+    def test_one_time_only_gives_no_interaction_and_mixed_caps_are_refused(self) -> None:
+        d = _hotpad_data(np.random.default_rng(5), {"t0": 1.0}, n_per=10)
+        self.assertIsNone(se.hotpad_time_interaction(d, {"name": "x", "factor": "Csoport"}, ["t0"]))
+        d2 = _hotpad_data(np.random.default_rng(5), {"t0": 1.0, "t1": 2.0}, n_per=10)
+        d2.loc[d2["Ido"] == "t1", "Plafon_s"] = 30.0
+        r = se.hotpad_time_interaction(d2, {"name": "x", "factor": "Csoport"}, ["t0", "t1"])
+        self.assertIn("eltérő pontozási plafonok", r["modszer"])
+
+
 @unittest.skipUnless(HAS_MPL, "matplotlib needed for the report")
 class TestRound(unittest.TestCase):
     def setUp(self) -> None:
