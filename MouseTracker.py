@@ -2995,6 +2995,16 @@ class ElasticLadderTracker:
 # ==============================================================================
 # DEEPLABCUT / YOLO / BIOMECHANICAL POSE CLASSIFIER
 # ==============================================================================
+# Depth thresholds are physical (mm), not pixels: a dip counts as a deep fall from 20 mm, etc. The older pixel values
+# were tuned at about 10 px/cm (1 px per mm), so on a video with that scale nothing changes; on any other scale the
+# depth in pixels is first converted with the video's own px/cm.
+def dip_depth_mm(depth_px, px_per_cm):
+    try:
+        return float(depth_px) * 10.0 / max(0.01, float(px_per_cm))
+    except (TypeError, ValueError):
+        return float(depth_px)
+
+
 class DLCAddonManager:
     def __init__(self, log_callback):
         self.log = log_callback
@@ -3217,7 +3227,8 @@ class DLCAddonManager:
                     anat_obj = d.get("anatomy")
                     ox, oy = d.get("roi_offset", (0, 0))
                     part_label, part_code = self.classify_dip_with_anatomy(
-                        dx - ox, dy - oy, anat_obj, rel_pos_norm, aspect_ratio, dip_depth, skin_score, head_pitch_down, move_dir
+                        dx - ox, dy - oy, anat_obj, rel_pos_norm, aspect_ratio, dip_depth, skin_score, head_pitch_down, move_dir,
+                        px_per_cm=float(d.get("px_per_cm", 10.0))
                     )
                     d["dlc_part"] = part_label
                     d["dlc_code"] = part_code
@@ -3249,13 +3260,15 @@ class DLCAddonManager:
 
     @staticmethod
     def classify_dip_with_anatomy(
-        dip_x, dip_y, anatomy, rel_pos_norm, aspect_ratio, dip_depth, skin_score=0.0, head_pitch_down=False, move_dir=1.0
+        dip_x, dip_y, anatomy, rel_pos_norm, aspect_ratio, dip_depth, skin_score=0.0, head_pitch_down=False, move_dir=1.0,
+        px_per_cm=10.0
     ):
         """
         High-precision anatomical dip classifier using 2D Euclidean proximity to actual keypoints.
         Combines deep keypoint locations (nose_pt, fore_paw_pt, hind_paw_pt, tail_base)
         with head tilt and pink paw skin chromaticity to prevent bodypart misclassification.
         """
+        dip_depth = dip_depth_mm(dip_depth, px_per_cm)  # thresholds below are in mm
         if anatomy is not None:
             nose_pt = anatomy.get("nose_pt")
             fore_paw_pt = anatomy.get("fore_paw_pt")
@@ -3309,11 +3322,11 @@ class DLCAddonManager:
 
         # Fallback to feature-based classifier
         return DLCAddonManager.classify_dip_features(
-            rel_pos_norm, aspect_ratio, dip_depth, skin_score, head_pitch_down
+            rel_pos_norm, aspect_ratio, dip_depth, skin_score, head_pitch_down, px_per_cm=10.0  # dip_depth is mm already
         )
 
     @staticmethod
-    def classify_dip_features(rel_pos_norm, aspect_ratio, dip_depth, skin_score=0.0, head_pitch_down=False):
+    def classify_dip_features(rel_pos_norm, aspect_ratio, dip_depth, skin_score=0.0, head_pitch_down=False, px_per_cm=10.0):
         """
         Robust anatomical classification:
         - 0.00 .. 0.15: Tail / Rump (FAROK)
@@ -3321,6 +3334,7 @@ class DLCAddonManager:
         - 0.50 .. 0.85: Forelimb Foot Fault (MELLSŐ LÁB)
         - 0.85 .. 1.00: Snout / Nose Exploration (ORR)
         """
+        dip_depth = dip_depth_mm(dip_depth, px_per_cm)  # thresholds below are in mm
         # 1. Extreme anterior: Snout / Nose Exploration
         if rel_pos_norm >= 0.85:
             return "ORR (Exploráció)", "NOSE"
@@ -5332,6 +5346,7 @@ class PerVideoIDTrackerApp:
             "hind_knee_pt": hind_knee_pt,
             "hind_paw_pt": hind_paw_pt,
             "fore_elbow_pt": fore_elbow_pt,
+            "estimated_joints": ("hind_knee_pt", "fore_elbow_pt"),  # interpolated between hip/shoulder and paw, not detected
             "fore_paw_pt": fore_paw_pt,
             "spine_chain": spine_chain,
             "head_pitch_down": bool(head_pitch_down),
@@ -5360,9 +5375,9 @@ class PerVideoIDTrackerApp:
             p_hip, p_hpaw = sh(anat["hip_pt"]), sh(anat["hind_paw_pt"])
             if "hind_knee_pt" in anat:
                 p_hknee = sh(anat["hind_knee_pt"])
-                cv2.line(disp, p_hip, p_hknee, (0, 140, 255), 2, cv2.LINE_AA)
-                cv2.line(disp, p_hknee, p_hpaw, (0, 140, 255), 2, cv2.LINE_AA)
-                cv2.circle(disp, p_hknee, 3, (0, 165, 255), -1, cv2.LINE_AA)
+                cv2.line(disp, p_hip, p_hknee, (0, 140, 255), 1, cv2.LINE_AA)
+                cv2.line(disp, p_hknee, p_hpaw, (0, 140, 255), 1, cv2.LINE_AA)
+                cv2.circle(disp, p_hknee, 3, (0, 165, 255), 1, cv2.LINE_AA)  # hollow: estimated, not detected
             else:
                 cv2.line(disp, p_hip, p_hpaw, (0, 140, 255), 2, cv2.LINE_AA)
             cv2.circle(disp, p_hpaw, 4, (0, 100, 255), -1, cv2.LINE_AA)
@@ -5372,9 +5387,9 @@ class PerVideoIDTrackerApp:
             p_sh, p_fpaw = sh(anat["shoulder_pt"]), sh(anat["fore_paw_pt"])
             if "fore_elbow_pt" in anat:
                 p_felb = sh(anat["fore_elbow_pt"])
-                cv2.line(disp, p_sh, p_felb, (80, 255, 160), 2, cv2.LINE_AA)
-                cv2.line(disp, p_felb, p_fpaw, (80, 255, 160), 2, cv2.LINE_AA)
-                cv2.circle(disp, p_felb, 3, (80, 255, 160), -1, cv2.LINE_AA)
+                cv2.line(disp, p_sh, p_felb, (80, 255, 160), 1, cv2.LINE_AA)
+                cv2.line(disp, p_felb, p_fpaw, (80, 255, 160), 1, cv2.LINE_AA)
+                cv2.circle(disp, p_felb, 3, (80, 255, 160), 1, cv2.LINE_AA)  # hollow: estimated, not detected
             else:
                 cv2.line(disp, p_sh, p_fpaw, (80, 255, 160), 2, cv2.LINE_AA)
             cv2.circle(disp, p_fpaw, 4, (0, 230, 140), -1, cv2.LINE_AA)
@@ -6557,6 +6572,8 @@ class PerVideoIDTrackerApp:
                                     "sec": current_sec,
                                     "dip_aspect": dip_aspect,
                                     "dip_depth": dip_depth,
+                                    "dip_depth_mm": dip_depth_mm(dip_depth, cur_px_per_cm),
+                                    "px_per_cm": float(cur_px_per_cm),
                                     "body_left_x": body_left_glob,
                                     "body_width": body_width_px,
                                     "torso_left_x": torso_left_glob,
@@ -6960,7 +6977,7 @@ class PerVideoIDTrackerApp:
                 'Melynyulasok_Idopontjai_mp',
                 'Megallasok_Szama', 'Megallasok_OsszIdeje_mp', 'Megallasok_Intervallumai_Tol_Ig',
                 'Mikro_Megtorpanas_Db', 'Mikro_Megtorpanas_Ido_mp',
-                'Sebesseg_Ingadozas_CV', 'Mozgas_Darabossag_Jerk', 'Testtartas_Imbolygas_px', 'Bizonytalansagi_Index_Pct',
+                'Sebesseg_Ingadozas_CV', 'Mozgas_Darabossag_Jerk', 'Testtartas_Imbolygas_px', 'Mozgasi_Rendezetlenseg_Index',
                 'Skala_px_per_cm',
                 'Megtett_Ut_cm', 'Atlagsebesseg_cm_mp', 'Max_Sebesseg_cm_mp',
                 'Megtett_Ut_px', 'Atlagsebesseg_px_mp', 'Max_Sebesseg_px_mp',
@@ -6974,7 +6991,8 @@ class PerVideoIDTrackerApp:
                 try:
                     with open(master_csv, mode='r', encoding='utf-8-sig') as f_chk:
                         first_line = f_chk.readline().strip()
-                    if "Bizonytalansagi_Index_Pct" not in first_line:
+                    # renamed from Bizonytalansagi_Index_Pct: it is a movement-irregularity heuristic, not a statistical uncertainty
+                    if "Mozgasi_Rendezetlenseg_Index" not in first_line and "Bizonytalansagi_Index_Pct" not in first_line:
                         write_new_master = True
                 except (OSError, UnicodeDecodeError):
                     write_new_master = True
@@ -7039,12 +7057,12 @@ class PerVideoIDTrackerApp:
                     if fore_paw_faults + hind_paw_faults < paw_faults:
                         fore_paw_faults += (paw_faults - (fore_paw_faults + hind_paw_faults))
 
-                    minor_slips_cnt = sum(
-                        1 for d in valid_dips if d.get("dlc_code") == "PAW" and float(d.get("dip_depth", 0.0)) < 20.0
-                    )
-                    deep_falls_cnt = sum(
-                        1 for d in valid_dips if d.get("dlc_code") == "PAW" and float(d.get("dip_depth", 0.0)) >= 20.0
-                    )
+                    def _depth_mm(d, ppc=px_per_cm):
+                        return float(d["dip_depth_mm"]) if d.get("dip_depth_mm") is not None \
+                            else dip_depth_mm(d.get("dip_depth", 0.0), ppc)
+
+                    minor_slips_cnt = sum(1 for d in valid_dips if d.get("dlc_code") == "PAW" and _depth_mm(d) < 20.0)
+                    deep_falls_cnt = sum(1 for d in valid_dips if d.get("dlc_code") == "PAW" and _depth_mm(d) >= 20.0)
                     nose_peeks = sum(1 for d in valid_dips if d.get("dlc_code") == "NOSE")
                     hind_tails = sum(1 for d in valid_dips if d.get("dlc_code") == "HIND_TAIL")
 
@@ -7180,7 +7198,7 @@ class PerVideoIDTrackerApp:
                     )
                     info_line2 = (
                         f"Dips: {dip_count} (Paw:{paw_faults}[F:{fore_paw_faults}/H:{hind_paw_faults}], Nose:{nose_peeks}) | "
-                        f"Freezes: {freeze_count} | Hesit: {micro_hes_cnt} | Uncertainty: {uncertainty_pct:.1f}%"
+                        f"Freezes: {freeze_count} | Hesit: {micro_hes_cnt} | Irregularity index: {uncertainty_pct:.1f}"
                     )
 
                     cv2.rectangle(run_with_faded_ladder, (18, 16), (int(run_with_faded_ladder.shape[1] * 0.96), 72), (255, 255, 255), -1)
