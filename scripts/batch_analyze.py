@@ -91,6 +91,9 @@ def quality_filter(pending_results):
                 # 1. Elmosódás
                 roi = g[max(0, v_ry):min(sh, v_ry + v_rh), max(0, v_rx):min(sw, v_rx + v_rw)]
                 lap = float(cv2.Laplacian(roi, cv2.CV_64F).var()) if roi.size else 0.0
+                # grey-level limits are given for the reference exposure; a darker/brighter video scales them
+                gain = mt.exposure_gain(roi)
+                lap *= gain * gain
                 if lap < 12.0:
                     drop(f"elmosódott (lap={lap:.1f})")
                     excluded += 1
@@ -104,7 +107,7 @@ def quality_filter(pending_results):
                     drop("üres csúcs")
                     excluded += 1
                     continue
-                p20 = float(np.percentile(tip, 20))
+                p20 = float(np.percentile(tip, 20)) * gain
                 if p20 > 145.0 and skin < 11.5:
                     drop(f"világos háttér (p20={p20:.1f}, skin={skin:.1f})")
                     excluded += 1
@@ -118,7 +121,7 @@ def quality_filter(pending_results):
                         b1, b2 = ty1 + dy, ty2 + dy
                         if 0 <= b1 and b2 <= sh:
                             best = min(best, float(np.mean(np.abs(cur - first_gray[b1:b2, tx1:tx2].astype(np.float32)))))
-                    if best < 16.5 and skin < 12.0:
+                    if best * gain < 16.5 and skin < 12.0:
                         drop(f"statikus fokcsúcs (mad={best:.1f})")
                         excluded += 1
                         continue
@@ -130,7 +133,7 @@ def quality_filter(pending_results):
                     top = g[ys1:ys2, xs1:xs2]
                     if top.size:
                         td = float(np.mean(np.abs(top.astype(np.float32) - first_gray[ys1:ys2, xs1:xs2].astype(np.float32))))
-                        if td > 42.0:
+                        if td * gain > 42.0:
                             drop(f"kéz/kar a felső sávban (top_diff={td:.1f})")
                             excluded += 1
                             continue

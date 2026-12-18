@@ -2285,13 +2285,22 @@ def _merge_dips_in_run(
     dip_records: list[dict],
     dip_cooldown_sec: float = 0.50,
     dip_min_dist_px: int = 30,
+    px_per_cm: Optional[float] = None,
 ) -> list[dict]:
-    """Merges consecutive per-frame dip detections into peak events with cooldown & spatial gating."""
+    """Merges consecutive per-frame dip detections into peak events with cooldown & spatial gating.
+
+    The distance limits are physical sizes: they are given for 20 px/cm and follow ``px_per_cm`` (factor 0.25 - 4)."""
     if not dip_records:
         return []
     merged = []
+    try:
+        k_len = float(np.clip(float(px_per_cm) / 20.0, 0.25, 4.0)) if px_per_cm else 1.0
+    except (TypeError, ValueError):
+        k_len = 1.0
+    if k_len != k_len:
+        k_len = 1.0
     eff_cd = max(0.32, float(dip_cooldown_sec))
-    eff_md = max(18, int(dip_min_dist_px))
+    eff_md = max(int(round(18 * k_len)), int(round(int(dip_min_dist_px) * k_len)))
     last_sec_by_limb: dict[str, float] = {}
 
     for cand in dip_records:
@@ -2313,7 +2322,7 @@ def _merge_dips_in_run(
             dt_prev = cur_sec - float(prev["sec"])
             dt_active = cur_sec - last_sec_by_limb.get(limb, -999.0)
             dx_prev = abs(wx - float(prev.get("world_x", prev["x"])))
-            if (dt_active < eff_cd) or (dx_prev < max(50, int(eff_md * 1.5)) and dt_prev < max(2.5, eff_cd * 4.0)):
+            if (dt_active < eff_cd) or (dx_prev < max(int(round(50 * k_len)), int(eff_md * 1.5)) and dt_prev < max(2.5, eff_cd * 4.0)):
                 last_sec_by_limb[limb] = cur_sec
                 if peak_score > prev.get("_peak_score", -999.0):
                     merged[prev_idx] = cand
@@ -2850,7 +2859,8 @@ def segment_and_score_runs(
                 d_copy["summary_y"] = int(np.clip(round(mid_y + 60 + d_copy.get("dip_depth", 14.0)), 0, fh - 1))
                 raw_dips.append(d_copy)
 
-        merged_dips = _merge_dips_in_run(raw_dips, dip_cooldown_sec=dip_cooldown_sec, dip_min_dist_px=dip_min_dist_px)
+        merged_dips = _merge_dips_in_run(raw_dips, dip_cooldown_sec=dip_cooldown_sec, dip_min_dist_px=dip_min_dist_px,
+                                         px_per_cm=eff_s_px_per_cm)
 
         # Map freeze coordinates onto normalized summary canvas (convert s_px back to fraction via persp span)
         s_min = min(s_px_list)
@@ -3748,6 +3758,7 @@ def analyze_moving_camera_video(
             run_raw_dips.get(r["run_num"], []),
             dip_cooldown_sec=dip_cooldown_sec,
             dip_min_dist_px=dip_min_dist_px,
+            px_per_cm=px_per_cm,
         )
         if str(r.get("timing_source", "")).startswith("LADDER_"):
             # Faults only between the calibrated nose start / goal crossings
