@@ -2,6 +2,9 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.25
+- Statistics: effect-size texts name the comparison ("Kezelt vs Kontroll") instead of an internal column name, and an ANCOVA row is no longer written for a measure with no spread at all (for example a count that is always 0)
+
 ## v1.6.24
 - Statistics: a pre-chosen primary endpoint (`primary` in the round config: a ladder measure column or `hotpad`). Its time x group test is marked `elsodleges` in `statisztika.csv`, forms its own FDR family (`q_csalad = elsődleges`; the other measures are corrected among themselves and are exploratory) and opens the report in a section of its own. Without a choice the report says that nothing is confirmatory. The small-sample bootstrap p applies to the chosen primary measure
 
