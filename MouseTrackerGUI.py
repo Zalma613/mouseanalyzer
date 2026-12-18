@@ -1133,7 +1133,7 @@ class PerVideoIDTrackerGUI(PerVideoIDTrackerApp):
         tk.Label(lat_box, text=self.tr("lbl_hotpad_latency"), bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")).pack(anchor="w")
         ttk.Combobox(
             lat_box, textvariable=self.var_hotpad_latency_mode,
-            values=list(self._HOTPAD_LATENCY_LABELS), width=18, state="readonly",
+            values=list(self._HOTPAD_LATENCY_LABELS), width=22, state="readonly",
         ).pack(anchor="w", pady=(2, 0))
 
         dec_box = tk.Frame(num_panel, bg=P["bg_panel"])

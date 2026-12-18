@@ -3977,7 +3977,8 @@ class PerVideoIDTrackerApp:
     """
 
     # Display label -> hotpad_engine latency mode ("removal" | "reaction")
-    _HOTPAD_LATENCY_LABELS = ("Kivétel (asszisztens)", "Kivétel előtti reakció")
+    _HOTPAD_LATENCY_LABELS = ("Első nociceptív reakció", "Kivétel (asszisztens)", "Kivétel előtti reakció")
+    _HOTPAD_LATENCY_MODES = ("first_nociceptive", "removal", "reaction")
     def __init__(self, root=None):
         self.root = root
         self.lang = "hu"
@@ -4164,8 +4165,11 @@ class PerVideoIDTrackerApp:
         try:
             lbl = str(self.var_hotpad_latency_mode.get())
         except (AttributeError, TclError):
-            return "removal"
-        return "reaction" if lbl == self._HOTPAD_LATENCY_LABELS[1] else "removal"
+            return "first_nociceptive"
+        try:
+            return self._HOTPAD_LATENCY_MODES[self._HOTPAD_LATENCY_LABELS.index(lbl)]
+        except ValueError:
+            return "first_nociceptive"
 
 
     def _safe_hotpad_cutoff(self):
@@ -4253,7 +4257,10 @@ class PerVideoIDTrackerApp:
             self.var_hotpad_cutoff.set(f"{max(5.0, float(data['hotpad_cutoff_sec'])):.1f}")
         if "hotpad_latency_mode" in data:
             self.var_hotpad_latency_mode.set(
-                self._HOTPAD_LATENCY_LABELS[1 if data["hotpad_latency_mode"] == "reaction" else 0]
+                self._HOTPAD_LATENCY_LABELS[
+                    self._HOTPAD_LATENCY_MODES.index(data["hotpad_latency_mode"])
+                    if data["hotpad_latency_mode"] in self._HOTPAD_LATENCY_MODES else 0
+                ]
             )
 
         for key, var in [
@@ -6058,7 +6065,7 @@ class PerVideoIDTrackerApp:
                     cutoff_sec=hotpad_cutoff,
                     use_dlc=hotpad_use_dlc,
                     stride=frame_stride,
-                    latency_mode=str((getattr(self, "_run_flags", {}) or {}).get("hotpad_latency_mode", "removal")),
+                    latency_mode=str((getattr(self, "_run_flags", {}) or {}).get("hotpad_latency_mode", "first_nociceptive")),
                     uid=uid,
                     log_cb=self.log,
                     status_cb=lambda st, u=uid: self.update_row_status(u, st),

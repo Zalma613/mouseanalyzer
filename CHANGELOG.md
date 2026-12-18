@@ -2,6 +2,12 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.16
+- Hot plate: the reported latency is now the animal's first nociceptive reaction (paw licking or jump/flinch), not the time the experimenter takes it off the plate. New default mode "Első nociceptív reakció"; the removal time stays in `Kivetel_Latencia_mp` and the mode used is exported as `Latencia_Mod`
+- If the first reaction is more than 3 s before the removal, the trial gets a warning; if no nociceptive reaction was detected before the removal the source reads "Kivétel (reakció nem detektálva)" and a manual decision is flagged instead of silently using the removal time
+- The "reaction before removal" mode no longer accepts rearing as the reaction
+- Cutoff and end-of-recording handling are unchanged
+
 ## v1.6.15
 - Ladder dip depth is judged in millimetres (converted with the video's own px/cm) instead of raw pixels; minor slip / deep fall use the mm value
 - The movement-irregularity heuristic is exported as `Mozgasi_Rendezetlenseg_Index` (was `Bizonytalansagi_Index_Pct`); it is a heuristic, not a statistical uncertainty. Older result files with the old header are still recognised

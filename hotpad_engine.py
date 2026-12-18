@@ -24,8 +24,12 @@ DEFAULT_CUTOFF_SEC = 30.0  # max time the animal may stay on the plate
 # Reported "animal time" (latency): removal by the assistant, or the reaction just before it
 LATENCY_MODE_REMOVAL = "removal"
 LATENCY_MODE_REACTION = "reaction"
-LATENCY_MODES = (LATENCY_MODE_REMOVAL, LATENCY_MODE_REACTION)
-DEFAULT_LATENCY_MODE = LATENCY_MODE_REMOVAL
+LATENCY_MODE_FIRST_NOCI = "first_nociceptive"
+LATENCY_MODES = (LATENCY_MODE_FIRST_NOCI, LATENCY_MODE_REMOVAL, LATENCY_MODE_REACTION)
+DEFAULT_LATENCY_MODE = LATENCY_MODE_FIRST_NOCI
+# First nociceptive reaction further than this before the removal is flagged for review.
+REACTION_REMOVAL_GAP_WARN_S = 3.0
+LATENCY_SOURCE_REMOVAL_NO_REACTION = "Kivétel (reakció nem detektálva)"
 DEFAULT_SCORE_CAP_SEC = 20.0  # reported animal time is capped here (protocol: > 20 s is scored as 20 s)
 DEFAULT_REACTION_WINDOW_S = 3.0  # a reaction counts as "pre-removal" within this many s of t_end
 DEFAULT_DLC_MODEL = "hrnet_w32"
@@ -69,6 +73,8 @@ BEHAVIOR_FEATURE_NAMES = (
 EVENT_REARING = "REARING"
 EVENT_PAW_LICKING = "PAW_LICKING"
 EVENT_JUMP_FLINCH = "JUMP_FLINCH"
+# Only these end a hot-plate latency (rearing is exploratory).
+NOCICEPTIVE_EVENT_CODES = (EVENT_PAW_LICKING, EVENT_JUMP_FLINCH)
 
 EVENT_LABELS_HU = {
     EVENT_REARING: "Ágaskodás",
@@ -3082,7 +3088,8 @@ def recompute_hotpad_timings(res: dict[str, Any], new_t0_sec: Optional[float] = 
     # bouts (> 2x window before the removal, e.g. sustained climbing) do not.
     pre_removal = [
         e for e in valid_events
-        if float(e["start_video_s"]) <= (t_end + 0.05)
+        if e["type_code"] in NOCICEPTIVE_EVENT_CODES
+        and float(e["start_video_s"]) <= (t_end + 0.05)
         and (
             float(e["start_video_s"]) >= (t_end - win - 0.05)
             or (
@@ -3091,12 +3098,26 @@ def recompute_hotpad_timings(res: dict[str, Any], new_t0_sec: Optional[float] = 
             )
         )
     ]
+    latency_warnings: list[str] = []
     last_react = max(pre_removal, key=lambda e: float(e["start_video_s"])) if pre_removal else None
     if res.get("cutoff_reached"):
         animal_time, source = cutoff, "Cutoff"
     elif res.get("removal_observed") is False:
         # Recording stopped with the mouse still on the plate: censored, not a removal latency
         animal_time, source = removal_lat, "Videó vége (≥, nincs kivétel)"
+    elif mode == LATENCY_MODE_FIRST_NOCI:
+        if first_noci is not None and float(first_noci["start_rel_s"]) <= removal_lat + 0.05:
+            animal_time = float(first_noci["start_rel_s"])
+            source = f"Első nociceptív reakció ({first_noci['type_label_hu']})"
+            gap = removal_lat - animal_time
+            if gap > REACTION_REMOVAL_GAP_WARN_S:
+                latency_warnings.append(
+                    f"Az első nociceptív reakció és a kivétel között {gap:.1f} s telt el (ellenőrizd)"
+                )
+        else:
+            # No nociceptive event before the removal: do not silently equate removal with reaction.
+            animal_time, source = removal_lat, LATENCY_SOURCE_REMOVAL_NO_REACTION
+            latency_warnings.append("Nincs nociceptív reakció a kivétel előtt: kézi döntés szükséges")
     elif mode == LATENCY_MODE_REACTION and last_react is not None:
         animal_time, source = float(last_react["start_rel_s"]), f"Reakció ({last_react['type_label_hu']})"
     else:
@@ -3116,7 +3137,9 @@ def recompute_hotpad_timings(res: dict[str, Any], new_t0_sec: Optional[float] = 
         "pre_removal_reaction_type": last_react["type_label_hu"] if last_react else "Nincs",
         "animal_time_s": animal_time,
         "animal_time_source": source,
-        "warnings": "; ".join(res.get("trial_warnings") or []),
+        "latency_mode": mode,
+        "latency_needs_review": source == LATENCY_SOURCE_REMOVAL_NO_REACTION,
+        "warnings": "; ".join(list(res.get("trial_warnings") or []) + latency_warnings),
     })
     return res
 
@@ -3623,7 +3646,7 @@ def export_hotpad_results(
         "Osszes_Esemeny_Db", "Agaskodas_Db", "Labnyalogatas_Db", "Ugras_Rangas_Db",
         "Esemenyek_Idopontjai_Rel_mp", "Pose_Motor",
         "Elso_Nociceptiv_Rel_mp", "Elso_Nociceptiv_Tipus",
-        "Allat_Ideje_mp", "Allat_Ideje_Forras", "Kivetel_Latencia_mp",
+        "Allat_Ideje_mp", "Allat_Ideje_Forras", "Latencia_Mod", "Kivetel_Latencia_mp",
         "Kivetel_Elotti_Reakcio_Rel_mp", "Kivetel_Elotti_Reakcio_Tipus", "Figyelmeztetes",
     ]
     events_headers = [
@@ -3732,6 +3755,7 @@ def export_hotpad_results(
             _sanitize_csv_cell(str(sm.get("first_nociceptive_type", "Nincs"))),
             fmt_opt(sm.get("animal_time_s")),
             _sanitize_csv_cell(str(sm.get("animal_time_source", ""))),
+            _sanitize_csv_cell(str(sm.get("latency_mode", ""))),
             fmt_opt(sm.get("removal_latency_s")),
             fmt_opt(sm.get("pre_removal_reaction_rel_s")),
             _sanitize_csv_cell(str(sm.get("pre_removal_reaction_type", "Nincs"))),
