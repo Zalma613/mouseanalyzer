@@ -34,7 +34,9 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-STATS_ENGINE_VERSION = "1.1"
+STATS_ENGINE_VERSION = "1.2"
+SMALL_SAMPLE_ANIMALS = 30  # below this many animals the likelihood-ratio chi-square is replaced by a parametric bootstrap
+SMALL_SAMPLE_BOOT = 199
 
 LADDER_METRICS: list[dict[str, Any]] = [
     # primary ladder measure: faulty steps per step (the studio's pose track writes both counts); a run's exposure is its step count
@@ -326,7 +328,7 @@ def ladder_comparison(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str
         res["valtozas_median"] = "; ".join(f"{k}: {v:+.2f}" for k, v in summ.items())
     if metric.get("family") in GLMM_FAMILIES:
         try:
-            g = glmm_interaction_test(d, metric, ftype == "numeric", n_boot=int(comp.get("bootstrap", 0) or 0))
+            g = glmm_interaction_test(d, metric, ftype == "numeric", n_boot=_boot_n(comp, metric, d))
             if not g["converged"]:
                 raise RuntimeError("az illesztés nem konvergált")
             res["p"] = g["p_boot"] if g.get("p_boot") is not None else g["p"]
@@ -341,23 +343,19 @@ def ladder_comparison(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str
     try:
         import warnings  # noqa: PLC0415
 
-        import statsmodels.formula.api as smf  # noqa: PLC0415
+        import statsmodels.formula.api  # noqa: F401, PLC0415  - the mixed model needs statsmodels; ImportError -> visible fallback
 
         with warnings.catch_warnings():
             # a near-zero animal variance (singular random effect) is common with few runs per animal
             warnings.simplefilter("ignore")
-            full = _fit_mixed(smf, f"y ~ C(ti) * {fterm}", d)
-            red = _fit_mixed(smf, f"y ~ C(ti) + {fterm}", d)
-        lr = 2.0 * (full.llf - red.llf)
-        dfd = len(full.fe_params) - len(red.fe_params)
-        if not np.isfinite(lr) or dfd <= 0:
-            raise ValueError("degenerate model")
-        res["p"] = float(stats.chi2.sf(max(lr, 0.0), dfd))
-        res["modszer"] = f"kevert modell, idő×{factor} (LRT, df={dfd})"
-        if ftype == "numeric":
-            terms = [k for k in full.fe_params.index if ":f" in k]
-            if terms:
-                res["becsles"] = f"{full.fe_params[terms[-1]]:+.3f} (transzformált skála / dózisegység)"
+            lm = lmm_interaction_test(d, fterm, ftype == "numeric", metric.get("transform", "none"), n_boot=_boot_n(comp, metric, d))
+        res["p"] = lm["p"] if lm.get("p_boot") is None else lm["p_boot"]
+        boot = f", parametrikus bootstrap p ({lm['n_boot']} minta)" if lm.get("p_boot") is not None else ""
+        res["modszer"] = f"{lm['modszer_resz']}, idő×{factor} (LRT, df={lm['df']}{boot})"
+        res["p_lrt_chi2"] = lm["p"]
+        for k in ("hatasmeret_tipus", "hatasmeret", "ci95_also", "ci95_felso", "hatasmeret_szoveg"):
+            if k in lm:
+                res[k] = lm[k]
         return res
     except Exception as exc:  # noqa: BLE001  - fall back to a simple test below, but never silently
         fail = f"{type(exc).__name__}: {exc}".strip()[:120]
@@ -379,13 +377,146 @@ def ladder_comparison(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str
     return res
 
 
-def _fit_mixed(smf: Any, formula: str, d: pd.DataFrame) -> Any:
-    """ML fit of a random-intercept model; Powell when the gradient optimisers hit a singular matrix."""
-    model = smf.mixedlm(formula, d, groups=d["Egyed_ID"])
+def _fit_mixed(smf: Any, formula: str, d: pd.DataFrame, reml: bool = False, slope: bool = False) -> Any:
+    """Fit of a random-intercept (optionally + random time slope) model; Powell when the gradient optimisers hit a singular matrix."""
+    kw: dict[str, Any] = {"re_formula": "~ti"} if slope else {}
+    model = smf.mixedlm(formula, d, groups=d["Egyed_ID"], **kw)
     try:
-        return model.fit(reml=False)
+        return model.fit(reml=reml)
     except (np.linalg.LinAlgError, ValueError):
-        return model.fit(reml=False, method="powell")
+        return model.fit(reml=reml, method="powell")
+
+
+def _boot_n(comp: dict[str, Any], metric: dict[str, Any], d: pd.DataFrame) -> int:
+    """Bootstrap replicates for the interaction test. ``bootstrap`` in the comparison wins (0 = off); otherwise the
+    primary measure of a small experiment (< SMALL_SAMPLE_ANIMALS animals) gets one, since the chi-square LRT is too liberal there."""
+    n = comp.get("bootstrap")
+    if n is not None:
+        return int(n or 0)
+    return SMALL_SAMPLE_BOOT if metric.get("primary") and d["Egyed_ID"].nunique() < SMALL_SAMPLE_ANIMALS else 0
+
+
+def _slope_ok(fit: Any) -> bool:
+    """A random-slope fit is kept only when it converged and its covariance is not (near) singular."""
+    try:
+        cov = np.asarray(fit.cov_re, float)
+        ev = np.linalg.eigvalsh(cov)
+        scale = max(float(np.trace(cov)), 1e-12)
+        return bool(getattr(fit, "converged", True)) and bool(np.all(np.isfinite(ev))) and float(ev.min()) > 1e-4 * scale and float(fit.scale) > 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _simulate_lmm(fit: Any, d: pd.DataFrame, slope: bool, rng: np.random.Generator) -> np.ndarray:
+    """New response from a fitted LMM (fresh animal effects): fixed part + random effects + residual."""
+    mean = np.asarray(fit.model.exog @ fit.fe_params.to_numpy(), float)
+    g = d["Egyed_ID"].to_numpy()
+    uniq, inv = np.unique(g, return_inverse=True)
+    cov = np.atleast_2d(np.asarray(fit.cov_re, float))
+    b = rng.multivariate_normal(np.zeros(cov.shape[0]), cov, size=len(uniq), check_valid="ignore")
+    z = d["ti"].to_numpy(float)
+    re = b[inv, 0] + (b[inv, 1] * z if slope else 0.0)
+    return mean + re + rng.normal(0.0, np.sqrt(float(fit.scale)), len(d))
+
+
+def lmm_interaction_test(d: pd.DataFrame, fterm: str, numeric_factor: bool, transform: str, n_boot: int = 0,
+                         seed: int = 2026) -> dict[str, Any]:
+    """Time x factor interaction of a continuous measure (``d['y']`` already transformed).
+
+    Random effects: animal intercept, plus a random slope for time when there are >= 3 time points and the
+    data bear it (else dropped, with the reason). The test is the likelihood ratio of two ML fits, with the
+    asymptotic chi-square p or (``n_boot`` > 0) a parametric-bootstrap p; the effect (last vs first time point)
+    comes from the REML fit of the full model with its Wald 95% CI.
+    """
+    import warnings  # noqa: PLC0415
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # boundary / singular fits are common with few runs and are handled below
+        return _lmm_interaction_test(d, fterm, numeric_factor, transform, n_boot, seed)
+
+
+def _lmm_interaction_test(d: pd.DataFrame, fterm: str, numeric_factor: bool, transform: str, n_boot: int, seed: int) -> dict[str, Any]:
+    import statsmodels.formula.api as smf  # noqa: PLC0415
+
+    d = d.copy()
+    times = sorted(d["ti"].unique())
+    last_t = times[-1]
+    re_note = "intercept"
+    slope = False
+    slope_why = ""
+    f_full, f_red = f"y ~ C(ti) * {fterm}", f"y ~ C(ti) + {fterm}"
+    full = None
+    if len(times) >= 3 and d.groupby("Egyed_ID").size().min() >= 3:
+        try:
+            cand = _fit_mixed(smf, f_full, d, slope=True)
+            if _slope_ok(cand):
+                slope, full, re_note = True, cand, "intercept + időmeredekség"
+            else:
+                slope_why = "a meredekség varianciája nem becsülhető (szinguláris)"
+        except Exception as exc:  # noqa: BLE001
+            slope_why = f"{type(exc).__name__}"
+    elif len(times) < 3:
+        slope_why = "2 időpontnál nem becsülhető"
+    else:
+        slope_why = "túl kevés futás állatonként"
+    if full is None:
+        full = _fit_mixed(smf, f_full, d)
+    red = _fit_mixed(smf, f_red, d, slope=slope)
+    lr = max(2.0 * (full.llf - red.llf), 0.0)
+    dfd = len(full.fe_params) - len(red.fe_params)
+    if not np.isfinite(lr) or dfd <= 0:
+        raise ValueError("degenerate model")
+    out: dict[str, Any] = {"p": float(stats.chi2.sf(lr, dfd)), "df": dfd, "lr": lr, "random_effects": re_note,
+                           "modszer_resz": f"kevert modell (véletlen hatás: {re_note}" + (f"; meredekség elhagyva: {slope_why}" if slope_why else "") + ")"}
+    if n_boot and n_boot > 0:
+        rng = np.random.default_rng(seed)
+        ge = done = 0
+        for _ in range(int(n_boot)):
+            db = d.assign(y=_simulate_lmm(red, d, slope, rng))
+            try:
+                f1 = _fit_mixed(smf, f_full, db, slope=slope)
+                f0 = _fit_mixed(smf, f_red, db, slope=slope)
+            except Exception:  # noqa: BLE001 - a failed replicate is skipped
+                continue
+            done += 1
+            if 2.0 * (f1.llf - f0.llf) >= lr - 1e-9:
+                ge += 1
+        if done >= max(20, int(0.8 * n_boot)):
+            out["p_boot"] = (ge + 1.0) / (done + 1.0)
+            out["n_boot"] = done
+    # effect: REML fit of the full model, last time point vs first, with Wald CI
+    try:
+        reml = _fit_mixed(smf, f_full, d, reml=True, slope=slope)
+        out.update(_lmm_effect(reml, last_t, transform, numeric_factor))
+    except Exception:  # noqa: BLE001 - the test stands without the REML effect
+        pass
+    return out
+
+
+def _lmm_effect(fit: Any, last_t: Any, transform: str, numeric_factor: bool) -> dict[str, Any]:
+    z = 1.959964
+    items = []
+    for k in fit.fe_params.index:
+        if ":" in k and f"C(ti)[T.{last_t}]" in k:
+            b, se = float(fit.fe_params[k]), float(fit.bse_fe[k])
+            lab = k.split(":", 1)[1]
+            lab = "dózisegység" if lab == "f" else lab.replace("C(f)[T.", "").rstrip("]")
+            items.append((lab, b, se))
+    if not items:
+        return {}
+    ratio = transform in ("log", "log1p")
+    if ratio:
+        txt = "; ".join(f"{lab}: ×{np.exp(b):.2f} [{np.exp(b - z * se):.2f}–{np.exp(b + z * se):.2f}]" for lab, b, se in items)
+        kind, what = "arány-hányados", "időarányok hányadosa (utolsó vs első időpont)"
+    else:
+        txt = "; ".join(f"{lab}: {b:+.2f} [{b - z * se:+.2f}–{b + z * se:+.2f}]" for lab, b, se in items)
+        kind, what = "különbségek különbsége", "különbségek különbsége, transzformált skála (utolsó vs első időpont)"
+    out: dict[str, Any] = {"hatasmeret_szoveg": f"{what}: {txt}"}
+    if len(items) == 1:
+        lab, b, se = items[0]
+        f = np.exp if ratio else (lambda v: v)
+        out.update({"hatasmeret_tipus": kind, "hatasmeret": float(f(b)), "ci95_also": float(f(b - z * se)), "ci95_felso": float(f(b + z * se))})
+    return out
 
 
 # ----------------------------------------------------------------------------------------- count GLMM
@@ -1094,7 +1225,9 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
     lines += ["", "## Módszer",
               "Létra: minden futás egy sor; kevert modell: mutató ~ idő × csoport + (1 | állat). A kérdés: másképp változott-e",
               "a csoport az idő során (idő×csoport kölcsönhatás, likelihood-arány teszt). Időket log-transzformálva (lineáris",
-              "kevert modell). A hibaszámok negatív binomiális GLMM-mel (log kapcsolat, állat véletlen intercept); ha a",
+              "kevert modell; ≥ 3 időpontnál időmeredekség is véletlen hatás, ha az adat elbírja, különben dokumentáltan",
+              "elhagyva; a hatásméret REML-becslés Wald-CI-vel; kis mintánál az elsődleges mutató p-értéke parametrikus",
+              "bootstrap LRT-ből). A hibaszámok negatív binomiális GLMM-mel (log kapcsolat, állat véletlen intercept); ha a",
               "lépésszám ismert, log(lépésszám) az offset, így a modell a hibaarányt vizsgálja. Hatásméret: arányok hányadosa",
               "95%-os CI-vel. Ha a modell nem illeszthető: állatátlagok változása, Kruskal–Wallis / Spearman.",
               "Hotpad: a 20 s-os pontszám lecenzúrázott adat (20 s elérve, vagy a videó a levétel előtt véget ért), ezért",

@@ -183,6 +183,60 @@ class TestCountGlmm(unittest.TestCase):
         self.assertIn("×", r["hatasmeret_szoveg"])
 
 
+def _lmm_data(rng: np.random.Generator, effect: float, n_per: int = 10, n_times: int = 3, slope_sd: float = 0.0) -> pd.DataFrame:
+    rows = []
+    for i in range(2 * n_per):
+        grp = "A" if i < n_per else "B"
+        u0, u1 = rng.normal(0, 0.3), rng.normal(0, slope_sd)
+        for ti in range(n_times):
+            for _r in range(3):
+                y = 2.0 + u0 + (u1 + (effect if grp == "B" else 0.0)) * ti + rng.normal(0, 0.25)
+                rows.append({"Egyed_ID": f"a{i}", "ti": ti, "f": grp, "y": y})
+    return pd.DataFrame(rows)
+
+
+@unittest.skipUnless(importlib.util.find_spec("statsmodels") is not None, "statsmodels needed for the mixed model")
+class TestLinearMixed(unittest.TestCase):
+    def test_random_slope_used_when_the_data_bear_it(self) -> None:
+        d = _lmm_data(np.random.default_rng(3), effect=0.3, n_per=14, slope_sd=0.4)
+        r = se.lmm_interaction_test(d, "C(f)", False, "log")
+        self.assertEqual(r["random_effects"], "intercept + időmeredekség")
+        self.assertLess(r["p"], 0.05)
+
+    def test_random_slope_dropped_with_reason(self) -> None:
+        d = _lmm_data(np.random.default_rng(3), effect=0.3, n_per=10, n_times=2)
+        r = se.lmm_interaction_test(d, "C(f)", False, "log")
+        self.assertEqual(r["random_effects"], "intercept")
+        self.assertIn("meredekség elhagyva", r["modszer_resz"])
+
+    def test_effect_size_is_a_ratio_with_ci_on_log_scale(self) -> None:
+        d = _lmm_data(np.random.default_rng(9), effect=0.35, n_per=14, n_times=2)
+        r = se.lmm_interaction_test(d, "C(f)", False, "log")
+        self.assertAlmostEqual(np.log(r["hatasmeret"]), 0.35, delta=0.2)
+        self.assertLess(r["ci95_also"], r["hatasmeret"])
+        self.assertGreater(r["ci95_felso"], r["hatasmeret"])
+        self.assertEqual(r["hatasmeret_tipus"], "arány-hányados")
+
+    def test_difference_on_untransformed_scale(self) -> None:
+        d = _lmm_data(np.random.default_rng(9), effect=0.5, n_per=14, n_times=2)
+        r = se.lmm_interaction_test(d, "C(f)", False, "none")
+        self.assertEqual(r["hatasmeret_tipus"], "különbségek különbsége")
+        self.assertAlmostEqual(r["hatasmeret"], 0.5, delta=0.25)
+
+    def test_bootstrap_p_and_null_not_significant(self) -> None:
+        d = _lmm_data(np.random.default_rng(21), effect=0.0, n_per=8, n_times=2)
+        r = se.lmm_interaction_test(d, "C(f)", False, "log", n_boot=30, seed=2)
+        self.assertGreater(r["p_boot"], 0.05)
+        self.assertEqual(r["n_boot"], 30)
+
+    def test_bootstrap_only_automatic_for_primary_in_small_samples(self) -> None:
+        d = _lmm_data(np.random.default_rng(1), effect=0.0, n_per=8)
+        self.assertEqual(se._boot_n({}, {"primary": True}, d), se.SMALL_SAMPLE_BOOT)
+        self.assertEqual(se._boot_n({}, {}, d), 0)
+        self.assertEqual(se._boot_n({"bootstrap": 0}, {"primary": True}, d), 0)
+        self.assertEqual(se._boot_n({"bootstrap": 50}, {}, d), 50)
+
+
 @unittest.skipUnless(HAS_MPL, "matplotlib needed for the report")
 class TestRound(unittest.TestCase):
     def setUp(self) -> None:
