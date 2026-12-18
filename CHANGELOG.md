@@ -2,6 +2,9 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.26
+- Frame step from the frame rate: the new default step (`--stride 0`, also in the settings) analyses about 60 frames per second whatever the camera recorded: 30 and 60 fps are read frame by frame (before: every second frame), 120 fps every second, 240 fps every fourth. A fixed step above 1 on a recording below 60 fps now logs a warning with the resulting time resolution. Ladder, moving-camera and hot plate analyses all use it
+
 ## v1.6.25
 - Statistics: effect-size texts name the comparison ("Kezelt vs Kontroll") instead of an internal column name, and an ANCOVA row is no longer written for a measure with no spread at all (for example a count that is always 0)
 

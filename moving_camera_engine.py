@@ -3113,7 +3113,15 @@ def analyze_moving_camera_video(
     safe_id = "".join(c for c in str(animal_id) if c.isalnum() or c in ("-", "_")) or "1"
 
     gate_dist_cm = float(getattr(roi_cfg, "gate_dist_cm", 60.0)) if roi_cfg is not None else 60.0
-    stride = max(1, int(getattr(roi_cfg, "frame_stride", 2))) if roi_cfg is not None else 2
+    stride = int(getattr(roi_cfg, "frame_stride", 2)) if roi_cfg is not None else 2
+    if stride <= 0:
+        # 0 = time-based: about 60 analysed frames per second
+        _probe = cv2.VideoCapture(video_path)
+        try:
+            _fps = float(_probe.get(cv2.CAP_PROP_FPS) or 0.0)
+        finally:
+            _probe.release()
+        stride = max(1, int(round(_fps / 60.0))) if _fps > 0 else 1
     target_runs = int(getattr(roi_cfg, "target_runs", 3)) if roi_cfg is not None else 3
     lock_lr = bool(getattr(roi_cfg, "lock_lr", True)) if roi_cfg is not None else True
     bidirectional = bool(getattr(roi_cfg, "bidirectional", False)) if roi_cfg is not None else False
