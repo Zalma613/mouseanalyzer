@@ -5977,7 +5977,7 @@ class PerVideoIDTrackerApp:
         eff_workers = min(max_workers, 2) if moving_camera_mode else max_workers
         self.log(
             f"\n[Workstation Engine Started] Videos: {total_videos} | Workers: {eff_workers} | "
-            f"Stride: {frame_stride if frame_stride else "auto"} | Protocol Target: {target_runs} Runs ({'L<->R' if (bidirectional and not lock_lr) else 'L->R'}) | "
+            f"Stride: {frame_stride or 'auto'} | Protocol Target: {target_runs} Runs ({'L<->R' if (bidirectional and not lock_lr) else 'L->R'}) | "
             f"Scale: {px_per_cm:.2f} px/cm | {gpu_tag}"
         )
 
