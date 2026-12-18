@@ -1,0 +1,27 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install system packages (Tk + virtual display for the GUI tests)
+        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install opencv-python-headless numpy scipy numba pandas scikit-learn joblib ruff
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install ultralytics
+      - name: Lint
+        run: ruff check --select E9,F,B MouseTracker.py MouseTrackerGUI.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py stats_engine.py scripts tests
+      - name: Tests (engine without Tk, GUI under Xvfb)
+        run: xvfb-run -a python -m unittest discover -s tests -v

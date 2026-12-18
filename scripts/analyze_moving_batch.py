@@ -28,8 +28,6 @@ import numpy as np
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_DIR)
-import tkinter as tk  # noqa: E402
-
 import MouseTracker as mt  # noqa: E402
 import moving_camera_engine as mce  # noqa: E402
 
@@ -319,9 +317,7 @@ def main():
             shutil.rmtree(os.path.join(out_dir, f"Egyed_{safe_id}_eredmenyek"), ignore_errors=True)
 
     t0 = time.time()
-    root = tk.Tk()
-    root.withdraw()
-    app = mt.PerVideoIDTrackerApp(root)
+    app = mt.PerVideoIDTrackerApp()  # fej nélküli munkamenet: nincs szükség Tk-ablakra
     app.output_base_dir = out_dir
     app.var_enable_review.set(False)
     app.var_auto_calib.set(False)
@@ -386,7 +382,6 @@ def main():
     make_dip_contact_sheet(pending, audit_dir)
     app._export_worker()
     app.hybrid_locator.stop()
-    root.destroy()
 
     # Rebuild Minden_Egyed_Meresi_Adatai.csv cleanly from per-subject CSVs (prevents duplicate rows on --only runs)
     master_csv = os.path.join(out_dir, "Minden_Egyed_Meresi_Adatai.csv")
