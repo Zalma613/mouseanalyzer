@@ -3153,6 +3153,20 @@ def recompute_hotpad_timings(res: dict[str, Any], new_t0_sec: Optional[float] = 
     return res
 
 
+AUTO_STRIDE_TARGET_HZ = 60.0
+
+
+def auto_stride(fps, target_hz=AUTO_STRIDE_TARGET_HZ) -> int:
+    """Time-based frame step: about `target_hz` analysed frames per second (1 for bad fps)."""
+    try:
+        f = float(fps)
+    except (TypeError, ValueError):
+        return 1
+    if not (f > 0) or f != f:
+        return 1
+    return max(1, int(round(f / float(target_hz))))
+
+
 def analyze_hotpad_video(
     video_path: str,
     animal_id: str,
@@ -3191,6 +3205,8 @@ def analyze_hotpad_video(
             log_cb(f"❌ [Hotpad] Nem nyitható meg: {video_path}")
         return None
 
+    if int(stride or 0) <= 0:
+        stride = auto_stride(cap.get(cv2.CAP_PROP_FPS))
     try:
         bg_bgr = compute_clean_hotpad_bg(cap)
         if bg_bgr is None:

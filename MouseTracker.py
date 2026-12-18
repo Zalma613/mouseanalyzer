@@ -56,6 +56,24 @@ def px_scale(px_per_cm: float) -> float:
     return max(0.25, min(4.0, k))
 
 
+AUTO_STRIDE_TARGET_HZ = 60.0
+
+
+def auto_stride(fps, target_hz=AUTO_STRIDE_TARGET_HZ):
+    """Time-based frame step: about `target_hz` analysed frames per second.
+
+    30 and 60 fps recordings are read frame by frame (step 1), 120 fps with every
+    second, 240 fps with every fourth frame, so the time resolution does not depend
+    on what the camera happened to record. Bad or missing fps gives 1."""
+    try:
+        f = float(fps)
+    except (TypeError, ValueError):
+        return 1
+    if not (f > 0) or f != f:
+        return 1
+    return max(1, int(round(f / float(target_hz))))
+
+
 def dip_limb_key(ev: dict) -> str:
     """The limb a dip belongs to (FOREPAW / HINDPAW / ...): only dips of one limb are one event."""
     return str(ev.get("dlc_subcode") or ev.get("dlc_code") or "")
@@ -4227,7 +4245,7 @@ class PerVideoIDTrackerApp:
         except ValueError:
             gate_cm_val = 60.0
         try:
-            stride_val = max(1, int(self.var_stride.get()))
+            stride_val = max(0, int(self.var_stride.get()))  # 0 = from the frame rate
         except ValueError:
             stride_val = 1
 
@@ -4286,7 +4304,7 @@ class PerVideoIDTrackerApp:
         if "gate_dist_cm" in data:
             self.var_gate_cm.set(f"{float(data['gate_dist_cm']):.1f}")
         if "frame_stride" in data:
-            self.var_stride.set(str(max(1, int(data["frame_stride"]))))
+            self.var_stride.set(str(max(0, int(data["frame_stride"]))))
         if "hotpad_cutoff_sec" in data:
             self.var_hotpad_cutoff.set(f"{max(5.0, float(data['hotpad_cutoff_sec'])):.1f}")
         if "hotpad_latency_mode" in data:
@@ -5959,7 +5977,7 @@ class PerVideoIDTrackerApp:
         eff_workers = min(max_workers, 2) if moving_camera_mode else max_workers
         self.log(
             f"\n[Workstation Engine Started] Videos: {total_videos} | Workers: {eff_workers} | "
-            f"Stride: {frame_stride} | Protocol Target: {target_runs} Runs ({'L<->R' if (bidirectional and not lock_lr) else 'L->R'}) | "
+            f"Stride: {frame_stride or 'auto'} | Protocol Target: {target_runs} Runs ({'L<->R' if (bidirectional and not lock_lr) else 'L->R'}) | "
             f"Scale: {px_per_cm:.2f} px/cm | {gpu_tag}"
         )
 
@@ -6196,6 +6214,12 @@ class PerVideoIDTrackerApp:
                 fps = 30.0
                 fps_source = "default_30"
                 logger.warning("%s: the frame rate is unreadable, 30 fps assumed (times and speeds may be off)", video_name)
+
+            if int(frame_stride or 0) <= 0:
+                frame_stride = auto_stride(fps)
+                logger.info("%s: frame step chosen from the frame rate (%.1f fps -> every %d. frame)", video_name, fps, frame_stride)
+            elif fps < 59.0 and frame_stride > 1:
+                logger.warning("%s: %.1f fps recording read with a frame step of %d: the time resolution is only %.0f ms", video_name, fps, frame_stride, 1000.0 * frame_stride / fps)
 
             ret, first_frame = cap.read()
             if not ret or first_frame is None:

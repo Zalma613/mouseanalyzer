@@ -213,7 +213,7 @@ def main():
     ap.add_argument("--out", default=mt.get_safe_base_dir("MouseAnalyzer_Eredmenyek"))
     ap.add_argument("--mirror", default=None)
     ap.add_argument("--workers", type=int, default=6)
-    ap.add_argument("--stride", type=int, default=2)
+    ap.add_argument("--stride", type=int, default=0, help="Frame step; 0 = from the frame rate (about 60 analysed frames per second)")
     ap.add_argument("--runs", default="3")
     ap.add_argument("--gate-cm", type=float, default=60.0)
     ap.add_argument("--only", nargs="*", default=None, help="Csak ezeket a fájlneveket futtatja újra")
