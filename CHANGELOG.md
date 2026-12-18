@@ -2,6 +2,10 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.21
+- Statistics, continuous measures (times, speed): the mixed model gets a random time slope per animal when there are at least three time points and the data bear it; otherwise the slope is left out and the method text says why. The effect (last vs first time point) comes from the REML fit with a Wald 95% CI (ratio for log-transformed measures, difference otherwise)
+- Small experiments (fewer than 30 animals): the primary measure's p value comes from a parametric-bootstrap likelihood-ratio test (199 replicates) instead of the chi-square approximation; `bootstrap` in a comparison sets the number for every measure (0 = off). The asymptotic p stays in `p_lrt_chi2`
+
 ## v1.6.20
 - Statistics: the primary ladder measure is now the fault rate: faulty steps per step (`Hibas_Lepes_Db` with the step count `Lepesek_Db` as exposure, negative-binomial mixed model), listed first and marked `primary`. Runs without a step count are left out of that rate model and the method text counts them. It is used when the results carry the step columns written by the pose-track analysis; otherwise the earlier foot-fault count is the only fault measure
 
