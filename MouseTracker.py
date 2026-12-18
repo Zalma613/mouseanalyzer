@@ -6157,8 +6157,11 @@ class PerVideoIDTrackerApp:
                 return
 
             fps = cap.get(cv2.CAP_PROP_FPS)
+            fps_source = "container"
             if not fps or fps <= 0:
                 fps = 30.0
+                fps_source = "default_30"
+                logger.warning("%s: the frame rate is unreadable, 30 fps assumed (times and speeds may be off)", video_name)
 
             ret, first_frame = cap.read()
             if not ret or first_frame is None:
@@ -6179,8 +6182,11 @@ class PerVideoIDTrackerApp:
             is_first_video = bool(video_data and uid == video_data[0].get("uid"))
             auto_calib_flag = bool((getattr(self, "_run_flags", {}) or {}).get("auto_calib", False))
             custom_cal = item.get("custom_calib")
+            # Where this video's ROI / gates come from; a silent switch to the first video's is flagged
+            calib_source = "elso_video"
 
             if isinstance(custom_cal, dict):
+                calib_source = "egyedi"
                 cur_rx = custom_cal.get("rx", cur_rx)
                 cur_ry = custom_cal.get("ry", cur_ry)
                 cur_rw = custom_cal.get("rw", cur_rw)
@@ -6206,8 +6212,10 @@ class PerVideoIDTrackerApp:
                     cur_curve_3pt = v_cal.get("fault_curve_3pt")
                     cur_px_per_cm = max(1, cur_right_gate_x - cur_left_gate_x) / max(0.1, float(_gate_dist_cm))
                     base_gray = v_cal.get("roi_bg")
+                    calib_source = "auto"
                 except Exception as e:
-                    logger.debug("Per-video auto-calib fallback for %s: %s", video_name, e)
+                    calib_source = "elso_video_fallback"
+                    logger.warning("%s: automatic calibration failed (%s), the first video's calibration is used", video_name, e)
             elif is_first_video and isinstance(getattr(self, "saved_geometry", None), dict):
                 cur_curve_3pt = self.saved_geometry.get("fault_curve_3pt")
 
@@ -6882,6 +6890,9 @@ class PerVideoIDTrackerApp:
                     "faded_bg_buf": encode_frame_compressed(faded_bg_template),
                     "master_white_buf": encode_frame_compressed(master_white_canvas),
                     "roi_data": v_roi_data,
+                    "calib_source": calib_source,
+                    "scale_source": "kapu",
+                    "fps_source": fps_source,
                     "runs": video_runs_list,
                     "session_trajectory": session_trajectory
                 })

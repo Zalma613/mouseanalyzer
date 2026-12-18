@@ -175,8 +175,15 @@ def write_calibration_report(pending_results, out_dir):
         rd = res["roi_data"]
         v_rx, v_ry, v_rw, v_rh, lg, rg, dark_t, diff_t, ladder_t, fault_pct = rd[:10]
         px_per_cm = rd[15]
+        calib_src = res.get("calib_source") or ("mozgo_kamera" if res.get("moving_camera") else "")
         rows.append([res["video_name"], v_rx, v_ry, v_rw, v_rh, lg, rg, rg - lg, f"{px_per_cm:.3f}",
-                     dark_t, diff_t, ladder_t, fault_pct, len(res.get("runs", []))])
+                     dark_t, diff_t, ladder_t, fault_pct, len(res.get("runs", [])),
+                     calib_src, res.get("scale_source", ""), res.get("fps_source", ""),
+                     "igen" if calib_src.endswith("fallback") or res.get("scale_source") == "tartalek_40"
+                     or str(res.get("fps_source", "")).startswith("default") else "nem"])
+        if calib_src.endswith("fallback") or res.get("scale_source") == "tartalek_40" or str(res.get("fps_source", "")).startswith("default"):
+            print(f"⚠️ {res['video_name']}: visszaesés a számításban (kalibráció: {calib_src}, skála: {res.get('scale_source', '')}, "
+                  f"fps: {res.get('fps_source', '')})", flush=True)
         img = mt.decode_frame_compressed(res.get("first_frame_buf"))
         if img is not None:
             vis = img.copy()
@@ -193,7 +200,8 @@ def write_calibration_report(pending_results, out_dir):
     with open(os.path.join(cdir, "kalibracio.csv"), "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f, delimiter=";")
         w.writerow(["Video", "ROI_x", "ROI_y", "ROI_w", "ROI_h", "Bal_kapu_x", "Jobb_kapu_x", "Kapu_tav_px",
-                    "px_per_cm", "Fenyesseg", "Diff", "Letra", "Hibavonal_pct", "Futasok"])
+                    "px_per_cm", "Fenyesseg", "Diff", "Letra", "Hibavonal_pct", "Futasok",
+                    "Kalibracio_forras", "Skala_forras", "FPS_forras", "Visszaeses"])
         w.writerows(rows)
     print(f"📐 Kalibrációs jelentés: {cdir} ({len(rows)} videó)", flush=True)
 

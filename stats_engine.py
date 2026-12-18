@@ -339,8 +339,10 @@ def ladder_comparison(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str
             if terms:
                 res["becsles"] = f"{full.fe_params[terms[-1]]:+.3f} (transzformált skála / dózisegység)"
         return res
-    except Exception:  # noqa: BLE001  - fall back to a simple test below
-        pass
+    except Exception as exc:  # noqa: BLE001  - fall back to a simple test below, but never silently
+        fail = f"{type(exc).__name__}: {exc}".strip()[:120]
+        res["visszaeses"] = True
+        res["visszaeses_ok"] = fail
     if first not in wide or last not in wide:
         res["modszer"] = "kevés adat"
         return res
@@ -348,11 +350,12 @@ def ladder_comparison(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str
     lev = am.drop_duplicates("Egyed_ID").set_index("Egyed_ID")["f"].reindex(chg.index)
     if ftype == "numeric":
         rho, p = stats.spearmanr(lev.astype(float), chg)
-        res.update({"p": float(p), "modszer": f"változás vs {factor}, Spearman ρ={rho:+.2f}"})
+        res.update({"p": float(p), "modszer": f"VISSZAESÉS (a kevert modell nem futott: {res.get('visszaeses_ok', '')}): változás vs {factor}, Spearman ρ={rho:+.2f}"})
     else:
         groups = [chg[lev == k].values for k in lev.unique() if (lev == k).sum() >= 2]
         if len(groups) >= 2:
-            res.update({"p": float(stats.kruskal(*groups).pvalue), "modszer": "változás, Kruskal–Wallis"})
+            res.update({"p": float(stats.kruskal(*groups).pvalue),
+                        "modszer": f"VISSZAESÉS (a kevert modell nem futott: {res.get('visszaeses_ok', '')}): változás, Kruskal–Wallis"})
     return res
 
 
@@ -763,7 +766,13 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
                     results.append(hotpad_comparison(hp, comp, tm))
     res = pd.DataFrame(results)
     if not res.empty:
-        res["q"] = bh_fdr(res["p"].tolist())
+        # Tests that fell back to a simpler method answer a different question: their own FDR family
+        fb = res["visszaeses"].fillna(False).astype(bool) if "visszaeses" in res.columns else pd.Series(False, index=res.index)
+        res["q"] = np.nan
+        for fam in (~fb, fb):
+            if fam.any():
+                res.loc[fam, "q"] = bh_fdr(res.loc[fam, "p"].tolist())
+        res["q_csalad"] = np.where(fb, "visszaesés", "fő")
 
     decisions = pd.DataFrame(dec_l + dec_h)
     for mid in miss_l:
@@ -807,8 +816,10 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
     # --- report
     n_l = runs.groupby("Ido")["Egyed_ID"].nunique().reindex(cfg.times).fillna(0).astype(int) if not runs.empty else pd.Series(dtype=int)
     n_h = hp.groupby("Ido")["Egyed_ID"].nunique().reindex(cfg.times).fillna(0).astype(int) if not hp.empty else pd.Series(dtype=int)
-    sig = res[(res["q"] < 0.05)] if not res.empty else res
-    nom = res[(res["p"] < 0.05) & ~(res["q"] < 0.05)] if not res.empty else res
+    # a test that fell back to a simpler method is never reported as a confirmed result
+    fb_rows = res["visszaeses"].fillna(False).astype(bool) if (not res.empty and "visszaeses" in res.columns) else pd.Series(False, index=res.index)
+    sig = res[(res["q"] < 0.05) & ~fb_rows] if not res.empty else res
+    nom = res[(res["p"] < 0.05) & ~((res["q"] < 0.05) & ~fb_rows)] if not res.empty else res
     note_file = out_dir / "_terv_jegyzet.txt"  # written by the studio: how the settings relate to the locked analysis plan
     plan_note = note_file.read_text(encoding="utf-8").strip().splitlines() if note_file.is_file() else []
     lines = [f"Kör: {cfg.name}   ·   statisztikai modul v{STATS_ENGINE_VERSION}", "",
