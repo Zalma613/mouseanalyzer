@@ -755,6 +755,95 @@ def glmm_interaction_test(d: pd.DataFrame, metric: dict[str, Any], numeric_facto
     return out
 
 
+# ------------------------------------------------------------------------------------------- ANCOVA
+def _ols(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, int]:
+    """Least squares: coefficients, their covariance, residual sum of squares, residual df."""
+    beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+    resid = y - X @ beta
+    rss = float(resid @ resid)
+    dfr = len(y) - np.linalg.matrix_rank(X)
+    s2 = rss / dfr if dfr > 0 else float("nan")
+    return beta, s2 * np.linalg.pinv(X.T @ X), rss, dfr
+
+
+def _ancova_response(d: pd.DataFrame, metric: dict[str, Any]) -> pd.Series:
+    """Per-run response on the analysis scale (counts: log rate per step when the exposure is known)."""
+    raw = pd.to_numeric(d[metric["col"]], errors="coerce")
+    if metric.get("family") in ("nb", "poisson"):
+        off = metric.get("offset_col")
+        if off and off in d.columns:
+            steps = pd.to_numeric(d[off], errors="coerce")
+            return np.log((raw + 0.5) / steps.where(steps > 0))
+        return np.log(raw + 0.5)
+    return _transform(raw, metric.get("transform", "none"))
+
+
+def ladder_ancova(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str, Any], times: list[str]) -> list[dict[str, Any]]:
+    """Post-measurement ~ baseline + group, on animal means, for every time point after the baseline.
+
+    Usually more powerful than the time x group interaction when a baseline exists, because the baseline
+    absorbs the between-animal variation. One row per later time point (secondary analysis, own FDR family).
+    Effect: adjusted group difference (ratio for log-scale responses) with a t-based 95% CI.
+    """
+    factor, ftype = comp["factor"], comp.get("type", "categorical")
+    d = _subset(runs, comp.get("where", {})).copy()
+    d = d[d["Ido"].isin(times)]
+    d["y"] = _ancova_response(d, metric)
+    d = d.dropna(subset=["y", factor])
+    if d.empty:
+        return []
+    am = d.groupby(["Egyed_ID", "Ido"], as_index=False).agg(y=("y", "mean"), f=(factor, "first"))
+    present = [t for t in times if t in set(am["Ido"])]
+    if len(present) < 2:
+        return []
+    base_t = comp.get("baseline") if comp.get("baseline") in present else present[0]
+    ratio = metric.get("family") in ("nb", "poisson") or metric.get("transform") in ("log", "log1p")
+    out: list[dict[str, Any]] = []
+    for t in [x for x in present if x != base_t]:
+        w = am[am["Ido"] == base_t][["Egyed_ID", "y", "f"]].rename(columns={"y": "base"}).merge(
+            am[am["Ido"] == t][["Egyed_ID", "y"]].rename(columns={"y": "post"}), on="Egyed_ID").dropna()
+        res: dict[str, Any] = {"teszt": "létra", "osszehasonlitas": comp["name"], "mutato": f"{metric['label']} — ANCOVA ({t}, alap: {base_t})",
+                               "n_allat": int(len(w)), "n_futas": int(len(w)), "modszer": "kevés adat", "p": np.nan, "elemzes": "ANCOVA"}
+        if ftype == "numeric":
+            fv = pd.to_numeric(w["f"], errors="coerce")
+            cols_f, names = [fv.to_numpy(float)], ["f"]
+        else:
+            lv = sorted(w["f"].astype(str).unique())
+            cols_f = [(w["f"].astype(str) == v).to_numpy(float) for v in lv[1:]]
+            names = [f"{v}" for v in lv[1:]]
+        if not cols_f or len(w) < 4 + len(cols_f) or w["f"].astype(str).nunique() < 2:
+            out.append(res)
+            continue
+        X = np.column_stack([np.ones(len(w)), w["base"].to_numpy(float), *cols_f])
+        Xr = X[:, :2]
+        yv = w["post"].to_numpy(float)
+        beta, cov, rss_f, dfr = _ols(X, yv)
+        _, _, rss_r, _ = _ols(Xr, yv)
+        k = len(cols_f)
+        if dfr <= 0 or rss_f <= 0:
+            out.append(res)
+            continue
+        fstat = ((rss_r - rss_f) / k) / (rss_f / dfr)
+        res["p"] = float(stats.f.sf(max(fstat, 0.0), k, dfr))
+        res["modszer"] = f"ANCOVA: utó ~ alap + {factor} (F({k},{dfr}))"
+        tcrit = float(stats.t.ppf(0.975, dfr))
+        items = []
+        for i, nm in enumerate(names):
+            b, se_b = float(beta[2 + i]), float(np.sqrt(max(cov[2 + i, 2 + i], 0.0)))
+            items.append(("dózisegység" if nm == "f" else nm, b, se_b))
+        f = np.exp if ratio else (lambda v: v)
+        fmt = (lambda v: f"{v:.2f}") if ratio else (lambda v: f"{v:+.2f}")
+        what = "korrigált arány" if ratio else "korrigált különbség (transzformált skála)"
+        res["hatasmeret_szoveg"] = f"{what}: " + "; ".join(
+            f"{lab}: {"×" if ratio else ""}{fmt(f(b))} [{fmt(f(b - tcrit * sb))}–{fmt(f(b + tcrit * sb))}]" for lab, b, sb in items)
+        if len(items) == 1:
+            _, b, sb = items[0]
+            res.update({"hatasmeret_tipus": "korrigált arány" if ratio else "korrigált különbség", "hatasmeret": float(f(b)),
+                        "ci95_also": float(f(b - tcrit * sb)), "ci95_felso": float(f(b + tcrit * sb))})
+        out.append(res)
+    return out
+
+
 def kaplan_meier(t: np.ndarray, e: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Step function of the share of mice still on the plate. Returns (times, survival)."""
     t = np.asarray(t, float)
@@ -1147,6 +1236,8 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
         if comp.get("ladder", True) and not runs.empty:
             for m in metrics:
                 results.append(ladder_comparison(runs, m, comp, cfg.times))
+                if comp.get("ancova", True):
+                    results.extend(ladder_ancova(runs, m, comp, cfg.times))
         if comp.get("hotpad", True) and not hp.empty:
             for tm in cfg.times:
                 if tm in set(hp["Ido"]):
@@ -1155,11 +1246,12 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
     if not res.empty:
         # Tests that fell back to a simpler method answer a different question: their own FDR family
         fb = res["visszaeses"].fillna(False).astype(bool) if "visszaeses" in res.columns else pd.Series(False, index=res.index)
+        anc = res["elemzes"].eq("ANCOVA") if "elemzes" in res.columns else pd.Series(False, index=res.index)
         res["q"] = np.nan
-        for fam in (~fb, fb):
+        for fam in (~fb & ~anc, fb, anc & ~fb):
             if fam.any():
                 res.loc[fam, "q"] = bh_fdr(res.loc[fam, "p"].tolist())
-        res["q_csalad"] = np.where(fb, "visszaesés", "fő")
+        res["q_csalad"] = np.where(fb, "visszaesés", np.where(anc, "ANCOVA", "fő"))
 
     decisions = pd.DataFrame(dec_l + dec_h)
     for mid in miss_l:
@@ -1229,7 +1321,8 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
               "elhagyva; a hatásméret REML-becslés Wald-CI-vel; kis mintánál az elsődleges mutató p-értéke parametrikus",
               "bootstrap LRT-ből). A hibaszámok negatív binomiális GLMM-mel (log kapcsolat, állat véletlen intercept); ha a",
               "lépésszám ismert, log(lépésszám) az offset, így a modell a hibaarányt vizsgálja. Hatásméret: arányok hányadosa",
-              "95%-os CI-vel. Ha a modell nem illeszthető: állatátlagok változása, Kruskal–Wallis / Spearman.",
+              "95%-os CI-vel. Mellette ANCOVA (utó ~ alap + csoport, állatátlagokon) minden alap utáni időpontra: külön FDR-család,",
+              "korrigált különbség / arány 95%-os CI-vel. Ha a modell nem illeszthető: állatátlagok változása, Kruskal–Wallis / Spearman.",
               "Hotpad: a 20 s-os pontszám lecenzúrázott adat (20 s elérve, vagy a videó a levétel előtt véget ért), ezért",
               "Kaplan–Meier görbe és log-rank próba (dózisnál trendpróba), nem az értékek átlaga.",
               "Egy időponton belüli hotpad-különbség a kiinduló (0. napi) méréskor még nem kezeléshatás, hanem",

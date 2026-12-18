@@ -237,6 +237,64 @@ class TestLinearMixed(unittest.TestCase):
         self.assertEqual(se._boot_n({"bootstrap": 50}, {}, d), 50)
 
 
+def _baseline_data(rng: np.random.Generator, effect: float, n_per: int = 8) -> pd.DataFrame:
+    rows = []
+    for i in range(2 * n_per):
+        grp = "A" if i < n_per else "B"
+        u = rng.normal(0, 0.6)  # large between-animal spread that the baseline absorbs
+        for ido, shift in (("t0", 0.0), ("t1", effect if grp == "B" else 0.0)):
+            for _r in range(3):
+                rows.append({"Egyed_ID": f"a{i}", "Ido": ido, "Csoport": grp, "Teljes_Athaladasi_Ido_mp": float(np.exp(2.0 + u + shift + rng.normal(0, 0.1)))})
+    return pd.DataFrame(rows)
+
+
+class TestAncova(unittest.TestCase):
+    metric = {"col": "Teljes_Athaladasi_Ido_mp", "label": "Idő", "transform": "log"}
+    comp = {"name": "A vs B", "factor": "Csoport"}
+
+    def test_adjusted_effect_and_power_over_the_interaction(self) -> None:
+        d = _baseline_data(np.random.default_rng(6), effect=0.25)
+        rows = se.ladder_ancova(d, self.metric, self.comp, ["t0", "t1"])
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertIn("ANCOVA", r["modszer"])
+        self.assertIn("alap: t0", r["mutato"])
+        self.assertAlmostEqual(np.log(r["hatasmeret"]), 0.25, delta=0.12)
+        self.assertLess(r["ci95_also"], r["hatasmeret"])
+        self.assertLess(r["hatasmeret"], r["ci95_felso"])
+        self.assertLess(r["p"], 0.01)
+
+    def test_null_and_matches_manual_regression(self) -> None:
+        d = _baseline_data(np.random.default_rng(2), effect=0.0)
+        r = se.ladder_ancova(d, self.metric, self.comp, ["t0", "t1"])[0]
+        self.assertGreater(r["p"], 0.05)
+        # same F test with scipy: post ~ base + group
+        am = d.assign(y=np.log(d["Teljes_Athaladasi_Ido_mp"])).groupby(["Egyed_ID", "Ido", "Csoport"], as_index=False)["y"].mean()
+        w = am[am.Ido == "t0"].merge(am[am.Ido == "t1"], on=["Egyed_ID", "Csoport"], suffixes=("_b", "_p"))
+        X = np.column_stack([np.ones(len(w)), w["y_b"], (w["Csoport"] == "B").astype(float)])
+        beta, *_ = np.linalg.lstsq(X, w["y_p"], rcond=None)
+        n = len(w)
+        t_stat = beta[2] / np.sqrt(((w["y_p"] - X @ beta) ** 2).sum() / (n - 3) * np.linalg.inv(X.T @ X)[2, 2])
+        self.assertAlmostEqual(r["p"], 2 * stats_t_sf(abs(t_stat), n - 3), places=6)
+
+    def test_no_baseline_no_rows(self) -> None:
+        d = _baseline_data(np.random.default_rng(2), effect=0.0)
+        self.assertEqual(se.ladder_ancova(d[d.Ido == "t1"], self.metric, self.comp, ["t0", "t1"]), [])
+
+    def test_numeric_factor(self) -> None:
+        d = _baseline_data(np.random.default_rng(6), effect=0.4)
+        d["Dozis"] = d["Csoport"].map({"A": 0, "B": 5})
+        r = se.ladder_ancova(d, self.metric, {"name": "dózis", "factor": "Dozis", "type": "numeric"}, ["t0", "t1"])[0]
+        self.assertLess(r["p"], 0.01)
+        self.assertIn("dózisegység", r["hatasmeret_szoveg"])
+
+
+def stats_t_sf(x: float, df: int) -> float:
+    from scipy import stats as sps
+
+    return float(sps.t.sf(x, df))
+
+
 @unittest.skipUnless(HAS_MPL, "matplotlib needed for the report")
 class TestRound(unittest.TestCase):
     def setUp(self) -> None:
