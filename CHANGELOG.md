@@ -2,6 +2,9 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.27
+- Ladder mean speed (`Atlagsebesseg_cm_mp`, `Atlagsebesseg_px_mp`) is now the gate distance divided by the transit time. Before, it was the length of the smoothed trajectory divided by the time, which also counted the detector's jitter and so rose with the frame rate and resolution; the path length stays in `Megtett_Ut_*`. Results from earlier versions are therefore not directly comparable in speed. Per run the engine also holds the net (start to end) and the path-based speed. The pixel-based sway term of the movement-irregularity index follows the video's scale. The jerk score was never part of the statistics and stays a descriptive value only
+
 ## v1.6.26
 - Frame step from the frame rate: the new default step (`--stride 0`, also in the settings) analyses about 60 frames per second whatever the camera recorded: 30 and 60 fps are read frame by frame (before: every second frame), 120 fps every second, 240 fps every fourth. A fixed step above 1 on a recording below 60 fps now logs a warning with the resulting time resolution. Ladder, moving-camera and hot plate analyses all use it
 

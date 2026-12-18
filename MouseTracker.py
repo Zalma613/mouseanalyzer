@@ -6822,9 +6822,18 @@ class PerVideoIDTrackerApp:
                                     else:
                                         vel_arr = np.array(step_speeds_cm_s, dtype=np.float64)
 
-                                    avg_speed_px_s = (path_len_px / transit_time) if transit_time > 0 else 0.0
+                                    # Mean speed = gate distance / transit time. The length of the smoothed
+                                    # trajectory also counts the detector's jitter (it grows with fps and
+                                    # resolution), so it is kept only as the path-based speed.
+                                    path_speed_px_s = (path_len_px / transit_time) if transit_time > 0 else 0.0
                                     path_len_cm = path_len_px / max(0.01, px_per_cm)
-                                    avg_speed_cm_s = avg_speed_px_s / max(0.01, px_per_cm)
+                                    path_speed_cm_s = path_speed_px_s / max(0.01, px_per_cm)
+                                    if transit_time > 0 and float(_gate_dist_cm) > 0:
+                                        avg_speed_cm_s = float(_gate_dist_cm) / transit_time
+                                        avg_speed_px_s = avg_speed_cm_s * max(0.01, px_per_cm)
+                                    else:
+                                        avg_speed_px_s, avg_speed_cm_s = path_speed_px_s, path_speed_cm_s
+                                    net_speed_cm_s = (abs(float(sm_xs[-1] - sm_xs[0])) / max(0.01, px_per_cm) / transit_time) if (transit_time > 0 and n_pts >= 2) else 0.0
                                     max_speed_cm_s = max_speed_px_s / max(0.01, px_per_cm)
 
                                     if len(vel_arr) >= 4:
@@ -6886,6 +6895,8 @@ class PerVideoIDTrackerApp:
                                         "max_speed_px_s": max_speed_px_s,
                                         "path_len_cm": path_len_cm,
                                         "avg_speed_cm_s": avg_speed_cm_s,
+                                        "path_speed_cm_s": path_speed_cm_s,
+                                        "net_speed_cm_s": net_speed_cm_s,
                                         "max_speed_cm_s": max_speed_cm_s
                                     })
 
@@ -7165,7 +7176,7 @@ class PerVideoIDTrackerApp:
                         + 3.5 * micro_hes_cnt
                         + 8.0 * freeze_count
                         + 2.5 * nose_peeks
-                        + 2.0 * max(0.0, postural_sway_px - 1.2)
+                        + 2.0 * max(0.0, postural_sway_px / px_scale(px_per_cm) - 1.2)  # sway in pixels at the 20 px/cm reference
                         + 0.45 * jerk_score
                         + 12.0 * minor_slips_cnt
                         + 22.0 * deep_falls_cnt
