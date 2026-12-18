@@ -1,0 +1,41 @@
+name: Auto tag
+
+# After every push to main: read the newest version heading of CHANGELOG.md (## vX.Y.Z). If that tag does not exist
+# yet, create it on this commit and start the release build for it. An existing tag is never moved or overwritten.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: auto-tag
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the version tag if it is missing and start the build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG=$(grep -m1 -oE '^##[[:space:]]+v[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+')
+          if [ -z "${TAG}" ]; then
+            echo "No version heading found in CHANGELOG.md; nothing to tag."
+            exit 0
+          fi
+          if gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            echo "${TAG} already exists; leaving it where it is."
+            exit 0
+          fi
+          gh api "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}"
+          echo "Created ${TAG} at ${GITHUB_SHA}."
+          # A tag created with GITHUB_TOKEN does not start other workflows, so start the build on the tag directly.
+          gh workflow run build.yml --ref "${TAG}"
