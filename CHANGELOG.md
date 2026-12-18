@@ -2,6 +2,9 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.24
+- Statistics: a pre-chosen primary endpoint (`primary` in the round config: a ladder measure column or `hotpad`). Its time x group test is marked `elsodleges` in `statisztika.csv`, forms its own FDR family (`q_csalad = elsődleges`; the other measures are corrected among themselves and are exploratory) and opens the report in a section of its own. Without a choice the report says that nothing is confirmatory. The small-sample bootstrap p applies to the chosen primary measure
+
 ## v1.6.23
 - Statistics, hot plate: every per-time group comparison now also reports the hazard ratio with a 95% CI (Cox model; above 1 = the reaction comes sooner) next to the log-rank p
 - With two or more exposure times a stratified Cox model tests the time x group interaction: each exposure time has its own baseline hazard (so learning or tolerance shared by all groups is not read as a treatment effect) and the standard errors are cluster-robust per animal, which takes the place of a frailty term. The group effect at the last exposure is reported as a hazard ratio. A comparison that mixes score caps is still refused
