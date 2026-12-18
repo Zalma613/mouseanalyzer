@@ -6,6 +6,21 @@ import numpy as np
 
 import MouseTracker as mt
 
+try:
+    import tkinter as tk
+
+    import MouseTrackerGUI as gui
+except ImportError:  # no tkinter (e.g. a minimal Linux Python): the GUI tests skip, the engine tests still run
+    gui = None
+
+    class tk:  # noqa: N801 - minimal stand-in so the skip path (``except tk.TclError``) keeps working
+        class TclError(Exception):
+            pass
+
+        @staticmethod
+        def Tk():
+            raise tk.TclError("tkinter is not installed")
+
 
 class TestCloudVideoResolverSecurity(unittest.TestCase):
     """Tests SSRF/scheme validation, trusted hostname verification, and URL transformations."""
@@ -796,15 +811,15 @@ class TestReviewAndRefactoringImprovements(unittest.TestCase):
 
     def test_responsive_layout_modes_and_hysteresis(self):
         try:
-            root = mt.tk.Tk()
+            root = tk.Tk()
             root.withdraw()
-        except mt.tk.TclError:
+        except tk.TclError:
             self.skipTest("Tk display not available in headless environment")
             return
 
         try:
             with unittest.mock.patch.object(mt.ParallelYoloOpenCVEngine, "_init_yolo", return_value=None):
-                app = mt.PerVideoIDTrackerApp(root)
+                app = gui.PerVideoIDTrackerGUI(root)
 
             # Propagation locks must be active to prevent section jumping when child texts change
             self.assertFalse(app.list_outer.pack_propagate())
@@ -875,7 +890,7 @@ class TestReviewAndRefactoringImprovements(unittest.TestCase):
         finally:
             try:
                 root.destroy()
-            except mt.tk.TclError:
+            except tk.TclError:
                 pass
 
     @staticmethod
@@ -1055,9 +1070,11 @@ class TestWindowsPlatformCompatibility(unittest.TestCase):
             fake_windll_fallback.user32.SetProcessDPIAware.assert_called_once()
 
     def test_windows_apply_window_icon_and_unicode_fallback(self):
+        if gui is None:
+            self.skipTest("tkinter is not installed")
         fake_root = unittest.mock.MagicMock()
-        with unittest.mock.patch.object(mt.sys, "platform", "win32"):
-            mt.apply_window_icon(fake_root)
+        with unittest.mock.patch.object(gui.sys, "platform", "win32"):
+            gui.apply_window_icon(fake_root)
             fake_root.iconbitmap.assert_called_once()
             arg_ico = fake_root.iconbitmap.call_args.kwargs.get("default", "")
             self.assertTrue(arg_ico.endswith("icon.ico"))
@@ -1069,13 +1086,13 @@ class TestWindowsPlatformCompatibility(unittest.TestCase):
             _ok, png_buf = mt.cv2.imencode(".png", dummy_img)
             png_buf.tofile(unicode_ico)
             fake_root_fb = unittest.mock.MagicMock()
-            fake_root_fb.iconbitmap.side_effect = mt.tk.TclError("iconbitmap failed")
+            fake_root_fb.iconbitmap.side_effect = tk.TclError("iconbitmap failed")
             with (
-                unittest.mock.patch.object(mt.sys, "platform", "win32"),
-                unittest.mock.patch.object(mt, "get_resource_path", return_value=unicode_ico),
-                unittest.mock.patch.object(mt.tk, "PhotoImage", return_value="fake_photo") as mock_photo,
+                unittest.mock.patch.object(gui.sys, "platform", "win32"),
+                unittest.mock.patch.object(gui, "get_resource_path", return_value=unicode_ico),
+                unittest.mock.patch.object(gui.tk, "PhotoImage", return_value="fake_photo") as mock_photo,
             ):
-                mt.apply_window_icon(fake_root_fb)
+                gui.apply_window_icon(fake_root_fb)
                 mock_photo.assert_called_once()
                 fake_root_fb.iconphoto.assert_called_once_with(True, "fake_photo")
 
@@ -1101,8 +1118,10 @@ class TestWindowsPlatformCompatibility(unittest.TestCase):
                 self.assertEqual(resolved_ico, bundled_ico)
 
     def test_windows_open_results_folder_and_onedrive_documents(self):
+        if gui is None:
+            self.skipTest("tkinter is not installed")
         with tempfile.TemporaryDirectory() as tmpdir:
-            app = mt.PerVideoIDTrackerApp.__new__(mt.PerVideoIDTrackerApp)
+            app = gui.PerVideoIDTrackerGUI.__new__(gui.PerVideoIDTrackerGUI)
             app.output_base_dir = os.path.join(tmpdir, "Kimenet_Árvíztűrő")
             mock_startfile = unittest.mock.MagicMock()
             with (
@@ -1250,6 +1269,8 @@ class TestWindowsPlatformCompatibility(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(subj_dir, "egyed_Mouse_Sim_01_futas_1_lenyulas_1.jpg")))
 
     def test_per_video_calibration_workflow_and_custom_calib_application(self):
+        if gui is None:
+            self.skipTest("tkinter is not installed")
         """Verifies that var_per_video_calib prompts for each video (or applies to remaining) and process_single_video uses each video's custom_calib."""
         with tempfile.TemporaryDirectory(prefix="PerVidCalib_") as tmpdir:
             v1_path = os.path.join(tmpdir, "Vid_1.mp4")
@@ -1267,7 +1288,7 @@ class TestWindowsPlatformCompatibility(unittest.TestCase):
                     writer.write(frm)
                 writer.release()
 
-            app = mt.PerVideoIDTrackerApp.__new__(mt.PerVideoIDTrackerApp)
+            app = gui.PerVideoIDTrackerGUI.__new__(gui.PerVideoIDTrackerGUI)
             app.lang = "en"
             app.output_base_dir = output_dir
             app.is_running = True
@@ -1465,14 +1486,14 @@ class TestWindowsPlatformCompatibility(unittest.TestCase):
             self.assertNotIn(ign_out, found)
 
             try:
-                root = mt.tk.Tk()
+                root = tk.Tk()
                 root.withdraw()
-            except mt.tk.TclError:
+            except tk.TclError:
                 self.skipTest("Tk display not available")
                 return
             try:
                 with unittest.mock.patch.object(mt.ParallelYoloOpenCVEngine, "_init_yolo", return_value=None):
-                    app = mt.PerVideoIDTrackerApp(root)
+                    app = gui.PerVideoIDTrackerGUI(root)
                 added = app._append_video_list(found, root_dir=tmp)
                 self.assertEqual(added, 3)
                 ids = [it["id"] for it in app.video_data]
@@ -1495,14 +1516,14 @@ class TestWindowsPlatformCompatibility(unittest.TestCase):
 
     def test_three_mode_selector_exclusivity_and_clinical_theme(self):
         try:
-            root = mt.tk.Tk()
+            root = tk.Tk()
             root.withdraw()
-        except mt.tk.TclError:
+        except tk.TclError:
             self.skipTest("Tk display not available")
             return
         try:
             with unittest.mock.patch.object(mt.ParallelYoloOpenCVEngine, "_init_yolo", return_value=None):
-                app = mt.PerVideoIDTrackerApp(root)
+                app = gui.PerVideoIDTrackerGUI(root)
             self.assertEqual(app.PALETTE["bg_main"], "#EEF2F6")
             self.assertEqual(app.PALETTE["bg_card"], "#FFFFFF")
 
@@ -1524,7 +1545,7 @@ class TestWindowsPlatformCompatibility(unittest.TestCase):
 
             app.open_advanced_settings_dialog()
             for w in app.root.winfo_children():
-                if isinstance(w, mt.tk.Toplevel):
+                if isinstance(w, tk.Toplevel):
                     w.destroy()
             app.toggle_language()
             app.toggle_language()

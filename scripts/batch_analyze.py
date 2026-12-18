@@ -33,8 +33,6 @@ import numpy as np
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_DIR)
-import tkinter as tk  # noqa: E402
-
 import MouseTracker as mt  # noqa: E402
 
 VIDEO_EXTS = (".mov", ".mp4", ".avi", ".mkv", ".m4v", ".mts", ".m2ts")
@@ -240,9 +238,7 @@ def main():
             elif e == "Minden_Egyed_Meresi_Adatai.csv":
                 os.remove(p)
 
-    root = tk.Tk()
-    root.withdraw()
-    app = mt.PerVideoIDTrackerApp(root)
+    app = mt.PerVideoIDTrackerApp()  # fej nélküli munkamenet: nincs szükség Tk-ablakra
     app.output_base_dir = out_dir
     app.var_enable_review.set(False)
     app.var_auto_calib.set(not args.moving_camera)
@@ -306,7 +302,6 @@ def main():
     app.hybrid_locator.stop()
     with open(os.path.join(out_dir, "utolso_kalibracio.json"), "w", encoding="utf-8") as f:
         json.dump(app._build_profile_dict(), f, indent=4, ensure_ascii=False)
-    root.destroy()
 
     rebuild_master_csv(out_dir)
 

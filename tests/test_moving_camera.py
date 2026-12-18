@@ -5,7 +5,20 @@ import unittest
 import cv2
 import numpy as np
 
-import MouseTracker as mt
+try:
+    import tkinter as tk
+
+    import MouseTrackerGUI as gui
+except ImportError:  # no tkinter (e.g. a minimal Linux Python): the GUI tests skip, the engine tests still run
+    gui = None
+
+    class tk:  # noqa: N801 - minimal stand-in so the skip path (``except tk.TclError``) keeps working
+        class TclError(Exception):
+            pass
+
+        @staticmethod
+        def Tk():
+            raise tk.TclError("tkinter is not installed")
 import moving_camera_engine as mce
 
 
@@ -192,14 +205,13 @@ class TestMovingCameraEngine(unittest.TestCase):
             self.assertGreater(run["avg_speed_cm_s"], 20.0)
 
     def test_mousetracker_moving_camera_profile_roundtrip(self):
-        import tkinter as tk
         try:
             root = tk.Tk()
             root.withdraw()
         except tk.TclError:
             self.skipTest("No display available for Tk")
         try:
-            app = mt.PerVideoIDTrackerApp(root)
+            app = gui.PerVideoIDTrackerGUI(root)
             self.assertFalse(app.var_moving_camera.get())
             self.assertEqual(app.var_ladder_model_path.get(), "")
             app.var_moving_camera.set(True)

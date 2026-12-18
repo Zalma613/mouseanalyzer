@@ -63,7 +63,8 @@ A high-performance, multi-threaded scientific desktop workstation for automated 
 ├── ladder_geometry.py                 # Calibrated ladder geometry & orthographic panorama engine
 ├── moving_camera_engine.py            # Panning ladder cylindrical panorama & drift engine
 ├── LICENSE                            # MIT License
-├── MouseTracker.py                    # Main GUI workstation & core tracking engine
+├── MouseTracker.py                    # Headless analysis engine (no tkinter needed): queue, tracking, export
+├── MouseTrackerGUI.py                 # Tk workstation window on top of the engine
 └── README.md                          # Documentation
 ```
 
@@ -95,8 +96,10 @@ pip install opencv-python numpy numba ultralytics torch torchvision pillow yt-dl
 Launch the workstation:
 
 ```bash
-python MouseTracker.py
+python MouseTrackerGUI.py   # (python MouseTracker.py does the same)
 ```
+
+The analysis engine itself needs no display and no tkinter: `import MouseTracker as mt; app = mt.PerVideoIDTrackerApp()` gives a headless session (this is what the batch scripts and MouseKinetics Studio use).
 
 Headless CLI batch pipelines (Moving-Camera + Overhead Drift & Hotpad):
 
@@ -114,7 +117,7 @@ python -m unittest discover -s tests -v
 Run static analysis / linting (`ruff`):
 
 ```bash
-ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py stats_engine.py scripts/statisztika_jelentes.py tests/test_stats_engine.py
+ruff check --select E9,F,B MouseTracker.py MouseTrackerGUI.py tests/test_headless_session.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py stats_engine.py scripts/statisztika_jelentes.py tests/test_stats_engine.py
 ```
 
 ---
