@@ -2292,7 +2292,7 @@ def _merge_dips_in_run(
     merged = []
     eff_cd = max(0.32, float(dip_cooldown_sec))
     eff_md = max(18, int(dip_min_dist_px))
-    last_sec = -999.0
+    last_sec_by_limb: dict[str, float] = {}
 
     for cand in dip_records:
         cur_sec = float(cand["sec"])
@@ -2304,18 +2304,22 @@ def _merge_dips_in_run(
         )
         cand["_peak_score"] = peak_score
 
-        if merged:
-            prev = merged[-1]
+        # Only dips of the same limb merge: a fore and a hind paw at one rung are two faults
+        limb = str(cand.get("dlc_subcode") or cand.get("dlc_code") or "")
+        prev_idx = next((i for i in range(len(merged) - 1, -1, -1)
+                         if str(merged[i].get("dlc_subcode") or merged[i].get("dlc_code") or "") == limb), None)
+        if prev_idx is not None:
+            prev = merged[prev_idx]
             dt_prev = cur_sec - float(prev["sec"])
-            dt_active = cur_sec - last_sec
+            dt_active = cur_sec - last_sec_by_limb.get(limb, -999.0)
             dx_prev = abs(wx - float(prev.get("world_x", prev["x"])))
             if (dt_active < eff_cd) or (dx_prev < max(50, int(eff_md * 1.5)) and dt_prev < max(2.5, eff_cd * 4.0)):
-                last_sec = cur_sec
+                last_sec_by_limb[limb] = cur_sec
                 if peak_score > prev.get("_peak_score", -999.0):
-                    merged[-1] = cand
+                    merged[prev_idx] = cand
                 continue
 
-        last_sec = cur_sec
+        last_sec_by_limb[limb] = cur_sec
         merged.append(cand)
 
     return merged
