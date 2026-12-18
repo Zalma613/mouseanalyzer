@@ -136,6 +136,7 @@ class RoundConfig:
     comparisons: list[dict[str, Any]] = field(default_factory=list)
     covariate_cols: dict[str, str] = field(default_factory=dict)  # time -> numeric column of the animal table
     seed: int = 2026
+    primary: str = ""  # pre-chosen primary endpoint: a ladder measure column (e.g. "Hibas_Lepes_Db") or "hotpad"; empty = none chosen
 
     @classmethod
     def load(cls, path: Path) -> "RoundConfig":
@@ -297,7 +298,7 @@ def ladder_comparison(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str
     d["y"] = _transform(d[metric["col"]], metric.get("transform", "none"))
     d = d.dropna(subset=["y", factor])
     res: dict[str, Any] = {"teszt": "létra", "osszehasonlitas": comp["name"], "mutato": metric["label"],
-                           "n_allat": int(d["Egyed_ID"].nunique()), "n_futas": int(len(d)), "modszer": "kevés adat", "p": np.nan}
+                           "mutato_kod": metric["col"], "n_allat": int(d["Egyed_ID"].nunique()), "n_futas": int(len(d)), "modszer": "kevés adat", "p": np.nan}
     # only time points where every group was measured (e.g. one group not filmed at baseline)
     n_lv = d[factor].nunique()
     present_times = [t for t in times if d.loc[d["Ido"] == t, factor].nunique() == n_lv]
@@ -802,7 +803,7 @@ def ladder_ancova(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str, An
     for t in [x for x in present if x != base_t]:
         w = am[am["Ido"] == base_t][["Egyed_ID", "y", "f"]].rename(columns={"y": "base"}).merge(
             am[am["Ido"] == t][["Egyed_ID", "y"]].rename(columns={"y": "post"}), on="Egyed_ID").dropna()
-        res: dict[str, Any] = {"teszt": "létra", "osszehasonlitas": comp["name"], "mutato": f"{metric['label']} — ANCOVA ({t}, alap: {base_t})",
+        res: dict[str, Any] = {"teszt": "létra", "osszehasonlitas": comp["name"], "mutato": f"{metric['label']} — ANCOVA ({t}, alap: {base_t})", "mutato_kod": metric["col"],
                                "n_allat": int(len(w)), "n_futas": int(len(w)), "modszer": "kevés adat", "p": np.nan, "elemzes": "ANCOVA"}
         if ftype == "numeric":
             fv = pd.to_numeric(w["f"], errors="coerce")
@@ -1322,6 +1323,36 @@ def _table_pages(df: pd.DataFrame, title: str, per_page: int = 34):
     return figs
 
 
+def _primary_rows(res: pd.DataFrame, primary: str) -> pd.Series:
+    """Rows of the pre-chosen primary endpoint: its time x group test (not the ANCOVA companion).
+
+    Hot plate: the repeated-exposure Cox interaction when there is one, else the per-time comparisons."""
+    mark = pd.Series(False, index=res.index)
+    if not primary:
+        return mark
+    if primary == "hotpad":
+        hp = res["teszt"].eq("hotpad")
+        inter = hp & (res["elemzes"].eq("Cox") if "elemzes" in res.columns else False)
+        return inter if inter.any() else hp
+    code = res["mutato_kod"] if "mutato_kod" in res.columns else pd.Series("", index=res.index)
+    anc = res["elemzes"].eq("ANCOVA") if "elemzes" in res.columns else pd.Series(False, index=res.index)
+    return res["teszt"].eq("létra") & code.eq(primary) & ~anc
+
+
+def _primary_report_lines(res: pd.DataFrame, primary: str, metrics: list[dict[str, Any]]) -> list[str]:
+    if not primary:
+        return ["## Elsődleges végpont", "Nincs előre rögzített elsődleges végpont: minden eredmény feltáró jellegű.", ""]
+    label = "Hotpad: lapon töltött idő" if primary == "hotpad" else next((m["label"] for m in metrics if m["col"] == primary), primary)
+    lines = ["## Elsődleges végpont (a futtatás előtt rögzítve)", f"{label}. Saját FDR-család; a többi mutató külön családban, feltáró jellegű."]
+    if not res.empty and "elsodleges" in res.columns:
+        for _, r in res[res["elsodleges"]].iterrows():
+            eff = f"; {r['hatasmeret_szoveg']}" if isinstance(r.get("hatasmeret_szoveg"), str) and r.get("hatasmeret_szoveg") else ""
+            p = "–" if pd.isna(r["p"]) else f"{r['p']:.3f}"
+            q = "–" if pd.isna(r["q"]) else f"{r['q']:.3f}"
+            lines.append(f"  • {r['osszehasonlitas']}: p={p}, q={q}{eff}")
+    return [*lines, ""]
+
+
 def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
     """Build tables, statistics, figures and the PDF report of one round. Returns a summary dict."""
     import matplotlib  # noqa: PLC0415
@@ -1331,6 +1362,8 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
     from matplotlib.backends.backend_pdf import PdfPages  # noqa: PLC0415
 
     metrics = metrics or LADDER_METRICS
+    # only an endpoint chosen in the config is primary (no choice = nothing is confirmatory); the default flag is a hint for the UI
+    metrics = [{**m, "primary": bool(cfg.primary) and m["col"] == cfg.primary} for m in metrics]
     out_dir = Path(out_dir)
     (out_dir / "abrak").mkdir(parents=True, exist_ok=True)
     animals = load_animals(cfg)
@@ -1360,14 +1393,16 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
                 results.append(inter)
     res = pd.DataFrame(results)
     if not res.empty:
+        res["elsodleges"] = _primary_rows(res, cfg.primary)
         # Tests that fell back to a simpler method answer a different question: their own FDR family
         fb = res["visszaeses"].fillna(False).astype(bool) if "visszaeses" in res.columns else pd.Series(False, index=res.index)
         anc = res["elemzes"].eq("ANCOVA") if "elemzes" in res.columns else pd.Series(False, index=res.index)
+        prim = res["elsodleges"] & ~fb
         res["q"] = np.nan
-        for fam in (~fb & ~anc, fb, anc & ~fb):
+        for fam in (prim, ~fb & ~anc & ~prim, fb, anc & ~fb & ~prim):
             if fam.any():
                 res.loc[fam, "q"] = bh_fdr(res.loc[fam, "p"].tolist())
-        res["q_csalad"] = np.where(fb, "visszaesés", np.where(anc, "ANCOVA", "fő"))
+        res["q_csalad"] = np.where(prim, "elsődleges", np.where(fb, "visszaesés", np.where(anc, "ANCOVA", "fő")))
 
     decisions = pd.DataFrame(dec_l + dec_h)
     for mid in miss_l:
@@ -1417,8 +1452,10 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
     nom = res[(res["p"] < 0.05) & ~((res["q"] < 0.05) & ~fb_rows)] if not res.empty else res
     note_file = out_dir / "_terv_jegyzet.txt"  # written by the studio: how the settings relate to the locked analysis plan
     plan_note = note_file.read_text(encoding="utf-8").strip().splitlines() if note_file.is_file() else []
+    prim_lines = _primary_report_lines(res, cfg.primary, metrics)
     lines = [f"Kör: {cfg.name}   ·   statisztikai modul v{STATS_ENGINE_VERSION}", "",
              *(plan_note + [""] if plan_note else []),
+             *prim_lines,
              "## Adatok",
              "Létra (állatok száma időpontonként): " + ", ".join(f"{t}: {n}" for t, n in n_l.items()),
              "Hotpad (állatok száma időpontonként): " + ", ".join(f"{t}: {n}" for t, n in n_h.items()),
@@ -1462,7 +1499,7 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
         for _, f in figs:
             pdf.savefig(f)
     plt.close("all")
-    return {"runs": len(runs), "hotpad": len(hp), "tests": len(res), "significant_q05": int(len(sig)),
+    return {"runs": len(runs), "hotpad": len(hp), "primary": cfg.primary, "tests": len(res), "significant_q05": int(len(sig)),
             "nominal_p05": int(len(nom)), "validation_videos": int(len(val)), "decisions": int(len(decisions))}
 
 

@@ -383,6 +383,39 @@ class TestRound(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_primary_endpoint_has_its_own_family_and_a_report_section(self) -> None:
+        cfg = se.RoundConfig.load(self.tmp / "statisztika_config.json")
+        cfg.primary = "Teljes_Athaladasi_Ido_mp"
+        cfg.comparisons = [{**cfg.comparisons[0], "bootstrap": 20}]
+        out = self.tmp / "ki_primer"
+        metrics = [m for m in se.LADDER_METRICS if m["col"] in ("Teljes_Athaladasi_Ido_mp", "Mancs_Labhiba_Db")]
+        summ = se.run_round(cfg, out, metrics=metrics)
+        self.assertEqual(summ["primary"], "Teljes_Athaladasi_Ido_mp")
+        res = pd.read_csv(out / "statisztika.csv", sep=";")
+        prim = res[res["elsodleges"]]
+        self.assertEqual(len(prim), 1)
+        self.assertTrue(prim["mutato"].str.startswith("Teljes").all())
+        self.assertEqual(set(prim["q_csalad"]), {"elsődleges"})
+        self.assertNotIn("elsődleges", set(res.loc[~res["elsodleges"], "q_csalad"]))
+        self.assertAlmostEqual(float(prim["q"].iloc[0]), float(prim["p"].iloc[0]))  # a single primary test: q = p
+        self.assertIn("bootstrap", prim["modszer"].iloc[0])
+
+    def test_no_chosen_primary_means_nothing_is_confirmatory(self) -> None:
+        cfg = se.RoundConfig.load(self.tmp / "statisztika_config.json")
+        out = self.tmp / "ki_nincs"
+        se.run_round(cfg, out, metrics=[m for m in se.LADDER_METRICS if m["col"] == "Teljes_Athaladasi_Ido_mp"])
+        res = pd.read_csv(out / "statisztika.csv", sep=";")
+        self.assertFalse(res["elsodleges"].any())
+        self.assertNotIn("elsődleges", set(res["q_csalad"]))
+
+    def test_hotpad_primary_marks_the_hotpad_rows(self) -> None:
+        res = pd.DataFrame([{"teszt": "létra", "mutato_kod": "x", "elemzes": None}, {"teszt": "hotpad", "mutato_kod": None, "elemzes": None},
+                            {"teszt": "hotpad", "mutato_kod": None, "elemzes": "Cox"}])
+        self.assertEqual(se._primary_rows(res, "hotpad").tolist(), [False, False, True])  # the repeated-exposure test when there is one
+        self.assertEqual(se._primary_rows(res.iloc[:2], "hotpad").tolist(), [False, True])
+        self.assertEqual(se._primary_rows(res, "x").tolist(), [True, False, False])
+        self.assertEqual(se._primary_rows(res, "").tolist(), [False, False, False])
+
     def test_round_report(self) -> None:
         cfg = se.RoundConfig.load(self.tmp / "statisztika_config.json")
         out = self.tmp / "ki"
