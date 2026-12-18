@@ -1129,7 +1129,7 @@ class TestHotpadEngine(unittest.TestCase):
             "t0_sec": 2.0, "t_end_sec": 16.5, "duration_s": 25.0, "cutoff_sec": 30.0, "cutoff_reached": False,
             "events": [ev(hpe.EVENT_REARING, 5.0), ev(hpe.EVENT_PAW_LICKING, 15.2)],
         }
-        sm = hpe.recompute_hotpad_timings(dict(base))["summary"]
+        sm = hpe.recompute_hotpad_timings(dict(base, latency_mode="removal"))["summary"]
         self.assertAlmostEqual(sm["animal_time_s"], 14.5)
         self.assertEqual(sm["animal_time_source"], "Kivétel")
         self.assertAlmostEqual(sm["pre_removal_reaction_rel_s"], 13.2)
@@ -1138,20 +1138,60 @@ class TestHotpadEngine(unittest.TestCase):
         self.assertAlmostEqual(sm_r["animal_time_s"], 13.2)
         self.assertIn("Lábnyalogatás", sm_r["animal_time_source"])
 
-        # No reaction within the 3 s pre-removal window -> falls back to removal time
+        # No nociceptive reaction within the 3 s pre-removal window -> falls back to removal time
         far = dict(base, latency_mode="reaction", events=[ev(hpe.EVENT_REARING, 5.0)])
         self.assertAlmostEqual(hpe.recompute_hotpad_timings(far)["summary"]["animal_time_s"], 14.5)
 
-        # A bout that began 3.9 s before the removal and is still going on counts; a 12 s climb does not
+        # Rearing never ends the latency, even when it is going on at the removal
         ongoing = dict(base, latency_mode="reaction", events=[
             {"type_code": hpe.EVENT_REARING, "start_video_s": 12.6, "end_video_s": 16.4, "peak_video_s": 14.0, "valid": True}])
-        self.assertAlmostEqual(hpe.recompute_hotpad_timings(ongoing)["summary"]["animal_time_s"], 10.6)
+        self.assertAlmostEqual(hpe.recompute_hotpad_timings(ongoing)["summary"]["animal_time_s"], 14.5)
+        # A paw-licking bout that began 3.9 s before the removal and is still going on counts; a 12 s one does not
+        ongoing_lick = dict(base, latency_mode="reaction", events=[
+            {"type_code": hpe.EVENT_PAW_LICKING, "start_video_s": 12.6, "end_video_s": 16.4, "peak_video_s": 14.0, "valid": True}])
+        self.assertAlmostEqual(hpe.recompute_hotpad_timings(ongoing_lick)["summary"]["animal_time_s"], 10.6)
         climb = dict(base, latency_mode="reaction", events=[
-            {"type_code": hpe.EVENT_REARING, "start_video_s": 4.0, "end_video_s": 16.4, "peak_video_s": 9.0, "valid": True}])
+            {"type_code": hpe.EVENT_PAW_LICKING, "start_video_s": 4.0, "end_video_s": 16.4, "peak_video_s": 9.0, "valid": True}])
         self.assertAlmostEqual(hpe.recompute_hotpad_timings(climb)["summary"]["animal_time_s"], 14.5)
 
         cut = dict(base, t_end_sec=32.0, cutoff_reached=True, latency_mode="reaction", score_cap_sec=0)
         self.assertAlmostEqual(hpe.recompute_hotpad_timings(cut)["summary"]["animal_time_s"], 30.0)
+
+    def test_first_nociceptive_is_the_default_latency(self):
+        def ev(code, st):
+            return {"type_code": code, "start_video_s": st, "end_video_s": st + 0.8, "peak_video_s": st + 0.4, "valid": True}
+        self.assertEqual(hpe.DEFAULT_LATENCY_MODE, hpe.LATENCY_MODE_FIRST_NOCI)
+        # hand-timed 11.85 s, removal 14.6 s: the first paw lick (11.9 s) is much closer than the removal
+        res = {
+            "t0_sec": 0.0, "t_end_sec": 14.6, "duration_s": 25.0, "cutoff_sec": 30.0, "cutoff_reached": False,
+            "events": [ev(hpe.EVENT_REARING, 4.0), ev(hpe.EVENT_PAW_LICKING, 11.9), ev(hpe.EVENT_JUMP_FLINCH, 13.0)],
+        }
+        sm = hpe.recompute_hotpad_timings(res)["summary"]
+        self.assertAlmostEqual(sm["animal_time_s"], 11.9)
+        self.assertIn("Első nociceptív", sm["animal_time_source"])
+        self.assertAlmostEqual(sm["removal_latency_s"], 14.6)
+        self.assertEqual(sm["latency_mode"], hpe.LATENCY_MODE_FIRST_NOCI)
+        self.assertFalse(sm["latency_needs_review"])
+        self.assertLess(abs(sm["animal_time_s"] - 11.85), abs(sm["removal_latency_s"] - 11.85))
+        self.assertEqual(sm["warnings"], "")
+
+    def test_first_nociceptive_flags_large_gap_and_missing_reaction(self):
+        def ev(code, st):
+            return {"type_code": code, "start_video_s": st, "end_video_s": st + 0.8, "peak_video_s": st + 0.4, "valid": True}
+        base = {"t0_sec": 0.0, "t_end_sec": 14.6, "duration_s": 25.0, "cutoff_sec": 30.0, "cutoff_reached": False}
+        gap = hpe.recompute_hotpad_timings(dict(base, events=[ev(hpe.EVENT_PAW_LICKING, 6.0)]))["summary"]
+        self.assertAlmostEqual(gap["animal_time_s"], 6.0)
+        self.assertIn("ellenőrizd", gap["warnings"])
+        # only rearing before the removal: not silently "removal = latency"
+        none = hpe.recompute_hotpad_timings(dict(base, events=[ev(hpe.EVENT_REARING, 6.0)]))["summary"]
+        self.assertAlmostEqual(none["animal_time_s"], 14.6)
+        self.assertEqual(none["animal_time_source"], hpe.LATENCY_SOURCE_REMOVAL_NO_REACTION)
+        self.assertTrue(none["latency_needs_review"])
+        self.assertIn("kézi döntés", none["warnings"])
+        # cutoff stays the cutoff
+        cut = hpe.recompute_hotpad_timings(dict(base, t_end_sec=30.0, cutoff_reached=True, score_cap_sec=0,
+                                                events=[ev(hpe.EVENT_PAW_LICKING, 6.0)]))["summary"]
+        self.assertAlmostEqual(cut["animal_time_s"], 30.0)
 
     def test_trial_observation_flags_missing_placement_and_removal(self):
         def recs(spec):
@@ -1216,7 +1256,7 @@ class TestHotpadEngine(unittest.TestCase):
 
     def test_score_cap_20s_keeps_raw_removal_latency(self):
         res = {"t0_sec": 2.0, "t_end_sec": 24.4, "duration_s": 30.0, "cutoff_sec": 30.0, "cutoff_reached": False,
-               "events": []}
+               "events": [], "latency_mode": "removal"}
         sm = hpe.recompute_hotpad_timings(dict(res))["summary"]
         self.assertAlmostEqual(sm["animal_time_s"], 20.0)
         self.assertIn("Kivétel: 22.40 s", sm["animal_time_source"])
