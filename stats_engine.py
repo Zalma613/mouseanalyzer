@@ -834,8 +834,9 @@ def ladder_ancova(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str, An
         f = np.exp if ratio else (lambda v: v)
         fmt = (lambda v: f"{v:.2f}") if ratio else (lambda v: f"{v:+.2f}")
         what = "korrigált arány" if ratio else "korrigált különbség (transzformált skála)"
+        mult = "×" if ratio else ""
         res["hatasmeret_szoveg"] = f"{what}: " + "; ".join(
-            f"{lab}: {"×" if ratio else ""}{fmt(f(b))} [{fmt(f(b - tcrit * sb))}–{fmt(f(b + tcrit * sb))}]" for lab, b, sb in items)
+            f"{lab}: {mult}{fmt(f(b))} [{fmt(f(b - tcrit * sb))}–{fmt(f(b + tcrit * sb))}]" for lab, b, sb in items)
         if len(items) == 1:
             _, b, sb = items[0]
             res.update({"hatasmeret_tipus": "korrigált arány" if ratio else "korrigált különbség", "hatasmeret": float(f(b)),
