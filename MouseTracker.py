@@ -39,6 +39,23 @@ try:
 except ImportError:
     lg_mod = None
 
+# Pixel thresholds of the ladder detection were set on recordings of about 20 px/cm (a 1440 px wide frame with the gates
+# 60 cm apart). They are physical sizes: this factor turns them into the pixels of a video with another scale, so a
+# different camera distance or resolution does not change what counts as a mouse, a standstill or the same fault.
+REF_PX_PER_CM = 20.0
+
+
+def px_scale(px_per_cm: float) -> float:
+    """Linear factor from the reference scale to this video's (limited to 0.25 ... 4, a safeguard against a bad scale)."""
+    try:
+        k = float(px_per_cm) / REF_PX_PER_CM
+    except (TypeError, ValueError):
+        return 1.0
+    if not k > 0.0:
+        return 1.0
+    return max(0.25, min(4.0, k))
+
+
 def dip_limb_key(ev: dict) -> str:
     """The limb a dip belongs to (FOREPAW / HINDPAW / ...): only dips of one limb are one event."""
     return str(ev.get("dlc_subcode") or ev.get("dlc_code") or "")
@@ -6240,6 +6257,8 @@ class PerVideoIDTrackerApp:
             v_ry = min(max(0, cur_ry), fh - 10)
             v_rw = min(cur_rw, fw - v_rx)
             v_rh = min(cur_rh, fh - v_ry)
+            k_len = px_scale(cur_px_per_cm)  # reference pixels -> this video's pixels (lengths)
+            k_area = k_len * k_len  # ... (areas)
 
             if base_gray is None and is_first_video:
                 cached_bg = getattr(self, "_cached_first_video_bg", None)
@@ -6445,7 +6464,7 @@ class PerVideoIDTrackerApp:
                         )
 
                     mask_area = cv2.countNonZero(final_mouse_mask) if (mouse_detected and final_mouse_mask is not None) else 0
-                    if bbox is not None and (mask_area > 54000 or bbox[2] > max(640, int(v_rw * 0.45))):
+                    if bbox is not None and (mask_area > 54000 * k_area or bbox[2] > max(640 * k_len, int(v_rw * 0.45))):
                         mouse_detected, final_mouse_mask, bbox, mask_area = False, None, None, 0
                     eff_kalman_dt = frame_stride * max(1, bbox_miss_count + 1)
 
@@ -6453,7 +6472,7 @@ class PerVideoIDTrackerApp:
                     mouse_y_center_global = None
                     mouse_y_top_global = v_ry
 
-                    if mouse_detected and bbox is not None and mask_area >= 1200:
+                    if mouse_detected and bbox is not None and mask_area >= 1200 * k_area:
                         x_c, y_c, w_c, h_c = bbox
                         torso_top_lim = max(12, min(v_rh, int(active_fault_scalar) - 6))
                         upper_slice = final_mouse_mask[:torso_top_lim, x_c:min(v_rw, x_c + w_c)]
@@ -6505,7 +6524,7 @@ class PerVideoIDTrackerApp:
                     # ──────────────────────────────────────────────────────────
                     if state.startswith("WAIT_FOR_RUN_"):
                         target_run_num = int(state.split("_")[-1])
-                        if (current_sec - last_run_end_sec >= 1.5) and mouse_detected and mouse_x_global is not None and mask_area >= 2000:
+                        if (current_sec - last_run_end_sec >= 1.5) and mouse_detected and mouse_x_global is not None and mask_area >= 2000 * k_area:
                             start_bonus_px = 110 if (target_run_num == 1 and current_sec <= 2.5 and not video_runs_list) else 0
                             at_left_start = (left_gate_x <= mouse_x_global <= left_gate_x + 220 + stride_pad + start_bonus_px)
                             at_right_start = (
@@ -6540,7 +6559,7 @@ class PerVideoIDTrackerApp:
                                 zone_moving_times = [0.0, 0.0, 0.0]
 
                     elif state.startswith("RUNNING_"):
-                        if mouse_detected and mouse_x_global is not None and mask_area >= 1800:
+                        if mouse_detected and mouse_x_global is not None and mask_area >= 1800 * k_area:
                             step_dt = max(0.0, current_sec - last_seen_time)
                             last_seen_time = current_sec
 
@@ -6586,7 +6605,7 @@ class PerVideoIDTrackerApp:
                                 torso_width_px = max(22, dip_meta.get("torso_width", bbox[2]))
 
                                 eff_cooldown = max(0.32, float(dip_cooldown_sec))
-                                eff_min_dist = max(18, int(dip_min_dist_px))
+                                eff_min_dist = max(18, int(dip_min_dist_px))  # a setting of the user, in pixels
                                 peak_score = (
                                     (60.0 if dip_code == "PAW" else (10.0 if dip_code == "NOSE" else 0.0))
                                     + float(dip_depth)
@@ -6641,7 +6660,7 @@ class PerVideoIDTrackerApp:
                                     merge_into_prev = dip_merges_into_previous(
                                         dt_active=current_sec - last_dip_sec_by_limb.get(limb, -999.0),
                                         dt_prev=current_sec - prev_ev["sec"],
-                                        dx_prev=abs(dip_x_glob - prev_ev["x"]),
+                                        dx_prev=abs(dip_x_glob - prev_ev["x"]) / k_len,  # in reference pixels
                                         in_event=in_dip_by_limb.get(limb, False),
                                         eff_cooldown=eff_cooldown, eff_min_dist=eff_min_dist,
                                     )
@@ -6661,7 +6680,7 @@ class PerVideoIDTrackerApp:
 
                             # Stillness & micro-hesitation detector
                             if prev_mouse_x is not None:
-                                if abs(mouse_x_global - prev_mouse_x) < (2.5 * frame_stride):
+                                if abs(mouse_x_global - prev_mouse_x) < (2.5 * k_len * frame_stride):
                                     if current_still_sec == 0.0:
                                         current_freeze_start_sec = current_sec
                                         current_freeze_x = mouse_x_global

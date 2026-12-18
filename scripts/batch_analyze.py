@@ -62,6 +62,7 @@ def quality_filter(pending_results):
     for res in sorted(pending_results, key=lambda r: subject_key(r["video_name"])):
         vname = res["video_name"]
         v_rx, v_ry, v_rw, v_rh = res["roi_data"][:4]
+        k = mt.px_scale(res["roi_data"][15] if len(res["roi_data"]) > 15 else mt.REF_PX_PER_CM)  # windows are physical sizes
         first = mt.decode_frame_compressed(res["first_frame_buf"])
         first_gray = cv2.cvtColor(first, cv2.COLOR_BGR2GRAY) if first is not None else None
 
@@ -96,8 +97,8 @@ def quality_filter(pending_results):
                     continue
 
                 # 2. A lenyúlás csúcsa világos háttér (nem rózsaszín bőr)
-                ty1, ty2 = max(0, gy - 6), min(sh, gy + 4)
-                tx1, tx2 = max(0, gx - 5), min(sw, gx + 6)
+                ty1, ty2 = max(0, gy - max(2, round(6 * k))), min(sh, gy + max(2, round(4 * k)))
+                tx1, tx2 = max(0, gx - max(2, round(5 * k))), min(sw, gx + max(3, round(6 * k)))
                 tip = g[ty1:ty2, tx1:tx2]
                 if tip.size == 0:
                     drop("üres csúcs")
@@ -113,7 +114,7 @@ def quality_filter(pending_results):
                 if not res.get("moving_camera") and first_gray is not None and (ty2 - ty1) >= 4 and (tx2 - tx1) >= 4:
                     cur = tip.astype(np.float32)
                     best = 999.0
-                    for dy in range(-8, 4):
+                    for dy in range(-max(2, round(8 * k)), max(2, round(4 * k))):
                         b1, b2 = ty1 + dy, ty2 + dy
                         if 0 <= b1 and b2 <= sh:
                             best = min(best, float(np.mean(np.abs(cur - first_gray[b1:b2, tx1:tx2].astype(np.float32)))))
@@ -124,8 +125,8 @@ def quality_filter(pending_results):
 
                 # 4. Kísérletező keze/karja a ROI felső sávjában (mozgó kameránál kihagyva)
                 if not res.get("moving_camera") and first_gray is not None:
-                    ys1, ys2 = max(0, v_ry), max(1, v_ry + 25)
-                    xs1, xs2 = max(0, gx - 120), min(sw, gx + 120)
+                    ys1, ys2 = max(0, v_ry), max(1, v_ry + round(25 * k))
+                    xs1, xs2 = max(0, gx - round(120 * k)), min(sw, gx + round(120 * k))
                     top = g[ys1:ys2, xs1:xs2]
                     if top.size:
                         td = float(np.mean(np.abs(top.astype(np.float32) - first_gray[ys1:ys2, xs1:xs2].astype(np.float32))))
