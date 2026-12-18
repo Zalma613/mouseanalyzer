@@ -2,6 +2,9 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.28
+- Thresholds that follow the recording: the moving-camera dip merge distances are physical sizes (given for 20 px/cm, following the video's px/cm), and the quality filter's grey-level limits (blur, bright background, static rung tip, hand in the top strip) are brought to a reference exposure first, so a darker or brighter video is not judged by another standard (unchanged within +-15 % of the reference brightness; the reference value is provisional until it is checked on real recordings). A test shows the same number of merged dips at half and double scale
+
 ## v1.6.27
 - Ladder mean speed (`Atlagsebesseg_cm_mp`, `Atlagsebesseg_px_mp`) is now the gate distance divided by the transit time. Before, it was the length of the smoothed trajectory divided by the time, which also counted the detector's jitter and so rose with the frame rate and resolution; the path length stays in `Megtett_Ut_*`. Results from earlier versions are therefore not directly comparable in speed. Per run the engine also holds the net (start to end) and the path-based speed. The pixel-based sway term of the movement-irregularity index follows the video's scale. The jerk score was never part of the statistics and stays a descriptive value only
 

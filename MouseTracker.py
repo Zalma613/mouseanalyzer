@@ -56,6 +56,29 @@ def px_scale(px_per_cm: float) -> float:
     return max(0.25, min(4.0, k))
 
 
+REF_GRAY_MEDIAN = 110.0
+
+
+def exposure_gain(gray_roi, ref=REF_GRAY_MEDIAN):
+    """Factor that brings a video's brightness to the reference exposure (1.0 = unchanged).
+
+    The grey-level limits of the quality filter were chosen for an image whose median is about ``ref``;
+    a darker or brighter recording scales them (brightness limits by the factor, brightness differences
+    by the factor, the Laplacian variance by its square). Within +-15 % nothing changes; the range is 0.6 - 1.7."""
+    try:
+        if gray_roi is None or getattr(gray_roi, "size", 0) == 0:
+            return 1.0
+        med = float(np.median(gray_roi))
+    except (TypeError, ValueError):
+        return 1.0
+    if not (med > 1.0):
+        return 1.0
+    g = float(ref) / med
+    if abs(g - 1.0) <= 0.15:
+        return 1.0
+    return max(0.6, min(1.7, g))
+
+
 AUTO_STRIDE_TARGET_HZ = 60.0
 
 
