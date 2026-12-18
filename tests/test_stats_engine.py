@@ -86,6 +86,88 @@ class TestStats(unittest.TestCase):
         self.assertGreater(r["icc"], 0.9)
 
 
+def _count_data(rng: np.random.Generator, rr: float, n_per: int = 10, runs: int = 3, sigma: float = 0.3, steps: bool = True) -> pd.DataFrame:
+    rows = []
+    for i in range(2 * n_per):
+        grp = "A" if i < n_per else "B"
+        u = rng.normal(0, sigma)
+        for ti in (0, 1):
+            for _r in range(runs):
+                st = int(rng.integers(12, 30))
+                rate = 0.15 * (rr if (grp == "B" and ti == 1) else 1.0)
+                mu = rate * st * np.exp(u)
+                y = rng.poisson(rng.gamma(4.0, mu / 4.0))
+                rows.append({"Egyed_ID": f"a{i}", "ti": ti, "f": grp, "Mancs_Labhiba_Db": y, "Lepesek_Db": st})
+    d = pd.DataFrame(rows)
+    return d if steps else d.drop(columns="Lepesek_Db")
+
+
+class TestCountGlmm(unittest.TestCase):
+    metric = {"col": "Mancs_Labhiba_Db", "family": "nb", "offset_col": "Lepesek_Db"}
+
+    def test_recovers_rate_ratio_with_offset(self) -> None:
+        d = _count_data(np.random.default_rng(11), rr=2.5, n_per=14)
+        g = se.glmm_interaction_test(d, self.metric, False)
+        self.assertTrue(g["converged"])
+        self.assertLess(g["p"], 0.01)
+        self.assertTrue(g["offset"])
+        self.assertLess(g["ci95_also"], 2.5 * 1.6)
+        self.assertGreater(g["ci95_felso"], 2.5 / 1.6)
+        self.assertGreater(g["hatasmeret"], 1.4)
+        self.assertIn("offset", g["modszer_resz"])
+
+    def test_null_effect_is_not_significant_and_no_steps_means_no_offset(self) -> None:
+        d = _count_data(np.random.default_rng(5), rr=1.0, n_per=12, steps=False)
+        g = se.glmm_interaction_test(d, self.metric, False)
+        self.assertFalse(g["offset"])
+        self.assertGreater(g["p"], 0.05)
+        self.assertLessEqual(g["ci95_also"], g["hatasmeret"])
+        self.assertGreaterEqual(g["ci95_felso"], g["hatasmeret"])
+        self.assertIn("lépésszám nélkül", g["modszer_resz"])
+
+    def test_poisson_without_random_effect_matches_glm(self) -> None:
+        rng = np.random.default_rng(2)
+        x = rng.normal(size=120)
+        y = rng.poisson(np.exp(0.4 + 0.5 * x)).astype(float)
+        X = np.column_stack([np.ones(120), x])
+        fit = se.fit_glmm(y, X, np.arange(120) // 1, "poisson")  # one row per animal: the random effect is not identifiable but small
+        beta_glm = np.array([0.4, 0.5])
+        np.testing.assert_allclose(fit["beta"], beta_glm, atol=0.25)
+
+    def test_binomial_family(self) -> None:
+        rng = np.random.default_rng(8)
+        rows = []
+        for i in range(20):
+            grp = "A" if i < 10 else "B"
+            u = rng.normal(0, 0.3)
+            for ti in (0, 1):
+                for _ in range(3):
+                    n = int(rng.integers(15, 25))
+                    p = 1 / (1 + np.exp(-(-2.0 + u + (1.5 if grp == "B" and ti == 1 else 0))))
+                    rows.append({"Egyed_ID": f"a{i}", "ti": ti, "f": grp, "k": rng.binomial(n, p), "n": n})
+        m = {"col": "k", "family": "binomial", "trials_col": "n"}
+        g = se.glmm_interaction_test(pd.DataFrame(rows), m, False)
+        self.assertLess(g["p"], 0.01)
+        self.assertGreater(g["hatasmeret"], 1.5)
+        self.assertIn("esély", g["hatasmeret_szoveg"])
+
+    def test_bootstrap_p_is_reported(self) -> None:
+        d = _count_data(np.random.default_rng(4), rr=3.0, n_per=8, runs=2)
+        g = se.glmm_interaction_test(d, self.metric, False, n_boot=25, seed=1)
+        self.assertIn("p_boot", g)
+        self.assertLess(g["p_boot"], 0.1)
+
+    def test_ladder_comparison_uses_glmm_for_counts(self) -> None:
+        d = _count_data(np.random.default_rng(11), rr=2.5, n_per=14).rename(columns={"ti": "_ti"})
+        d["Ido"] = d["_ti"].map({0: "t0", 1: "t1"})
+        d["Csoport"] = d["f"]
+        r = se.ladder_comparison(d, {**self.metric, "label": "Lábhibák", "transform": "sqrt"}, {"name": "A vs B", "factor": "Csoport"}, ["t0", "t1"])
+        self.assertIn("negatív binomiális GLMM", r["modszer"])
+        self.assertLess(r["p"], 0.01)
+        self.assertGreater(r["hatasmeret"], 1.4)
+        self.assertIn("×", r["hatasmeret_szoveg"])
+
+
 @unittest.skipUnless(HAS_MPL, "matplotlib needed for the report")
 class TestRound(unittest.TestCase):
     def setUp(self) -> None:
