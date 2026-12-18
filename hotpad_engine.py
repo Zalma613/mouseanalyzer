@@ -10,6 +10,7 @@ using DeepLabCut 3.x SuperAnimal-TopViewMouse + OpenCV multi-channel fusion.
 from __future__ import annotations
 
 import csv
+import logging
 import math
 import os
 import sys
@@ -29,6 +30,9 @@ LATENCY_MODES = (LATENCY_MODE_FIRST_NOCI, LATENCY_MODE_REMOVAL, LATENCY_MODE_REA
 DEFAULT_LATENCY_MODE = LATENCY_MODE_FIRST_NOCI
 # First nociceptive reaction further than this before the removal is flagged for review.
 REACTION_REMOVAL_GAP_WARN_S = 3.0
+logger = logging.getLogger("MouseTracker.Hotpad")
+FPS_SOURCE_CONTAINER = "container"
+FPS_SOURCE_DEFAULT = "default_30"  # the container gave no usable frame rate
 LATENCY_SOURCE_REMOVAL_NO_REACTION = "Kivétel (reakció nem detektálva)"
 DEFAULT_SCORE_CAP_SEC = 20.0  # reported animal time is capped here (protocol: > 20 s is scored as 20 s)
 DEFAULT_REACTION_WINDOW_S = 3.0  # a reaction counts as "pre-removal" within this many s of t_end
@@ -866,8 +870,11 @@ def scan_video_presence(
     - per-frame OpenCV bounding boxes, core torso bboxes, & presence telemetry
     """
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    fps_source = FPS_SOURCE_CONTAINER
     if fps <= 1.0 or not np.isfinite(fps):
         fps = 30.0
+        fps_source = FPS_SOURCE_DEFAULT
+        logger.warning("Hotpad: the video's frame rate is unreadable, 30 fps assumed (all times may be off)")
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     stride = max(1, int(stride))
 
@@ -899,6 +906,7 @@ def scan_video_presence(
     if not records:
         return {
             "fps": fps,
+            "fps_source": fps_source,
             "total_frames": total_frames,
             "duration_s": 0.0,
             "t0_frame": 0,
@@ -1086,6 +1094,7 @@ def scan_video_presence(
     t_end_frame = int(round(t_end_sec * fps))
     return {
         "fps": fps,
+        "fps_source": fps_source,
         "total_frames": total_frames,
         "duration_s": duration_s,
         "t0_frame": t0_frame,
@@ -3353,6 +3362,7 @@ def analyze_hotpad_video(
         "safe_id": safe_id,
         "output_dir": output_dir,
         "fps": fps,
+        "fps_source": presence.get("fps_source", FPS_SOURCE_CONTAINER),
         "stride": stride,
         "duration_s": presence["duration_s"],
         "cutoff_sec": float(cutoff_sec),
@@ -3365,7 +3375,10 @@ def analyze_hotpad_video(
         "cutoff_reached": bool(presence["cutoff_reached"]),
         "placement_observed": trial_obs["placement_observed"],
         "removal_observed": trial_obs["removal_observed"],
-        "trial_warnings": trial_obs["warnings"],
+        "trial_warnings": list(trial_obs["warnings"]) + (
+            ["A videó képkockasebessége nem olvasható, 30 fps feltételezve (az idők pontatlanok lehetnek)"]
+            if presence.get("fps_source") == FPS_SOURCE_DEFAULT else []
+        ),
         "pose_engine": pose_engine,
         "bodyparts": bodyparts,
         "plate_bbox": plate_info["bbox"],

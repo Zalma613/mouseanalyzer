@@ -2,6 +2,11 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.17
+- Silent fall-backs now leave a trace: `_kalibracio/kalibracio.csv` gets `Kalibracio_forras` (`auto`, `egyedi`, `elso_video`, `elso_video_fallback` when the automatic calibration failed and the first video's was used, `mozgo_kamera`), `Skala_forras` (`kapu`, or `tartalek_40` for the fixed 40 px/cm of a moving-camera video with nothing to measure from), `FPS_forras` (`container` or `default_30` / `default_25` when the file gave no frame rate) and `Visszaeses` (`igen`/`nem`). The batch script prints a warning line for each
+- A calibration failure is logged as a warning (it was debug level), and a hot-plate video with an unreadable frame rate gets a warning in its result
+- Statistics: when the mixed model cannot be fitted the method text starts with `VISSZAESÉS` and names the reason, the result carries `visszaeses`, the fallback tests form their own FDR family (`q_csalad`) and are never listed as significant results
+
 ## v1.6.16
 - Hot plate: the reported latency is now the animal's first nociceptive reaction (paw licking or jump/flinch), not the time the experimenter takes it off the plate. New default mode "Első nociceptív reakció"; the removal time stays in `Kivetel_Latencia_mp` and the mode used is exported as `Latencia_Mod`
 - If the first reaction is more than 3 s before the removal, the trial gets a warning; if no nociceptive reaction was detected before the removal the source reads "Kivétel (reakció nem detektálva)" and a manual decision is flagged instead of silently using the removal time

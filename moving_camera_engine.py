@@ -22,6 +22,8 @@ except ImportError:
     lg_mod = None
 
 logger = logging.getLogger("MouseTracker.MovingCamera")
+SCALE_SOURCE_GATE = "kapu"  # measured from the gate-to-gate span of the runs
+SCALE_SOURCE_FALLBACK = "tartalek_40"  # nothing to measure from: a fixed 40 px/cm
 
 MOVING_VIDEO_EXTS = (".mts", ".m2ts")
 
@@ -2512,7 +2514,8 @@ def segment_and_score_runs(
 
     det_recs = [r for r in frame_records if r.get("det") is not None]
     if not det_recs:
-        return {"runs": [], "px_per_cm": 40.0, "session_trajectory": [], "left_gate_x": lg_norm, "right_gate_x": rg_norm}
+        return {"runs": [], "px_per_cm": 40.0, "scale_source": SCALE_SOURCE_FALLBACK, "session_trajectory": [],
+                "left_gate_x": lg_norm, "right_gate_x": rg_norm}
 
     # 1. Camera-rewind-aware segmentation
     segments: list[list[dict]] = []
@@ -2759,7 +2762,10 @@ def segment_and_score_runs(
         px_per_cm = float(np.clip(med_wx_span / max(1.0, float(gate_dist_cm)), 10.0, 120.0))
         med_pitch_global = float(np.median([v["med_pitch"] for v in scale_pool]))
         eff_s_px_per_cm = px_per_cm
+        scale_source = SCALE_SOURCE_GATE
     else:
+        scale_source = SCALE_SOURCE_FALLBACK
+        logger.warning("[MovingCam] no valid run to measure the scale from: a fixed 40 px/cm is assumed (cm values unreliable)")
         px_per_cm = 40.0
         med_pitch_global = 45.0
         eff_s_px_per_cm = 40.0
@@ -2894,6 +2900,7 @@ def segment_and_score_runs(
     return {
         "runs": runs,
         "px_per_cm": px_per_cm,
+        "scale_source": scale_source,
         "session_trajectory": session_traj,
         "left_gate_x": lg_norm,
         "right_gate_x": rg_norm,
@@ -3122,8 +3129,11 @@ def analyze_moving_camera_video(
         return None
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    if fps <= 0:
+    fps_source = "container"
+    if fps <= 0 or not np.isfinite(fps):
         fps = 25.0
+        fps_source = "default_25"
+        logger.warning("[MovingCam] %s: the frame rate is unreadable, 25 fps assumed", video_name)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     do_deinterlace = needs_deinterlace(video_path)
 
@@ -3860,6 +3870,9 @@ def analyze_moving_camera_video(
         "safe_id": safe_id,
         "output_dir": output_dir,
         "moving_camera": True,
+        "calib_source": "mozgo_kamera",
+        "scale_source": scored.get("scale_source", SCALE_SOURCE_GATE),
+        "fps_source": fps_source,
         "panorama_path": pano_out_path,
         "ortho_panorama_path": ortho_out_path,
         "ladder_registration": ladder_reg,
