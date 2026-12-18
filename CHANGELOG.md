@@ -2,6 +2,9 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.22
+- Statistics: besides the time x group interaction every ladder measure gets an ANCOVA (post-measurement ~ baseline + group, on animal means) for each time point after the baseline, usually the stronger test when a baseline exists. Rows are marked `ANCOVA` in the measure and in `q_csalad` and form their own FDR family; the effect is the adjusted difference (ratio for log-scale and count measures) with a 95% CI. `"ancova": false` in a comparison switches it off, `baseline` names another baseline time
+
 ## v1.6.21
 - Statistics, continuous measures (times, speed): the mixed model gets a random time slope per animal when there are at least three time points and the data bear it; otherwise the slope is left out and the method text says why. The effect (last vs first time point) comes from the REML fit with a Wald 95% CI (ratio for log-transformed measures, difference otherwise)
 - Small experiments (fewer than 30 animals): the primary measure's p value comes from a parametric-bootstrap likelihood-ratio test (199 replicates) instead of the chi-square approximation; `bootstrap` in a comparison sets the number for every measure (0 = off). The asymptotic p stays in `p_lrt_chi2`
