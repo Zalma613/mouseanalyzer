@@ -63,7 +63,8 @@ A high-performance, multi-threaded scientific desktop workstation for automated 
 ├── ladder_geometry.py                 # Calibrated ladder geometry & orthographic panorama engine
 ├── moving_camera_engine.py            # Panning ladder cylindrical panorama & drift engine
 ├── LICENSE                            # MIT License
-├── MouseTracker.py                    # Main GUI workstation & core tracking engine
+├── MouseTracker.py                    # Core tracking engine (no Tkinter needed)
+├── mouseanalyzer_app.py               # Desktop GUI workstation (Tkinter)
 └── README.md                          # Documentation
 ```
 
@@ -95,7 +96,7 @@ pip install opencv-python numpy numba ultralytics torch torchvision pillow yt-dl
 Launch the workstation:
 
 ```bash
-python MouseTracker.py
+python mouseanalyzer_app.py
 ```
 
 Headless CLI batch pipelines (Moving-Camera + Overhead Drift & Hotpad):
@@ -114,7 +115,7 @@ python -m unittest discover -s tests -v
 Run static analysis / linting (`ruff`):
 
 ```bash
-ruff check --select E9,F,B MouseTracker.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py stats_engine.py scripts/statisztika_jelentes.py tests/test_stats_engine.py
+ruff check --select E9,F,B MouseTracker.py mouseanalyzer_app.py moving_camera_engine.py ladder_geometry.py hotpad_engine.py tests/test_mousetracker.py tests/test_moving_camera.py tests/test_ladder_geometry.py tests/test_hotpad.py scripts/batch_analyze.py scripts/analyze_moving_batch.py scripts/analyze_hotpad_batch.py stats_engine.py scripts/statisztika_jelentes.py tests/test_stats_engine.py
 ```
 
 ---

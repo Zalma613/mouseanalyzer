@@ -5,6 +5,7 @@ import unittest.mock
 import numpy as np
 
 import MouseTracker as mt
+import mouseanalyzer_app as app_mod
 
 
 class TestCloudVideoResolverSecurity(unittest.TestCase):
@@ -1072,7 +1073,7 @@ class TestWindowsPlatformCompatibility(unittest.TestCase):
             fake_root_fb.iconbitmap.side_effect = mt.tk.TclError("iconbitmap failed")
             with (
                 unittest.mock.patch.object(mt.sys, "platform", "win32"),
-                unittest.mock.patch.object(mt, "get_resource_path", return_value=unicode_ico),
+                unittest.mock.patch.object(app_mod, "get_resource_path", return_value=unicode_ico),
                 unittest.mock.patch.object(mt.tk, "PhotoImage", return_value="fake_photo") as mock_photo,
             ):
                 mt.apply_window_icon(fake_root_fb)

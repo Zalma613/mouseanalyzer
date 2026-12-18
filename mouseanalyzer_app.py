@@ -1,0 +1,7795 @@
+"""MouseAnalyzer PRO desktop application (Tkinter GUI).
+
+The analysis engine lives in ``MouseTracker.py`` and is importable without Tkinter; this module holds only the
+window code (``PerVideoIDTrackerApp``, ``ToolTip``, ``main``). Run it with ``python mouseanalyzer_app.py``.
+"""
+
+import os
+import re
+import sys
+import csv
+import json
+import threading
+import unicodedata
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk, scrolledtext
+import cv2
+import numpy as np
+
+import MouseTracker as _mt
+from MouseTracker import (
+    APP_NAME,
+    APP_VERSION,
+    AsyncVideoReader,
+    AutoAdaptiveLadderEngine,
+    CloudVideoResolver,
+    DLCAddonManager,
+    ElasticLadderTracker,
+    MouseKalmanTracker,
+    OpenCVZoomPanViewport,
+    ParallelYoloOpenCVEngine,
+    ROIConfig,
+    TRANSLATIONS,
+    _is_overhead_video_name,
+    _skin_chromaticity_numba_core,
+    build_curved_fault_from_3pt,
+    close_opencv_windows,
+    configure_native_os_identity,
+    decode_frame_compressed,
+    dip_depth_mm,
+    discover_videos_in_folder,
+    encode_frame_compressed,
+    eval_fault_curve_poly_local,
+    fit_poly_from_fault_curve,
+    get_optimal_compute_device,
+    get_resource_path,
+    hpe,
+    is_window_open,
+    lg_mod,
+    logger,
+    mce,
+    open_video_accelerated,
+    save_image_unicode,
+    setup_safe_working_directory,
+    unpack_sample_images,
+)
+
+
+def apply_window_icon(root):
+    """Applies icon.ico or icon.icns to the Tkinter window and Dock."""
+    ico_path = get_resource_path("icon.ico")
+    icns_path = get_resource_path("icon.icns")
+
+    if sys.platform == "win32" and os.path.exists(ico_path):
+        try:
+            root.iconbitmap(default=ico_path)
+            return
+        except (tk.TclError, OSError) as e:
+            logger.debug("Win32 iconbitmap set failed: %s", e)
+    elif sys.platform == "darwin" and os.path.exists(icns_path):
+        try:
+            from AppKit import NSApplication, NSImage
+            ns_app = NSApplication.sharedApplication()
+            ns_img = NSImage.alloc().initWithContentsOfFile_(icns_path)
+            if ns_img:
+                ns_app.setApplicationIconImage_(ns_img)
+        except (ImportError, AttributeError, OSError) as e:
+            logger.debug("macOS NSApplication icon set failed: %s", e)
+
+    # Consolidated cross-platform / fallback PhotoImage icon (Unicode-safe for Windows paths with accents)
+    if os.path.exists(ico_path):
+        try:
+            raw_bytes = np.fromfile(ico_path, dtype=np.uint8)
+            img = cv2.imdecode(raw_bytes, cv2.IMREAD_UNCHANGED) if raw_bytes.size > 0 else None
+            if img is None and raw_bytes.size > 8:
+                png_offset = raw_bytes.tobytes().find(b"\x89PNG\r\n\x1a\n")
+                if png_offset >= 0:
+                    img = cv2.imdecode(raw_bytes[png_offset:], cv2.IMREAD_UNCHANGED)
+            if img is not None:
+                ok, buf = cv2.imencode(".png", img)
+                if ok:
+                    root._app_icon_ref = tk.PhotoImage(data=buf.tobytes())
+                    root.iconphoto(True, root._app_icon_ref)
+        except (tk.TclError, cv2.error, OSError) as e:
+            logger.debug("Fallback PhotoImage icon set failed: %s", e)
+
+# ==============================================================================
+# FLICKER-FREE SINGLETON ON-HOVER TOOLTIP MANAGER
+# ==============================================================================
+class ToolTip:
+    _active_tip = None
+
+    def __init__(self, widget, text_func):
+        self.widget = widget
+        self.text_func = text_func
+        self.tip_win = None
+        self.after_id = None
+        self.last_mouse = (0, 0)
+
+        self.widget.bind("<Enter>", self._on_enter, add="+")
+        self.widget.bind("<Motion>", self._on_motion, add="+")
+        self.widget.bind("<Leave>", self._on_leave, add="+")
+        self.widget.bind("<ButtonPress>", self._on_leave, add="+")
+        self.widget.bind("<Destroy>", self._on_leave, add="+")
+
+    def _on_enter(self, event=None):
+        if event is not None:
+            self.last_mouse = (event.x_root, event.y_root)
+        self._cancel()
+        self.after_id = self.widget.after(400, self._show)
+
+    def _on_motion(self, event=None):
+        if event is not None:
+            self.last_mouse = (event.x_root, event.y_root)
+
+    def _on_leave(self, event=None):
+        if event is not None and self.tip_win is not None:
+            try:
+                under = self.widget.winfo_containing(event.x_root, event.y_root)
+                if under == self.widget:
+                    return
+            except (tk.TclError, AttributeError) as e:
+                logger.debug("ToolTip check exception: %s", e)
+        self._hide()
+
+    def _cancel(self):
+        if self.after_id is not None:
+            try:
+                self.widget.after_cancel(self.after_id)
+            except (tk.TclError, AttributeError) as e:
+                logger.debug("ToolTip after_cancel exception: %s", e)
+            self.after_id = None
+
+    def _show(self):
+        self._cancel()
+        if not self.widget.winfo_exists():
+            return
+        try:
+            px, py = self.widget.winfo_pointerxy()
+            under = self.widget.winfo_containing(px, py)
+            if under != self.widget:
+                return
+        except (tk.TclError, AttributeError):
+            px, py = self.last_mouse
+
+        text = self.text_func() if callable(self.text_func) else str(self.text_func)
+        if not text:
+            return
+
+        if ToolTip._active_tip is not None and ToolTip._active_tip is not self:
+            ToolTip._active_tip._hide()
+        ToolTip._active_tip = self
+
+        if self.tip_win is not None:
+            return
+
+        self.tip_win = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        try:
+            tw.attributes("-topmost", True)
+        except tk.TclError as e:
+            logger.debug("ToolTip topmost exception: %s", e)
+
+        outer = tk.Frame(tw, bg="#0F4C81", padx=1, pady=1)
+        outer.pack()
+        lbl = tk.Label(
+            outer, text=text, justify="left", bg="#FFFFFF", fg="#0F172A",
+            font=("Segoe UI" if sys.platform == "win32" else "SF Pro Text", 9),
+            padx=10, pady=6, wraplength=320
+        )
+        lbl.pack()
+
+        tw.update_idletasks()
+        tw_w = tw.winfo_reqwidth()
+        tw_h = tw.winfo_reqheight()
+        scr_w = tw.winfo_screenwidth()
+        scr_h = tw.winfo_screenheight()
+
+        x = min(max(8, px + 14), max(8, scr_w - tw_w - 12))
+        y = py + 22
+        if y + tw_h > scr_h - 16:
+            y = max(8, py - tw_h - 10)
+
+        tw.wm_geometry(f"+{int(x)}+{int(y)}")
+
+    def _hide(self):
+        self._cancel()
+        if self.tip_win is not None:
+            try:
+                self.tip_win.destroy()
+            except (tk.TclError, AttributeError) as e:
+                logger.debug("ToolTip destroy exception: %s", e)
+            self.tip_win = None
+        if ToolTip._active_tip is self:
+            ToolTip._active_tip = None
+
+# ==============================================================================
+# MAIN APPLICATION — PROFESSIONAL SCIENTIFIC WORKSTATION GUI
+# ==============================================================================
+class PerVideoIDTrackerApp:
+    PALETTE = {
+        "bg_main": "#EEF2F6",       # Crisp clinical slate background
+        "bg_card": "#FFFFFF",       # Pure white instrument panel
+        "bg_panel": "#F5F7FA",      # Elevated control / input surface
+        "border": "#CBD5E1",        # Subtle structural 1px border
+        "text_main": "#0F172A",     # High-contrast primary dark ink
+        "text_muted": "#475569",    # Secondary clinical slate text
+        "blue": "#0F4C81",          # Medical steel navy
+        "blue_hover": "#0B3A63",
+        "blue_soft": "#DBEAFE",     # Selection highlight tint
+        "cyan": "#0369A1",          # Telemetry clinical blue accent
+        "emerald": "#047857",       # Primary execution clinical green
+        "emerald_hover": "#065F46",
+        "emerald_soft": "#D1FAE5",  # Subtle green selection
+        "teal": "#0F766E",          # Secondary action teal
+        "teal_hover": "#115E59",
+        "danger": "#B91C1C",        # Clinical crimson for Stop/Abort
+        "danger_hover": "#991B1B",
+        "danger_soft": "#FEE2E2",   # Soft red warning fill
+        "amber": "#B45309",         # Warning / alert accent
+    }
+
+    def __init__(self, root):
+        self.root = root
+        self.lang = "hu"
+        self.root.title(self.tr("app_window_title", app_name=APP_NAME, version=APP_VERSION))
+        try:
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            init_w = min(1260, max(760, sw - 60))
+            init_h = min(830, max(600, sh - 80))
+            self.root.geometry(f"{init_w}x{init_h}")
+        except tk.TclError:
+            self.root.geometry("1260x830")
+        self.root.minsize(640, 520)
+        self.root.configure(bg=self.PALETTE["bg_main"])
+
+        apply_window_icon(self.root)
+
+        self.output_base_dir = _mt.SAFE_BASE_DIR
+        self.video_data = []
+        self.is_running = False
+        self.completed_videos = 0
+        self.pending_results = []
+        self._pending_overhead_results = []
+        self._uid_counter = 0
+        self._inline_id_entry = None
+        self._inline_id_uid = None
+
+        # Responsive layout state tracking (with hysteresis to prevent layout jumping)
+        self._resp_after_id = None
+        self._last_root_size = (0, 0)
+        self._workspace_mode = None      # "split" or "stacked"
+        self._kpi_mode = None            # "4col" or "2x2"
+        self._toolbar_mode = None        # "1row" or "2row"
+        self._param_grid_mode = "2col"   # "2col" or "1col"
+        self._subtitle_visible = True
+        self._last_tree_w = 0
+        self._last_ctrl_wrap = 0
+
+        self.calib_dark_thresh = 135
+        self.calib_diff_thresh = 24
+        self.calib_ladder_thresh = 132
+        self.calib_fault_Ratio = 72
+        self.saved_geometry = None
+
+        self.var_auto_calib = tk.BooleanVar(value=True)
+        self.var_per_video_calib = tk.BooleanVar(value=False)
+        self.var_moving_camera = tk.BooleanVar(value=False)
+        self.var_ladder_model_path = tk.StringVar(value="")
+        self.var_hotpad_mode = tk.BooleanVar(value=False)
+        self.var_hotpad_cutoff = tk.StringVar(value="30.0")
+        self.var_hotpad_latency_mode = tk.StringVar(value=self._HOTPAD_LATENCY_LABELS[0])
+        self.var_hotpad_use_dlc = tk.BooleanVar(value=True)
+        self.var_hotpad_audit_video = tk.BooleanVar(value=True)
+        self.var_yolo_fusion = tk.BooleanVar(value=True)
+
+        def _on_moving_cam_trace(*_args):
+            if self.var_moving_camera.get() and self.var_hotpad_mode.get():
+                self.var_hotpad_mode.set(False)
+            self._sync_mode_buttons()
+            if hasattr(self, "kpi_vars"):
+                self._refresh_kpi_cards()
+
+        def _on_hotpad_mode_trace(*_args):
+            if self.var_hotpad_mode.get() and self.var_moving_camera.get():
+                self.var_moving_camera.set(False)
+            self._sync_mode_buttons()
+            if hasattr(self, "kpi_vars"):
+                self._refresh_kpi_cards()
+
+        self.var_moving_camera.trace_add("write", _on_moving_cam_trace)
+        self.var_hotpad_mode.trace_add("write", _on_hotpad_mode_trace)
+        self.var_bidirectional = tk.BooleanVar(value=False)
+        self.var_lock_lr_direction = tk.BooleanVar(value=True)
+        self.var_protocol_runs = tk.StringVar(value="3")
+        self.var_enable_review = tk.BooleanVar(value=True)
+        self.var_enable_zones = tk.BooleanVar(value=True)
+        self.var_enable_kinematics = tk.BooleanVar(value=True)
+
+        # Multi-tiered hardware acceleration detection (Apple Silicon Metal / NVIDIA CUDA / OpenCL)
+        hw = get_optimal_compute_device()
+        self.gpu_device_name = hw["name"]
+        self.gpu_available = hw["has_gpu"]
+
+        self.var_use_gpu = tk.BooleanVar(value=self.gpu_available)
+        self.var_use_kalman = tk.BooleanVar(value=True)
+        self.var_dlc_superanimal = tk.BooleanVar(value=True)
+        self.var_dlc_export_train = tk.BooleanVar(value=False)
+
+        self.var_threads = tk.StringVar(value="4")
+        self.var_stride = tk.StringVar(value="1")
+        self.var_cooldown = tk.StringVar(value="0.50")
+        self.var_min_dist = tk.StringVar(value="30")
+        self.var_gate_cm = tk.StringVar(value="60.0")
+        self.var_decimal = tk.StringVar(value=". (OriginPro)")
+
+        self.kernel_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        self.kernel_horiz = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 3))
+        self.kernel_upper_bridge = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 7))
+        self.kernel_fill = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        self.kernel_rung_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        self.kernel_sag_guard = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 13))
+        self.kernel_blackhat_13 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+        self.kernel_torso_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 7))
+        self.kernel_grad_3 = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+
+        self.dlc_addon = DLCAddonManager(self.log)
+        self.auto_engine = AutoAdaptiveLadderEngine(self.log)
+        self.hybrid_locator = ParallelYoloOpenCVEngine(self.log)
+
+        self._setup_styles()
+        self._build_ui()
+        self._try_autoload_last_profile()
+        self._refresh_kpi_cards()
+
+    def tr(self, key, **kwargs):
+        text = TRANSLATIONS.get(self.lang, TRANSLATIONS["hu"]).get(key, key)
+        return text.format(**kwargs) if kwargs else text
+
+    def toggle_language(self):
+        self.lang = "en" if self.lang == "hu" else "hu"
+        if hasattr(self, "btn_lang"):
+            self.btn_lang.config(text="EN" if self.lang == "en" else "HU")
+        self._update_ui_texts()
+        self._refresh_kpi_cards()
+
+    def set_analysis_mode(self, mode_key):
+        """Selects one of the three clinical analysis paradigms: 'fixed', 'moving', or 'hotpad'."""
+        if self.is_running:
+            return
+        if mode_key == "moving":
+            self.var_hotpad_mode.set(False)
+            self.var_moving_camera.set(True)
+        elif mode_key == "hotpad":
+            self.var_moving_camera.set(False)
+            self.var_hotpad_mode.set(True)
+        else:
+            self.var_moving_camera.set(False)
+            self.var_hotpad_mode.set(False)
+        self._sync_mode_buttons()
+        if hasattr(self, "kpi_vars"):
+            self._refresh_kpi_cards()
+
+    def _active_mode_key(self):
+        if bool(self.var_hotpad_mode.get()):
+            return "hotpad"
+        if bool(self.var_moving_camera.get()):
+            return "moving"
+        return "fixed"
+
+    def _sync_mode_buttons(self):
+        active = self._active_mode_key()
+        btn_map = {
+            "fixed": getattr(self, "btn_mode_fixed", None),
+            "moving": getattr(self, "btn_mode_moving", None),
+            "hotpad": getattr(self, "btn_mode_hotpad", None),
+        }
+        for key, btn in btn_map.items():
+            if btn is not None:
+                try:
+                    btn.configure(style="ModeActive.TButton" if key == active else "ModeIdle.TButton")
+                except (tk.TclError, AttributeError):
+                    pass
+        lbl_desc = getattr(self, "lbl_mode_desc", None)
+        if lbl_desc is not None:
+            desc_key = {
+                "fixed": "mode_fixed_desc",
+                "moving": "mode_moving_desc",
+                "hotpad": "mode_hotpad_desc",
+            }.get(active, "mode_fixed_desc")
+            try:
+                lbl_desc.config(text=self.tr(desc_key))
+            except (tk.TclError, AttributeError):
+                pass
+
+    def _setup_styles(self):
+        style = ttk.Style()
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+
+        font_family = "SF Pro Text" if sys.platform == "darwin" else "Segoe UI"
+        self.ui_font = font_family
+        self.mono_font = "Menlo" if sys.platform == "darwin" else "Consolas"
+        P = self.PALETTE
+
+        style.configure("TFrame", background=P["bg_main"])
+        style.configure("Card.TFrame", background=P["bg_card"])
+        style.configure("TLabel", background=P["bg_card"], foreground=P["text_main"], font=(font_family, 10))
+
+        style.configure(
+            "Dark.TCheckbutton",
+            background=P["bg_card"],
+            foreground=P["text_main"],
+            font=(font_family, 9),
+            focuscolor=P["blue"]
+        )
+        style.map(
+            "Dark.TCheckbutton",
+            background=[("active", P["bg_card"])],
+            foreground=[("active", P["blue"]), ("focus", P["blue"])]
+        )
+
+        style.configure(
+            "Treeview",
+            background="#FFFFFF",
+            foreground=P["text_main"],
+            rowheight=27,
+            fieldbackground="#FFFFFF",
+            borderwidth=0,
+            font=(font_family, 9)
+        )
+        style.configure(
+            "Treeview.Heading",
+            background="#E2E8F0",
+            foreground=P["text_main"],
+            relief="flat",
+            padding=(10, 6),
+            font=(font_family, 9, "bold")
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", P["blue_soft"])],
+            foreground=[("selected", P["blue"])]
+        )
+        style.map("Treeview.Heading", background=[("active", "#CBD5E1")])
+
+        style.configure(
+            "Emerald.Horizontal.TProgressbar",
+            troughcolor="#E2E8F0",
+            background=P["blue"],
+            bordercolor=P["border"],
+            lightcolor=P["blue"],
+            darkcolor=P["blue"],
+            thickness=8
+        )
+
+        btn_specs = {
+            "Emerald.TButton": (P["emerald"], P["emerald_hover"], "#FFFFFF", (font_family, 10, "bold")),
+            "Teal.TButton":    (P["teal"], P["teal_hover"], "#FFFFFF", (font_family, 9, "bold")),
+            "Primary.TButton": (P["blue"], P["blue_hover"], "#FFFFFF", (font_family, 9, "bold")),
+            "Ghost.TButton":   (P["bg_panel"], "#E2E8F0", P["text_main"], (font_family, 9)),
+            "Danger.TButton":  (P["danger"], P["danger_hover"], "#FFFFFF", (font_family, 9, "bold")),
+            "SoftRed.TButton": (P["danger_soft"], "#FECACA", P["danger"], (font_family, 9, "bold")),
+            "ModeActive.TButton": (P["blue"], P["blue_hover"], "#FFFFFF", (font_family, 10, "bold")),
+            "ModeIdle.TButton": (P["bg_panel"], "#E2E8F0", P["text_main"], (font_family, 10)),
+        }
+        for s_name, (bg_col, active_col, fg_col, fnt) in btn_specs.items():
+            style.configure(
+                s_name, background=bg_col, foreground=fg_col, font=fnt,
+                padding=(11, 7), borderwidth=1, bordercolor=P["border"],
+                focuscolor=P["blue"], relief="flat"
+            )
+            style.map(
+                s_name,
+                background=[("active", active_col), ("disabled", "#E2E8F0")],
+                foreground=[("disabled", "#94A3B8")],
+                bordercolor=[("focus", P["blue"])],
+                lightcolor=[("focus", P["blue"])],
+                darkcolor=[("focus", P["blue"])],
+            )
+
+    def _create_section_card(self, parent, title_text, accent_color=None, badge_text=None):
+        P = self.PALETTE
+        if accent_color is None:
+            accent_color = P["blue"]
+
+        outer = tk.Frame(parent, bg=P["border"], padx=1, pady=1)
+        inner = tk.Frame(outer, bg=P["bg_card"], padx=14, pady=10)
+        inner.pack(fill="both", expand=True)
+
+        header_bar = tk.Frame(inner, bg=P["bg_card"])
+        header_bar.pack(fill="x", pady=(0, 6))
+
+        accent_indicator = tk.Frame(header_bar, bg=accent_color, width=3, height=14)
+        accent_indicator.pack(side="left", padx=(0, 8))
+
+        badge = None
+        if badge_text:
+            badge = tk.Label(
+                header_bar, text=badge_text, bg=P["bg_panel"], fg=P["text_muted"],
+                font=(self.mono_font, 8), padx=6, pady=1
+            )
+            badge.pack(side="right", padx=(6, 0))
+
+        lbl = tk.Label(
+            header_bar, text=title_text, bg=P["bg_card"], fg=P["text_main"],
+            font=(self.ui_font, 10, "bold"), anchor="w"
+        )
+        lbl.pack(side="left", fill="x", expand=True)
+
+        divider = tk.Frame(inner, bg=P["border"], height=1)
+        divider.pack(fill="x", pady=(0, 8))
+
+        return outer, inner, lbl, badge
+
+    def _format_output_dir_text(self, max_chars=85):
+        prefix = self.tr("out_dir_prefix")
+        path_str = str(self.output_base_dir)
+        full = f"{prefix} {path_str}"
+        if len(full) <= max_chars or max_chars < 28:
+            return full
+        avail = max(16, max_chars - len(prefix) - 4)
+        head = avail // 2 - 2
+        tail = avail - head - 3
+        return f"{prefix} {path_str[:head]}...{path_str[-tail:]}"
+
+    def _build_menubar(self):
+        self.menubar = tk.Menu(self.root, tearoff=0)
+
+        m_file = tk.Menu(self.menubar, tearoff=0)
+        m_file.add_command(label=self.tr("btn_add_folder"), command=self.browse_folder)
+        m_file.add_command(label=self.tr("btn_add_vid"), command=self.browse_videos)
+        m_file.add_command(label=self.tr("menu_add_url"), command=self.add_url_or_teams_dialog)
+        m_file.add_separator()
+        m_file.add_command(label=self.tr("btn_change_dir"), command=self.choose_output_folder)
+        m_file.add_command(label=self.tr("btn_open_dir"), command=self.open_results_folder)
+        m_file.add_separator()
+        m_file.add_command(label=self.tr("btn_load_prof"), command=self.load_calibration_json)
+        m_file.add_command(label=self.tr("btn_save_prof"), command=self.save_calibration_json)
+        m_file.add_separator()
+        m_file.add_command(label=self.tr("btn_load_ladder_model"), command=self.load_ladder_model_json)
+        m_file.add_command(label=self.tr("btn_clear_ladder_model"), command=self.clear_ladder_model_json)
+        m_file.add_separator()
+        m_file.add_command(label=self.tr("menu_exit"), command=self.root.quit)
+        self.menubar.add_cascade(label=self.tr("menu_file"), menu=m_file)
+
+        m_set = tk.Menu(self.menubar, tearoff=0)
+        m_set.add_command(label=self.tr("menu_adv_settings"), command=self.open_advanced_settings_dialog)
+        m_set.add_separator()
+        m_set.add_checkbutton(label=self.tr("chk_auto_calib"), variable=self.var_auto_calib)
+        m_set.add_checkbutton(label=self.tr("chk_per_video_calib"), variable=self.var_per_video_calib)
+        m_set.add_checkbutton(label=self.tr("chk_rev"), variable=self.var_enable_review)
+        self.menubar.add_cascade(label=self.tr("menu_settings"), menu=m_set)
+
+        m_tools = tk.Menu(self.menubar, tearoff=0)
+        m_tools.add_command(label=self.tr("btn_train_ai"), command=self.train_ai_pose_from_gui)
+        self.menubar.add_cascade(label=self.tr("menu_tools"), menu=m_tools)
+
+        m_lang = tk.Menu(self.menubar, tearoff=0)
+        m_lang.add_command(
+            label="Magyar (HU)",
+            command=lambda: self.toggle_language() if self.lang != "hu" else None,
+        )
+        m_lang.add_command(
+            label="English (EN)",
+            command=lambda: self.toggle_language() if self.lang != "en" else None,
+        )
+        self.menubar.add_cascade(label=self.tr("menu_lang"), menu=m_lang)
+
+        self.root.config(menu=self.menubar)
+
+    def _build_ui(self):
+        P = self.PALETTE
+        self._build_menubar()
+
+        # ── 1. TOP CLINICAL INSTRUMENT HEADER ────────────────────────────────
+        self.header_frame = tk.Frame(
+            self.root, bg=P["bg_card"], padx=18, pady=10,
+            highlightthickness=1, highlightbackground=P["border"]
+        )
+        self.header_frame.pack(side="top", fill="x")
+
+        # Pack right button group FIRST so narrow widths never push buttons off-screen
+        self.header_right = tk.Frame(self.header_frame, bg=P["bg_card"])
+        self.header_right.pack(side="right", padx=(8, 0))
+
+        self.btn_change_dir = ttk.Button(
+            self.header_right, text=self.tr("btn_change_dir"), command=self.choose_output_folder, style="Ghost.TButton"
+        )
+        self.btn_change_dir.pack(side="left", padx=(0, 6))
+        ToolTip(self.btn_change_dir, lambda: self.tr("tt_change_dir"))
+
+        self.btn_open_dir = ttk.Button(
+            self.header_right, text=self.tr("btn_open_dir"), command=self.open_results_folder, style="Ghost.TButton"
+        )
+        self.btn_open_dir.pack(side="left", padx=(0, 6))
+        ToolTip(self.btn_open_dir, lambda: self.tr("tt_open_dir"))
+
+        self.btn_lang = ttk.Button(
+            self.header_right, text="HU", width=4, command=self.toggle_language, style="Primary.TButton"
+        )
+        self.btn_lang.pack(side="left")
+
+        self.header_left = tk.Frame(self.header_frame, bg=P["bg_card"])
+        self.header_left.pack(side="left", fill="both", expand=True)
+
+        title_line = tk.Frame(self.header_left, bg=P["bg_card"])
+        title_line.pack(anchor="w", fill="x")
+
+        tk.Label(
+            title_line, text="MOUSEANALYZER PRO", bg=P["bg_card"], fg=P["blue"],
+            font=(self.ui_font, 13, "bold")
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Label(
+            title_line, text=f"v{APP_VERSION}", bg=P["blue_soft"], fg=P["blue"],
+            font=(self.mono_font, 8, "bold"), padx=6, pady=1
+        ).pack(side="left", padx=(0, 10))
+
+        self.header_sep = tk.Frame(title_line, bg=P["border"], width=1, height=14)
+        self.header_sep.pack(side="left", padx=(0, 10))
+
+        self.lbl_subtitle = tk.Label(
+            title_line, text=self.tr("subtitle"),
+            bg=P["bg_card"], fg=P["text_muted"], font=(self.ui_font, 9), anchor="w"
+        )
+        self.lbl_subtitle.pack(side="left", fill="x", expand=True)
+
+        self.lbl_output_dir = tk.Label(
+            self.header_left,
+            text=self._format_output_dir_text(),
+            bg=P["bg_card"], fg=P["text_muted"], font=(self.mono_font, 8), anchor="w"
+        )
+        self.lbl_output_dir.pack(anchor="w", fill="x", pady=(3, 0))
+
+        # ── 2. SYSTEM TELEMETRY STRIP (Zero-Jump Uniform Grid) ──────────────
+        self.kpi_strip = tk.Frame(self.root, bg=P["bg_main"], padx=16, pady=8)
+        self.kpi_strip.pack(side="top", fill="x")
+
+        engine_tag = "YOLO + 9-Point Rodent Skeleton" if self.hybrid_locator.yolo_model is not None else "Adaptive Rodent Geometry + Optical Flow"
+        self.kpi_vars = {
+            "videos": tk.StringVar(value="0"),
+            "calib": tk.StringVar(value="-"),
+            "engine": tk.StringVar(value=engine_tag),
+            "dlc": tk.StringVar(value="GPU Ready" if self.gpu_available else "CPU Mode")
+        }
+
+        self.kpi_title_labels = {}
+        self.kpi_card_wraps = []
+        kpi_defs = [
+            ("videos", "kpi_videos", self.kpi_vars["videos"], P["text_main"]),
+            ("calib", "kpi_calib", self.kpi_vars["calib"], P["blue"]),
+            ("engine", "kpi_engine", self.kpi_vars["engine"], P["emerald"]),
+            ("dlc", "kpi_dlc", self.kpi_vars["dlc"], P["teal"]),
+        ]
+
+        for k_key, k_tr_key, k_var, k_col in kpi_defs:
+            card_wrap = tk.Frame(self.kpi_strip, bg=P["border"], padx=1, pady=1, height=52)
+            card_wrap.pack_propagate(False)
+            card = tk.Frame(card_wrap, bg=P["bg_card"], padx=12, pady=5)
+            card.pack(fill="both", expand=True)
+            lbl_t = tk.Label(
+                card, text=self.tr(k_tr_key), bg=P["bg_card"], fg=P["text_muted"],
+                font=(self.ui_font, 8, "bold"), anchor="w"
+            )
+            lbl_t.pack(anchor="w", fill="x")
+            self.kpi_title_labels[k_key] = lbl_t
+            tk.Label(
+                card, textvariable=k_var, bg=P["bg_card"], fg=k_col,
+                font=(self.mono_font, 10, "bold"), anchor="w"
+            ).pack(anchor="w", fill="x", pady=(1, 0))
+            self.kpi_card_wraps.append(card_wrap)
+
+        self._apply_kpi_layout("4col")
+
+        # ── 4. STATUS, PROGRESS & DIAGNOSTIC LOG (Packed side="bottom" first) ─
+        self.bottom_frame = tk.Frame(self.root, bg=P["bg_main"], padx=16, pady=0)
+        self.bottom_frame.pack(side="bottom", fill="x", pady=(0, 12))
+
+        log_outer, log_card, self.lbl_sec3, self.badge_sec3 = self._create_section_card(
+            self.bottom_frame, self.tr("sec3_title"), P["blue"], self.tr("badge_log")
+        )
+        log_outer.pack(fill="x")
+
+        prog_strip = tk.Frame(
+            log_card, bg=P["bg_panel"], padx=10, pady=6,
+            highlightthickness=1, highlightbackground=P["border"]
+        )
+        prog_strip.pack(fill="x", pady=(0, 6))
+
+        self.progress_lbl = tk.Label(
+            prog_strip, text=self.tr("prog_idle", done=0, total=0),
+            bg=P["bg_panel"], fg=P["text_main"], font=(self.ui_font, 9, "bold"), anchor="w"
+        )
+        self.progress_lbl.pack(anchor="w", fill="x", pady=(0, 4))
+
+        self.progress_bar = ttk.Progressbar(
+            prog_strip, style="Emerald.Horizontal.TProgressbar", mode="determinate"
+        )
+        self.progress_bar.pack(fill="x")
+
+        log_border = tk.Frame(log_card, bg=P["border"], padx=1, pady=1)
+        log_border.pack(fill="both", expand=True)
+
+        self.log_area = scrolledtext.ScrolledText(
+            log_border, wrap=tk.WORD, font=(self.mono_font, 9),
+            height=4, state="disabled", bg="#F8FAFC", fg=P["text_main"],
+            insertbackground=P["blue"], relief="flat", borderwidth=0, padx=8, pady=6
+        )
+        self.log_area.pack(fill="both", expand=True)
+
+        # ── 3. CENTRAL SPLIT WORKSPACE ──────────────────────────────────────
+        self.center_workspace = tk.Frame(self.root, bg=P["bg_main"], padx=16, pady=0)
+        self.center_workspace.pack(side="top", fill="both", expand=True)
+
+        # LEFT PANEL: RECORDINGS & SUBJECT TABLE
+        self.list_outer, self.list_card, self.lbl_sec1, self.badge_sec1 = self._create_section_card(
+            self.center_workspace, self.tr("sec1_title"), P["blue"], self.tr("badge_queue")
+        )
+        self.list_outer.pack_propagate(False)
+
+        self.toolbar = tk.Frame(self.list_card, bg=P["bg_card"])
+        self.toolbar.pack(fill="x", pady=(0, 8))
+
+        self.btn_add_folder = ttk.Button(
+            self.toolbar, text=self.tr("btn_add_folder"), command=self.browse_folder, style="Primary.TButton"
+        )
+        ToolTip(self.btn_add_folder, lambda: self.tr("tt_add_folder"))
+
+        self.btn_add_vid = ttk.Button(
+            self.toolbar, text=self.tr("btn_add_vid"), command=self.browse_videos, style="Teal.TButton"
+        )
+        ToolTip(self.btn_add_vid, lambda: self.tr("tt_add_vid"))
+
+        self.btn_edit_id = ttk.Button(
+            self.toolbar, text=self.tr("btn_edit_id"), command=lambda: self.edit_animal_id(None), style="Ghost.TButton"
+        )
+        ToolTip(self.btn_edit_id, lambda: self.tr("tt_edit_id"))
+
+        self.btn_remove_vid = ttk.Button(
+            self.toolbar, text=self.tr("btn_remove_vid"), command=self.remove_selected_video, style="SoftRed.TButton"
+        )
+        ToolTip(self.btn_remove_vid, lambda: self.tr("tt_remove_vid"))
+
+        self.btn_clear_vid = ttk.Button(
+            self.toolbar, text=self.tr("btn_clear_vid"), command=self.clear_videos, style="Ghost.TButton"
+        )
+        ToolTip(self.btn_clear_vid, lambda: self.tr("tt_clear_vid"))
+
+        self._apply_toolbar_layout("1row")
+
+        tree_container = tk.Frame(self.list_card, bg=P["border"], padx=1, pady=1)
+        tree_container.pack(fill="both", expand=True)
+        tree_container.grid_rowconfigure(0, weight=1)
+        tree_container.grid_columnconfigure(0, weight=1)
+
+        columns = ("filename", "animal_id", "status", "path")
+        self.tree = ttk.Treeview(tree_container, columns=columns, show="headings", height=6, selectmode="browse")
+        self.tree.heading("filename", text=self.tr("col_fname"))
+        self.tree.heading("animal_id", text=self.tr("col_id"))
+        self.tree.heading("status", text=self.tr("col_status"))
+        self.tree.heading("path", text=self.tr("col_path"))
+
+        self.tree.column("filename", width=180, minwidth=90, anchor="w", stretch=True)
+        self.tree.column("animal_id", width=85, minwidth=60, anchor="center", stretch=False)
+        self.tree.column("status", width=130, minwidth=80, anchor="center", stretch=False)
+        self.tree.column("path", width=220, minwidth=100, anchor="w", stretch=True)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+
+        scrollbar = ttk.Scrollbar(tree_container, orient="vertical", command=self.tree.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        xscrollbar = ttk.Scrollbar(tree_container, orient="horizontal", command=self.tree.xview)
+        xscrollbar.grid(row=1, column=0, columnspan=2, sticky="ew")
+        self.tree.configure(yscrollcommand=scrollbar.set, xscrollcommand=xscrollbar.set)
+        self.tree.bind("<Double-1>", self.edit_animal_id)
+        self.tree.bind("<Return>", self.edit_animal_id)
+        self.tree.bind("<KP_Enter>", self.edit_animal_id)
+        self.tree.bind("<F2>", self.edit_animal_id)
+        self.tree.bind("<Configure>", self._on_tree_configure)
+
+        # RIGHT PANEL: STREAMLINED 3-MODE SELECTOR & EXECUTION DOCK
+        self.ctrl_outer, self.control_card, self.lbl_sec2, self.badge_sec2 = self._create_section_card(
+            self.center_workspace, self.tr("sec2_title"), P["blue"], self.tr("badge_mode")
+        )
+        self.ctrl_outer.pack_propagate(False)
+
+        # Pinned Execution Dock at the bottom of control_card
+        exec_dock = tk.Frame(self.control_card, bg=P["bg_card"])
+        exec_dock.pack(side="bottom", fill="x", pady=(6, 0))
+
+        tk.Frame(exec_dock, bg=P["border"], height=1).pack(fill="x", pady=(0, 8))
+
+        self.lbl_sub_exec = tk.Label(
+            exec_dock, text=self.tr("sub_exec"), bg=P["bg_card"], fg=P["text_muted"],
+            font=(self.ui_font, 8, "bold")
+        )
+        self.lbl_sub_exec.pack(anchor="w", pady=(0, 5))
+
+        self.btn_start = ttk.Button(
+            exec_dock, text=self.tr("btn_start"), command=self.start_workflow, style="Emerald.TButton"
+        )
+        self.btn_start.pack(fill="x", pady=(0, 6))
+        ToolTip(self.btn_start, lambda: self.tr("tt_start"))
+
+        exec_sub_row = tk.Frame(exec_dock, bg=P["bg_card"])
+        exec_sub_row.pack(fill="x")
+
+        self.btn_quick_start = ttk.Button(
+            exec_sub_row, text=self.tr("btn_quick"), command=self.start_quick_workflow, style="Teal.TButton"
+        )
+        self.btn_quick_start.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ToolTip(self.btn_quick_start, lambda: self.tr("tt_quick"))
+
+        self.btn_stop = ttk.Button(
+            exec_sub_row, text=self.tr("btn_stop"), command=self.stop_analysis, style="Danger.TButton", state="disabled"
+        )
+        self.btn_stop.pack(side="right")
+        ToolTip(self.btn_stop, lambda: self.tr("tt_stop"))
+
+        # Upper section: strictly 3 clinical mode buttons + active mode summary
+        self.ctrl_inner = tk.Frame(self.control_card, bg=P["bg_card"])
+        self.ctrl_inner.pack(side="top", fill="both", expand=True)
+
+        self.lbl_sub_mode = tk.Label(
+            self.ctrl_inner, text=self.tr("sub_mode_select"), bg=P["bg_card"], fg=P["text_muted"],
+            font=(self.ui_font, 8, "bold")
+        )
+        self.lbl_sub_mode.pack(anchor="w", pady=(2, 8))
+
+        self.btn_mode_fixed = ttk.Button(
+            self.ctrl_inner, text=self.tr("mode_fixed_btn"),
+            command=lambda: self.set_analysis_mode("fixed"), style="ModeActive.TButton"
+        )
+        self.btn_mode_fixed.pack(fill="x", pady=(0, 7))
+        ToolTip(self.btn_mode_fixed, lambda: self.tr("mode_fixed_desc"))
+
+        self.btn_mode_moving = ttk.Button(
+            self.ctrl_inner, text=self.tr("mode_moving_btn"),
+            command=lambda: self.set_analysis_mode("moving"), style="ModeIdle.TButton"
+        )
+        self.btn_mode_moving.pack(fill="x", pady=(0, 7))
+        ToolTip(self.btn_mode_moving, lambda: self.tr("tt_moving_cam"))
+
+        self.btn_mode_hotpad = ttk.Button(
+            self.ctrl_inner, text=self.tr("mode_hotpad_btn"),
+            command=lambda: self.set_analysis_mode("hotpad"), style="ModeIdle.TButton"
+        )
+        self.btn_mode_hotpad.pack(fill="x", pady=(0, 10))
+        ToolTip(self.btn_mode_hotpad, lambda: self.tr("tt_hotpad_mode"))
+
+        mode_info_box = tk.Frame(
+            self.ctrl_inner, bg=P["bg_panel"], padx=10, pady=8,
+            highlightthickness=1, highlightbackground=P["border"]
+        )
+        mode_info_box.pack(fill="x", pady=(2, 4))
+
+        self.lbl_mode_desc = tk.Label(
+            mode_info_box, text=self.tr("mode_fixed_desc"),
+            bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8),
+            anchor="w", justify="left", wraplength=320
+        )
+        self.lbl_mode_desc.pack(fill="x")
+
+        def _on_ctrl_inner_cfg(event=None):
+            if self.ctrl_inner.winfo_exists():
+                self._update_ctrl_internal_responsiveness(max(200, self.ctrl_inner.winfo_width()))
+
+        self.ctrl_inner.bind("<Configure>", _on_ctrl_inner_cfg)
+        self._sync_mode_buttons()
+
+        # Initial workspace layout & responsive event binding
+        self._apply_workspace_layout("split", 1260)
+        self.root.bind("<Configure>", self._on_root_configure)
+
+        self.log(
+            f"[{APP_NAME} v{APP_VERSION}] Ready. Clinical 3-mode workstation initialized."
+        )
+
+    def _apply_kpi_layout(self, mode):
+        if self._kpi_mode == mode:
+            return
+        self._kpi_mode = mode
+        for w in self.kpi_card_wraps:
+            w.grid_forget()
+
+        if mode == "4col":
+            for c in range(4):
+                self.kpi_strip.grid_columnconfigure(c, weight=1, uniform="kpi_col")
+            self.kpi_strip.grid_rowconfigure(0, weight=0)
+            self.kpi_strip.grid_rowconfigure(1, weight=0)
+            for idx, w in enumerate(self.kpi_card_wraps):
+                w.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 8, 0), pady=0)
+        else:
+            self.kpi_strip.grid_columnconfigure(0, weight=1, uniform="kpi_col")
+            self.kpi_strip.grid_columnconfigure(1, weight=1, uniform="kpi_col")
+            self.kpi_strip.grid_columnconfigure(2, weight=0, uniform="")
+            self.kpi_strip.grid_columnconfigure(3, weight=0, uniform="")
+            for idx, w in enumerate(self.kpi_card_wraps):
+                r, c = divmod(idx, 2)
+                w.grid(row=r, column=c, sticky="nsew", padx=(0 if c == 0 else 8, 0), pady=(0 if r == 0 else 6, 0))
+
+    def _apply_toolbar_layout(self, mode):
+        if self._toolbar_mode == mode:
+            return
+        self._toolbar_mode = mode
+        for b in (self.btn_add_folder, self.btn_add_vid, self.btn_edit_id, self.btn_remove_vid, self.btn_clear_vid):
+            b.grid_forget()
+
+        if mode == "1row":
+            for c in range(6):
+                self.toolbar.grid_columnconfigure(c, weight=1 if c == 4 else 0, uniform="")
+            self.btn_add_folder.grid(row=0, column=0, sticky="w", padx=(0, 6), pady=0)
+            self.btn_add_vid.grid(row=0, column=1, sticky="w", padx=(0, 6), pady=0)
+            self.btn_edit_id.grid(row=0, column=2, sticky="w", padx=(0, 6), pady=0)
+            self.btn_remove_vid.grid(row=0, column=3, sticky="w", padx=(0, 6), pady=0)
+            self.btn_clear_vid.grid(row=0, column=5, sticky="e", padx=0, pady=0)
+        else:
+            for c in range(3):
+                self.toolbar.grid_columnconfigure(c, weight=1, uniform="tb_col")
+            for c in range(3, 6):
+                self.toolbar.grid_columnconfigure(c, weight=0, uniform="")
+            self.btn_add_folder.grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 4))
+            self.btn_add_vid.grid(row=0, column=1, sticky="ew", padx=2, pady=(0, 4))
+            self.btn_edit_id.grid(row=0, column=2, sticky="ew", padx=(4, 0), pady=(0, 4))
+            self.btn_remove_vid.grid(row=1, column=0, columnspan=2, sticky="ew", padx=(0, 4), pady=0)
+            self.btn_clear_vid.grid(row=1, column=2, sticky="ew", padx=(4, 0), pady=0)
+
+    def _apply_param_grid_layout(self, mode):
+        if self._param_grid_mode == mode:
+            return
+        self._param_grid_mode = mode
+
+    def _update_ctrl_internal_responsiveness(self, ctrl_inner_w):
+        if self._param_grid_mode == "2col" and ctrl_inner_w < 335:
+            self._apply_param_grid_layout("1col")
+        elif self._param_grid_mode == "1col" and ctrl_inner_w >= 350:
+            self._apply_param_grid_layout("2col")
+
+        wrap_px = max(180, ctrl_inner_w - 28)
+        if abs(wrap_px - self._last_ctrl_wrap) >= 10:
+            self._last_ctrl_wrap = wrap_px
+            lbl_desc = getattr(self, "lbl_mode_desc", None)
+            if lbl_desc is not None and lbl_desc.winfo_exists():
+                lbl_desc.config(wraplength=wrap_px)
+
+    def _apply_workspace_layout(self, mode, win_w):
+        ctrl_w = min(435, max(350, int(win_w * 0.36)))
+        if self._workspace_mode != mode:
+            self._workspace_mode = mode
+            self.list_outer.grid_forget()
+            self.ctrl_outer.grid_forget()
+
+            if mode == "split":
+                self.center_workspace.grid_rowconfigure(0, weight=1, minsize=200)
+                self.center_workspace.grid_rowconfigure(1, weight=0, minsize=0)
+                self.center_workspace.grid_columnconfigure(0, weight=1, minsize=340)
+                self.center_workspace.grid_columnconfigure(1, weight=0, minsize=ctrl_w)
+                self.ctrl_outer.configure(width=ctrl_w)
+                self.list_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
+                self.ctrl_outer.grid(row=0, column=1, sticky="nsew", padx=0, pady=(0, 8))
+            else:
+                self.center_workspace.grid_rowconfigure(0, weight=5, minsize=165)
+                self.center_workspace.grid_rowconfigure(1, weight=6, minsize=210)
+                self.center_workspace.grid_columnconfigure(0, weight=1, minsize=260)
+                self.center_workspace.grid_columnconfigure(1, weight=0, minsize=0)
+                self.ctrl_outer.configure(width=max(280, win_w - 32))
+                self.list_outer.grid(row=0, column=0, sticky="nsew", padx=0, pady=(0, 8))
+                self.ctrl_outer.grid(row=1, column=0, sticky="nsew", padx=0, pady=(0, 8))
+        elif mode == "split":
+            cur_min = self.center_workspace.grid_columnconfigure(1).get("minsize", 0)
+            if abs(ctrl_w - cur_min) >= 6:
+                self.center_workspace.grid_columnconfigure(1, weight=0, minsize=ctrl_w)
+                self.ctrl_outer.configure(width=ctrl_w)
+
+    def _on_tree_configure(self, event=None):
+        if not hasattr(self, "tree") or not self.tree.winfo_exists():
+            return
+        tw = self.tree.winfo_width()
+        if tw <= 50:
+            return
+        if abs(tw - self._last_tree_w) >= 4:
+            self._last_tree_w = tw
+            avail = max(310, tw - 4)
+            w_id = max(65, min(95, int(avail * 0.14)))
+            w_st = max(90, min(145, int(avail * 0.21)))
+            w_fn = max(110, int(avail * 0.31))
+            w_pt = max(100, avail - w_id - w_st - w_fn)
+            self.tree.column("filename", width=w_fn)
+            self.tree.column("animal_id", width=w_id)
+            self.tree.column("status", width=w_st)
+            self.tree.column("path", width=w_pt)
+
+        # Keep inline Subject ID editor aligned if open during resize
+        if self._inline_id_entry and self._inline_id_entry.winfo_exists() and self._inline_id_uid:
+            bbox = self.tree.bbox(self._inline_id_uid, "animal_id")
+            if bbox and bbox[2] > 0:
+                x, y, w, h = bbox
+                self._inline_id_entry.place(x=x, y=max(0, y - 2), width=w, height=max(24, h + 4))
+
+    def _on_root_configure(self, event=None):
+        if event is not None and event.widget is not self.root:
+            return
+        w = self.root.winfo_width()
+        h = self.root.winfo_height()
+        if w <= 100 or h <= 100:
+            return
+        if abs(w - self._last_root_size[0]) < 3 and abs(h - self._last_root_size[1]) < 3:
+            return
+        self._last_root_size = (w, h)
+        if self._resp_after_id is not None:
+            try:
+                self.root.after_cancel(self._resp_after_id)
+            except tk.TclError:
+                pass
+        self._resp_after_id = self.root.after(12, lambda: self._apply_responsive_root(w, h))
+
+    def _apply_responsive_root(self, w, h):
+        self._resp_after_id = None
+        if not self.root.winfo_exists():
+            return
+
+        # 1. Header subtitle visibility & output path truncation
+        if self._subtitle_visible and w < 860:
+            self._subtitle_visible = False
+            self.header_sep.pack_forget()
+            self.lbl_subtitle.pack_forget()
+        elif not self._subtitle_visible and w >= 890:
+            self._subtitle_visible = True
+            self.header_sep.pack(side="left", padx=(0, 10))
+            self.lbl_subtitle.pack(side="left", fill="x", expand=True)
+
+        max_path_chars = max(32, int((w - 310) / 7.2))
+        self.lbl_output_dir.config(text=self._format_output_dir_text(max_path_chars))
+
+        # 2. KPI Strip reflow (4 columns vs 2x2 grid with hysteresis)
+        if self._kpi_mode == "4col" and w < 830:
+            self._apply_kpi_layout("2x2")
+        elif self._kpi_mode == "2x2" and w >= 860:
+            self._apply_kpi_layout("4col")
+
+        # 3. Central Workspace reflow (Split vs Stacked with hysteresis)
+        target_ws = self._workspace_mode or "split"
+        if target_ws == "split" and w < 880:
+            target_ws = "stacked"
+        elif target_ws == "stacked" and w >= 910:
+            target_ws = "split"
+        self._apply_workspace_layout(target_ws, w)
+
+        # 4. Left Panel Toolbar reflow (1 row vs 2 rows based on available list card width)
+        list_avail_w = (w - 32) if target_ws == "stacked" else (w - min(435, max(350, int(w * 0.36))) - 48)
+        if self._toolbar_mode == "1row" and list_avail_w < 740:
+            self._apply_toolbar_layout("2row")
+        elif self._toolbar_mode == "2row" and list_avail_w >= 770:
+            self._apply_toolbar_layout("1row")
+
+        # 5. Diagnostic log height adaptation for compact vertical screens
+        target_log_h = 3 if h < 680 else (4 if h < 760 else 5)
+        if int(self.log_area.cget("height")) != target_log_h:
+            self.log_area.config(height=target_log_h)
+
+    def open_advanced_settings_dialog(self):
+        P = self.PALETTE
+        win = tk.Toplevel(self.root)
+        win.title(self.tr("settings_title"))
+        win.geometry("700x630")
+        win.minsize(520, 480)
+        win.configure(bg=P["bg_card"])
+        win.resizable(True, True)
+        win.transient(self.root)
+        win.grab_set()
+
+        container = tk.Frame(win, bg=P["bg_card"], padx=22, pady=16)
+        container.pack(fill="both", expand=True)
+
+        # Pack bottom button bar FIRST at side="bottom" so it is never clipped
+        bottom_row = tk.Frame(container, bg=P["bg_card"])
+        bottom_row.pack(side="bottom", fill="x", pady=(8, 0))
+
+        ttk.Button(bottom_row, text=self.tr("btn_load_prof"), command=self.load_calibration_json, style="Ghost.TButton").pack(side="left", padx=(0, 8))
+        ttk.Button(bottom_row, text=self.tr("btn_save_prof"), command=self.save_calibration_json, style="Ghost.TButton").pack(side="left")
+        ttk.Button(bottom_row, text=self.tr("btn_close_settings"), command=win.destroy, style="Emerald.TButton").pack(side="right")
+
+        tk.Label(
+            container, text=self.tr("settings_title"),
+            bg=P["bg_card"], fg=P["text_main"], font=(self.ui_font, 11, "bold")
+        ).pack(side="top", anchor="w", pady=(0, 10))
+
+        chk_panel = tk.Frame(container, bg=P["bg_panel"], padx=14, pady=10, highlightthickness=1, highlightbackground=P["border"])
+        chk_panel.pack(side="top", fill="x", pady=(0, 12))
+
+        for tr_key, var in [
+            ("chk_auto_calib", self.var_auto_calib),
+            ("chk_per_video_calib", self.var_per_video_calib),
+            ("chk_rev", self.var_enable_review),
+            ("chk_hotpad_dlc", self.var_hotpad_use_dlc),
+            ("chk_hotpad_audit", self.var_hotpad_audit_video),
+            ("chk_yolo_fusion", self.var_yolo_fusion),
+            ("chk_lock_lr", self.var_lock_lr_direction),
+            ("chk_bidirectional", self.var_bidirectional),
+            ("chk_zones", self.var_enable_zones),
+            ("chk_kin", self.var_enable_kinematics),
+            ("chk_gpu", self.var_use_gpu),
+            ("chk_kalman", self.var_use_kalman),
+            ("chk_dlc_sa", self.var_dlc_superanimal),
+            ("chk_dlc_exp", self.var_dlc_export_train),
+        ]:
+            cb = tk.Checkbutton(
+                chk_panel, text=self.tr(tr_key), variable=var,
+                bg=P["bg_panel"], fg=P["text_main"], selectcolor=P["bg_card"],
+                activebackground=P["bg_panel"], activeforeground=P["blue"],
+                font=(self.ui_font, 9), anchor="w"
+            )
+            cb.pack(fill="x", pady=1)
+
+        num_panel = tk.Frame(container, bg=P["bg_panel"], padx=14, pady=10, highlightthickness=1, highlightbackground=P["border"])
+        num_panel.pack(side="top", fill="x", pady=(0, 6))
+        for c in range(3):
+            num_panel.grid_columnconfigure(c, weight=1, uniform="adv_num")
+
+        def add_spin_item_grid(parent, r, c, tr_key, var, from_, to_, inc, width=6):
+            box = tk.Frame(parent, bg=P["bg_panel"])
+            box.grid(row=r, column=c, sticky="ew", padx=(0, 10), pady=4)
+            tk.Label(box, text=self.tr(tr_key), bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")).pack(anchor="w")
+            sp = tk.Spinbox(
+                box, from_=from_, to=to_, increment=inc, textvariable=var, width=width,
+                font=(self.mono_font, 9, "bold"), bg=P["bg_card"], fg=P["text_main"],
+                insertbackground=P["text_main"], buttonbackground="#E2E8F0", relief="solid", bd=1
+            )
+            sp.pack(anchor="w", pady=(2, 0))
+
+        add_spin_item_grid(num_panel, 0, 0, "lbl_runs_target", self.var_protocol_runs, 1, 10, 1, width=5)
+        add_spin_item_grid(num_panel, 0, 1, "lbl_threads", self.var_threads, 1, 16, 1, width=5)
+        add_spin_item_grid(num_panel, 0, 2, "lbl_stride", self.var_stride, 1, 5, 1, width=5)
+        add_spin_item_grid(num_panel, 1, 0, "lbl_cooldown", self.var_cooldown, 0.05, 5.0, 0.05, width=6)
+        add_spin_item_grid(num_panel, 1, 1, "lbl_mindist", self.var_min_dist, 0, 200, 5, width=6)
+        add_spin_item_grid(num_panel, 2, 0, "lbl_hotpad_cutoff", self.var_hotpad_cutoff, 5.0, 300.0, 5.0, width=6)
+        add_spin_item_grid(num_panel, 2, 1, "lbl_gatecm", self.var_gate_cm, 5.0, 500.0, 1.0, width=6)
+
+        lat_box = tk.Frame(num_panel, bg=P["bg_panel"])
+        lat_box.grid(row=2, column=2, sticky="ew", padx=(0, 10), pady=4)
+        tk.Label(lat_box, text=self.tr("lbl_hotpad_latency"), bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")).pack(anchor="w")
+        ttk.Combobox(
+            lat_box, textvariable=self.var_hotpad_latency_mode,
+            values=list(self._HOTPAD_LATENCY_LABELS), width=18, state="readonly",
+        ).pack(anchor="w", pady=(2, 0))
+
+        dec_box = tk.Frame(num_panel, bg=P["bg_panel"])
+        dec_box.grid(row=1, column=2, sticky="ew", padx=(0, 10), pady=4)
+        tk.Label(dec_box, text=self.tr("lbl_dec"), bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")).pack(anchor="w")
+        combo_dec = ttk.Combobox(dec_box, textvariable=self.var_decimal, values=[". (OriginPro)", ", (HU Excel)"], width=13, state="readonly")
+        combo_dec.pack(anchor="w", pady=(2, 0))
+
+        ladder_panel = tk.Frame(container, bg=P["bg_panel"], padx=14, pady=8, highlightthickness=1, highlightbackground=P["border"])
+        ladder_panel.pack(side="top", fill="x", pady=(6, 6))
+        tk.Label(
+            ladder_panel, text=self.tr("lbl_ladder_model"),
+            bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")
+        ).pack(side="left", padx=(0, 8))
+        lbl_lm_val = tk.Label(
+            ladder_panel, text="", bg=P["bg_card"], fg=P["text_main"],
+            font=(self.mono_font, 8), anchor="w", padx=8, pady=3, relief="solid", bd=1
+        )
+        lbl_lm_val.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        def _sync_lm_label():
+            if not win.winfo_exists():
+                return
+            p_val = self.var_ladder_model_path.get().strip()
+            lbl_lm_val.config(text=os.path.basename(p_val) if p_val else self.tr("ladder_model_auto"))
+
+        def _pick_lm():
+            self.load_ladder_model_json()
+            _sync_lm_label()
+
+        def _reset_lm():
+            self.clear_ladder_model_json()
+            _sync_lm_label()
+
+        _sync_lm_label()
+        ttk.Button(ladder_panel, text="Auto", command=_reset_lm, style="Ghost.TButton").pack(side="right")
+        ttk.Button(ladder_panel, text="...", command=_pick_lm, width=4, style="Ghost.TButton").pack(side="right", padx=(0, 6))
+
+    def _update_ui_texts(self):
+        self.root.title(self.tr("app_window_title", app_name=APP_NAME, version=APP_VERSION))
+        self.lbl_subtitle.config(text=self.tr("subtitle"))
+        max_path_chars = max(32, int((max(800, self.root.winfo_width()) - 310) / 7.2))
+        self.lbl_output_dir.config(text=self._format_output_dir_text(max_path_chars))
+        self.btn_change_dir.config(text=self.tr("btn_change_dir"))
+        self.btn_open_dir.config(text=self.tr("btn_open_dir"))
+        self.btn_lang.config(text="EN" if self.lang == "en" else "HU")
+
+        self._build_menubar()
+
+        for k_key, tr_key in [("videos", "kpi_videos"), ("calib", "kpi_calib"), ("engine", "kpi_engine"), ("dlc", "kpi_dlc")]:
+            self.kpi_title_labels[k_key].config(text=self.tr(tr_key))
+
+        self.lbl_sec1.config(text=self.tr("sec1_title"))
+        if hasattr(self, "badge_sec1") and self.badge_sec1:
+            self.badge_sec1.config(text=self.tr("badge_queue"))
+        if hasattr(self, "btn_add_folder"):
+            self.btn_add_folder.config(text=self.tr("btn_add_folder"))
+        self.btn_add_vid.config(text=self.tr("btn_add_vid"))
+        self.btn_edit_id.config(text=self.tr("btn_edit_id"))
+        self.btn_remove_vid.config(text=self.tr("btn_remove_vid"))
+        self.btn_clear_vid.config(text=self.tr("btn_clear_vid"))
+
+        self.tree.heading("filename", text=self.tr("col_fname"))
+        self.tree.heading("animal_id", text=self.tr("col_id"))
+        self.tree.heading("status", text=self.tr("col_status"))
+        self.tree.heading("path", text=self.tr("col_path"))
+
+        self.lbl_sec2.config(text=self.tr("sec2_title"))
+        if hasattr(self, "badge_sec2") and self.badge_sec2:
+            self.badge_sec2.config(text=self.tr("badge_mode"))
+        if hasattr(self, "lbl_sub_mode"):
+            self.lbl_sub_mode.config(text=self.tr("sub_mode_select"))
+        if hasattr(self, "btn_mode_fixed"):
+            self.btn_mode_fixed.config(text=self.tr("mode_fixed_btn"))
+        if hasattr(self, "btn_mode_moving"):
+            self.btn_mode_moving.config(text=self.tr("mode_moving_btn"))
+        if hasattr(self, "btn_mode_hotpad"):
+            self.btn_mode_hotpad.config(text=self.tr("mode_hotpad_btn"))
+        self._sync_mode_buttons()
+        if hasattr(self, "lbl_sub_exec"):
+            self.lbl_sub_exec.config(text=self.tr("sub_exec"))
+
+        self.btn_start.config(text=self.tr("btn_start"))
+        self.btn_quick_start.config(text=self.tr("btn_quick"))
+        self.btn_stop.config(text=self.tr("btn_stop"))
+        self.lbl_sec3.config(text=self.tr("sec3_title"))
+        if hasattr(self, "badge_sec3") and self.badge_sec3:
+            self.badge_sec3.config(text=self.tr("badge_log"))
+
+        if not self.is_running:
+            self.progress_lbl.config(text=self.tr("prog_idle", done=self.completed_videos, total=len(self.video_data)))
+
+    def _refresh_kpi_cards(self):
+        self.kpi_vars["videos"].set(self.tr("kpi_vid_val", n=len(self.video_data)))
+        if self.var_hotpad_mode.get():
+            cutoff_txt = str(self.var_hotpad_cutoff.get() or "30.0").strip()
+            self.kpi_vars["calib"].set(f"Hotpad (Cutoff: {cutoff_txt}s)")
+            self.kpi_vars["engine"].set(
+                "Hotpad (DLC TopView)" if self.var_hotpad_use_dlc.get() else "Hotpad (OpenCV)"
+            )
+        elif self.var_moving_camera.get():
+            lm_path = self.var_ladder_model_path.get().strip() if getattr(self, "var_ladder_model_path", None) is not None else ""
+            if lm_path:
+                lm_name = os.path.basename(lm_path)
+                self.kpi_vars["calib"].set(f"Mozgó kamera ({lm_name})" if self.lang == "hu" else f"Moving Camera ({lm_name})")
+            else:
+                self.kpi_vars["calib"].set("Mozgó kamera (.MTS)" if self.lang == "hu" else "Moving Camera (.MTS)")
+            self.kpi_vars["engine"].set("Panorama + Overhead Drift")
+        else:
+            if self.saved_geometry:
+                g = self.saved_geometry
+                self.kpi_vars["calib"].set(self.tr("kpi_cal_active", w=g["rw"], h=g["rh"]))
+            else:
+                self.kpi_vars["calib"].set(self.tr("kpi_cal_none"))
+            if getattr(self.hybrid_locator, "is_rodent_pose", False):
+                self.kpi_vars["engine"].set(f"YOLOv8 9-Pt Rodent AI ({self.hybrid_locator.device.upper()})")
+            elif self.hybrid_locator.yolo_model is not None:
+                self.kpi_vars["engine"].set(f"YOLO AI ({self.hybrid_locator.device.upper()}) + OpenCV")
+            else:
+                self.kpi_vars["engine"].set("9-Pt Skeleton + Curved Fault")
+
+        if self.gpu_available and self.var_use_gpu.get():
+            self.kpi_vars["dlc"].set(f"Aktív: {self.gpu_device_name}" if self.lang == "hu" else f"Active: {self.gpu_device_name}")
+        else:
+            self.kpi_vars["dlc"].set("CPU mód" if self.lang == "hu" else "CPU Mode")
+
+    _refresh_kpi_summary = _refresh_kpi_cards
+
+    def train_ai_pose_from_gui(self):
+        if self.is_running:
+            return
+        if not self.video_data:
+            messagebox.showwarning(self.tr("msg_no_vid_title"), self.tr("msg_no_vid_body"))
+            return
+        self.open_training_preview_window()
+
+    def open_training_preview_window(self):
+        """
+        Interactive Rodent AI Training & Dataset Preview Studio:
+        - Asynchronously harvests candidate frames with bounding boxes and anatomical keypoints.
+        - Split-view laboratory workstation GUI with interactive zoom/pan canvas.
+        - Ground truth BBox, contour mask, snout, torso, tail, and paw skeleton overlays.
+        - Frame exclusion toggle to prune imperfect crops before fine-tuning.
+        - Live training progress bar and console feedback.
+        - Post-training verification mode: runs the newly fine-tuned model on preview crops in real time.
+        """
+        P = self.PALETTE
+        preview_win = tk.Toplevel(self.root)
+        preview_win.title(f"{APP_NAME} — {self.tr('train_preview_title')}")
+        try:
+            sw = preview_win.winfo_screenwidth()
+            sh = preview_win.winfo_screenheight()
+            pw = min(1240, max(740, sw - 60))
+            ph = min(820, max(580, sh - 80))
+            preview_win.geometry(f"{pw}x{ph}")
+        except tk.TclError:
+            preview_win.geometry("1240x820")
+        preview_win.minsize(680, 520)
+        preview_win.configure(bg=P["bg_main"])
+        preview_win.transient(self.root)
+        preview_win.grab_set()
+        preview_win.lift()
+        preview_win.focus_force()
+
+        # Top Header Banner
+        top_banner = tk.Frame(preview_win, bg=P["bg_card"], padx=18, pady=10, highlightthickness=1, highlightbackground=P["border"])
+        top_banner.pack(side="top", fill="x")
+        tk.Label(
+            top_banner,
+            text=self.tr("train_preview_title"),
+            bg=P["bg_card"], fg=P["text_main"], font=(self.ui_font, 13, "bold"), anchor="w"
+        ).pack(anchor="w", fill="x")
+        lbl_banner_sub = tk.Label(
+            top_banner,
+            text=self.tr("train_preview_banner"),
+            bg=P["bg_card"], fg=P["text_muted"], font=(self.ui_font, 9),
+            anchor="w", justify="left"
+        )
+        lbl_banner_sub.pack(anchor="w", fill="x", pady=(2, 0))
+
+        # Main Body (Grid with Split / Stacked responsive modes)
+        body = tk.Frame(preview_win, bg=P["bg_main"], padx=14, pady=10)
+        body.pack(side="top", fill="both", expand=True)
+
+        # Left Column: Dataset Inspection & Canvas
+        left_outer, left_panel, _, _ = self._create_section_card(
+            body, self.tr("preview_inspector_title"), P["teal"], self.tr("badge_inspector")
+        )
+        left_outer.pack_propagate(False)
+
+        # Left Nav Bar: responsive grid
+        nav_box = tk.Frame(left_panel, bg=P["bg_card"])
+        nav_box.pack(side="top", fill="x", pady=(0, 6))
+
+        nav_row1 = tk.Frame(nav_box, bg=P["bg_card"])
+        nav_row1.pack(fill="x", pady=(0, 4))
+
+        nav_row2 = tk.Frame(nav_box, bg=P["bg_card"])
+        nav_row2.pack(fill="x")
+
+        samples_list = []
+        current_idx = [0]
+        view_state = {"zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0, "drag_start": None}
+        photo_ref = [None]
+        harvest_stop_event = threading.Event()
+        train_stop_event = threading.Event()
+
+        var_zoom_rodent = tk.BooleanVar(value=True)
+        var_show_ai = tk.BooleanVar(value=True)
+
+        btn_prev = ttk.Button(nav_row1, text=self.tr("btn_prev_sample"), style="Ghost.TButton", takefocus=False)
+        lbl_counter = tk.Label(
+            nav_row1, text=self.tr("lbl_sample_counter", cur=0, tot=0), bg=P["bg_card"], fg=P["text_main"],
+            font=(self.mono_font, 10, "bold"), width=14, anchor="center"
+        )
+        btn_next = ttk.Button(nav_row1, text=self.tr("btn_next_sample"), style="Ghost.TButton", takefocus=False)
+        btn_exclude = ttk.Button(nav_row1, text=self.tr("btn_exclude_sample"), style="Ghost.TButton", takefocus=False)
+        btn_auto_clean = ttk.Button(nav_row1, text=self.tr("btn_auto_clean"), style="Ghost.TButton", takefocus=False)
+        ToolTip(btn_auto_clean, lambda: self.tr("tt_auto_clean"))
+        btn_rescan = ttk.Button(nav_row1, text=self.tr("btn_rescan_samples"), style="Ghost.TButton", takefocus=False)
+        ToolTip(btn_rescan, lambda: self.tr("tt_rescan_samples"))
+
+        nav_mode_state = [None]
+
+        def _apply_nav_layout(mode):
+            if nav_mode_state[0] == mode:
+                return
+            nav_mode_state[0] = mode
+            for w in (btn_prev, lbl_counter, btn_next, btn_exclude, btn_auto_clean, btn_rescan):
+                w.grid_forget()
+            if mode == "1row":
+                for c in range(7):
+                    nav_row1.grid_columnconfigure(c, weight=1 if c == 5 else 0)
+                btn_prev.grid(row=0, column=0, sticky="w", padx=(0, 4))
+                lbl_counter.grid(row=0, column=1, padx=4)
+                btn_next.grid(row=0, column=2, sticky="w", padx=(0, 8))
+                btn_exclude.grid(row=0, column=3, sticky="w", padx=(0, 6))
+                btn_auto_clean.grid(row=0, column=4, sticky="w", padx=(0, 6))
+                btn_rescan.grid(row=0, column=6, sticky="e")
+            else:
+                for c in range(3):
+                    nav_row1.grid_columnconfigure(c, weight=1)
+                for c in range(3, 7):
+                    nav_row1.grid_columnconfigure(c, weight=0)
+                btn_prev.grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 4))
+                lbl_counter.grid(row=0, column=1, sticky="ew", padx=4, pady=(0, 4))
+                btn_next.grid(row=0, column=2, sticky="ew", padx=(4, 0), pady=(0, 4))
+                btn_exclude.grid(row=1, column=0, sticky="ew", padx=(0, 4))
+                btn_auto_clean.grid(row=1, column=1, sticky="ew", padx=4)
+                btn_rescan.grid(row=1, column=2, sticky="ew", padx=(4, 0))
+
+        _apply_nav_layout("1row")
+
+        chk_zoom = tk.Checkbutton(
+            nav_row2, text=self.tr("chk_zoom_rodent"), variable=var_zoom_rodent,
+            bg=P["bg_card"], fg=P["text_main"], selectcolor=P["bg_main"],
+            activebackground=P["bg_card"], activeforeground=P["text_main"],
+            font=(self.ui_font, 9)
+        )
+        chk_zoom.pack(side="left", padx=(0, 12))
+
+        chk_ai = tk.Checkbutton(
+            nav_row2, text=self.tr("chk_show_ai"), variable=var_show_ai,
+            bg=P["bg_card"], fg=P["text_main"], selectcolor=P["bg_main"],
+            activebackground=P["bg_card"], activeforeground=P["text_main"],
+            font=(self.ui_font, 9)
+        )
+        chk_ai.pack(side="left")
+
+        # Manual Annotation & Keypoint Labeling Bar (2-tier so hover hint never shifts tool buttons!)
+        annot_box = tk.Frame(left_panel, bg=P["bg_card"], padx=6, pady=4, highlightthickness=1, highlightbackground=P["border"])
+        annot_box.pack(side="top", fill="x", pady=(0, 6))
+
+        annot_tools_row = tk.Frame(annot_box, bg=P["bg_card"])
+        annot_tools_row.pack(fill="x")
+
+        lbl_annot_title = tk.Label(
+            annot_tools_row, text=self.tr("lbl_annot_tool_title"),
+            bg=P["bg_card"], fg=P["blue"], font=(self.ui_font, 9, "bold")
+        )
+
+        var_annot_tool = tk.StringVar(value="pan")
+        var_auto_advance = tk.BooleanVar(value=True)
+        tool_btns = {}
+        current_transform = {}
+
+        def _update_tool_buttons():
+            curr = var_annot_tool.get()
+            for key, btn in tool_btns.items():
+                if key == curr:
+                    btn.config(relief="solid", bd=2, bg=P["bg_panel"])
+                else:
+                    btn.config(relief="flat", bd=1, bg=P["bg_main"])
+            if curr == "pan":
+                canvas_view.config(cursor="fleur")
+            else:
+                canvas_view.config(cursor="crosshair")
+
+        def _set_tool(tool_key):
+            var_annot_tool.set(tool_key)
+            _update_tool_buttons()
+
+        tools_data = [
+            ("pan", self.tr("tool_pan"), P["text_muted"]),
+            ("fore_paw_pt", self.tr("tool_forepaw"), P["emerald"]),
+            ("hind_paw_pt", self.tr("tool_hindpaw"), "#7E22CE"),
+            ("nose_pt", self.tr("tool_nose"), P["danger"]),
+            ("tail_base", self.tr("tool_tail"), P["blue"]),
+        ]
+
+        tool_btn_list = []
+        for t_key, t_txt, t_fg in tools_data:
+            b = tk.Button(
+                annot_tools_row, text=t_txt, font=(self.ui_font, 8, "bold"),
+                bg=P["bg_main"], fg=t_fg, activebackground=P["bg_panel"],
+                activeforeground=t_fg, padx=6, pady=2, bd=1,
+                command=lambda k=t_key: _set_tool(k)
+            )
+            tool_btns[t_key] = b
+            tool_btn_list.append(b)
+
+        chk_advance = tk.Checkbutton(
+            annot_tools_row, text=self.tr("chk_auto_advance"), variable=var_auto_advance,
+            bg=P["bg_card"], fg=P["text_main"], selectcolor=P["bg_main"],
+            activebackground=P["bg_card"], activeforeground=P["cyan"],
+            font=(self.ui_font, 8)
+        )
+
+        btn_clear_pts = tk.Button(
+            annot_tools_row, text=self.tr("btn_clear_pts"), font=(self.ui_font, 8),
+            bg=P["bg_panel"], fg=P["danger"], activebackground=P["bg_main"],
+            activeforeground=P["danger"], padx=5, pady=2, bd=1,
+            command=lambda: _clear_current_sample_points()
+        )
+        ToolTip(btn_clear_pts, lambda: self.tr("tt_clear_pts"))
+
+        annot_mode_state = [None]
+
+        def _apply_annot_layout(mode):
+            if annot_mode_state[0] == mode:
+                return
+            annot_mode_state[0] = mode
+            for w in [lbl_annot_title, *tool_btn_list, chk_advance, btn_clear_pts]:
+                w.grid_forget()
+            if mode == "1row":
+                for c in range(9):
+                    annot_tools_row.grid_columnconfigure(c, weight=1 if c == 7 else 0)
+                lbl_annot_title.grid(row=0, column=0, sticky="w", padx=(2, 6))
+                for idx, b in enumerate(tool_btn_list):
+                    b.grid(row=0, column=idx + 1, sticky="w", padx=2)
+                chk_advance.grid(row=0, column=6, sticky="w", padx=(6, 2))
+                btn_clear_pts.grid(row=0, column=8, sticky="e", padx=2)
+            else:
+                for c in range(5):
+                    annot_tools_row.grid_columnconfigure(c, weight=1)
+                for c in range(5, 9):
+                    annot_tools_row.grid_columnconfigure(c, weight=0)
+                for idx, b in enumerate(tool_btn_list):
+                    b.grid(row=0, column=idx, sticky="ew", padx=2, pady=(0, 3))
+                lbl_annot_title.grid(row=1, column=0, columnspan=2, sticky="w", padx=(2, 4))
+                chk_advance.grid(row=1, column=2, columnspan=2, sticky="w", padx=2)
+                btn_clear_pts.grid(row=1, column=4, sticky="e", padx=2)
+
+        _apply_annot_layout("1row")
+
+        lbl_annot_hint = tk.Label(
+            annot_box, text=self.tr("lbl_annot_hint_default"),
+            bg=P["bg_card"], fg=P["text_muted"], font=(self.ui_font, 8), anchor="w"
+        )
+        lbl_annot_hint.pack(fill="x", padx=2, pady=(3, 0))
+
+        # Pack bottom scrubber & telemetry bar at side="bottom" FIRST so they never get clipped!
+        slider_var = tk.DoubleVar(value=1.0)
+        slider_samples = ttk.Scale(left_panel, from_=1.0, to=1.0, variable=slider_var, orient="horizontal")
+        slider_samples.pack(side="bottom", fill="x")
+
+        lbl_sample_info = tk.Label(
+            left_panel,
+            text=self.tr("status_harvesting"),
+            bg=P["bg_card"], fg=P["cyan"], font=(self.mono_font, 9),
+            anchor="w", padx=8, pady=4, highlightthickness=1, highlightbackground=P["border"]
+        )
+        lbl_sample_info.pack(side="bottom", fill="x", pady=(0, 6))
+
+        # Canvas View fills remaining center space
+        canvas_view = tk.Canvas(left_panel, bg=P["bg_main"], highlightthickness=1, highlightbackground=P["border"], cursor="crosshair")
+        canvas_view.pack(side="top", fill="both", expand=True, pady=(0, 6))
+
+        # Right Column: Training Dashboard (Zero-jitter with pack_propagate(False))
+        right_outer, right_panel, _, _ = self._create_section_card(
+            body, self.tr("preview_trainer_title"), P["emerald"], self.tr("badge_trainer")
+        )
+        right_outer.pack_propagate(False)
+
+        # Pack Close button at side="bottom" FIRST so it is always visible
+        btn_close = ttk.Button(right_panel, text=self.tr("btn_close"), command=preview_win.destroy, style="Ghost.TButton")
+        btn_close.pack(fill="x", side="bottom", pady=(4, 0))
+
+        # Telemetry Card
+        t_card = tk.LabelFrame(
+            right_panel, text=f"📊 {self.tr('lbl_ds_telemetry')}",
+            bg=P["bg_card"], fg=P["text_muted"], font=(self.ui_font, 9, "bold"),
+            padx=10, pady=6, highlightthickness=1, highlightbackground=P["border"]
+        )
+        t_card.pack(side="top", fill="x", pady=(0, 8))
+
+        def _make_t_row(parent, label_text, default_val, val_fg=P["text_main"]):
+            row = tk.Frame(parent, bg=P["bg_card"])
+            row.pack(fill="x", pady=1)
+            tk.Label(row, text=label_text, bg=P["bg_card"], fg=P["text_muted"], font=(self.ui_font, 8)).pack(side="left")
+            val_lbl = tk.Label(row, text=str(default_val), bg=P["bg_card"], fg=val_fg, font=(self.mono_font, 9, "bold"))
+            val_lbl.pack(side="right")
+            return val_lbl
+
+        lbl_tot_val = _make_t_row(t_card, self.tr("lbl_tot_samples"), "0")
+        lbl_act_val = _make_t_row(t_card, self.tr("lbl_act_samples"), "0", val_fg=P["emerald"])
+        lbl_excl_val = _make_t_row(t_card, self.tr("lbl_excl_samples"), "0", val_fg=P["danger"])
+        _make_t_row(t_card, self.tr("lbl_src_videos"), str(len(self.video_data)))
+
+        # Hyperparameters Card
+        p_card = tk.LabelFrame(
+            right_panel, text=f"⚙ {self.tr('lbl_train_params')}",
+            bg=P["bg_card"], fg=P["text_muted"], font=(self.ui_font, 9, "bold"),
+            padx=10, pady=6, highlightthickness=1, highlightbackground=P["border"]
+        )
+        p_card.pack(side="top", fill="x", pady=(0, 8))
+
+        ep_row = tk.Frame(p_card, bg=P["bg_card"])
+        ep_row.pack(fill="x", pady=2)
+        tk.Label(ep_row, text=self.tr("lbl_epochs"), bg=P["bg_card"], fg=P["text_muted"], font=(self.ui_font, 8)).pack(side="left")
+        var_epochs = tk.StringVar(value="10")
+        spin_ep = tk.Spinbox(
+            ep_row, from_=3, to=50, textvariable=var_epochs, width=5,
+            bg=P["bg_main"], fg=P["text_main"], font=(self.mono_font, 9, "bold"),
+            highlightthickness=1, highlightbackground=P["border"]
+        )
+        spin_ep.pack(side="right")
+
+        detected_dev = get_optimal_compute_device()["name"]
+
+        _make_t_row(p_card, self.tr("lbl_device"), detected_dev, val_fg=P["cyan"])
+        _make_t_row(p_card, self.tr("lbl_img_size"), "256×256 px")
+        _make_t_row(p_card, self.tr("lbl_model_type"), self.tr("val_model_type"))
+
+        # Execution Card
+        exec_card = tk.LabelFrame(
+            right_panel, text=f"🚀 {self.tr('btn_start_training')}",
+            bg=P["bg_card"], fg=P["text_muted"], font=(self.ui_font, 9, "bold"),
+            padx=10, pady=6, highlightthickness=1, highlightbackground=P["border"]
+        )
+        exec_card.pack(side="top", fill="both", expand=True, pady=(0, 4))
+
+        btn_train = ttk.Button(exec_card, text=self.tr("btn_start_training"), style="Emerald.TButton")
+        btn_train.pack(side="top", fill="x", pady=(0, 6))
+
+        prog_bar = ttk.Progressbar(exec_card, orient="horizontal", mode="determinate")
+        prog_bar.pack(side="top", fill="x", pady=(0, 6))
+
+        lbl_prog_status = tk.Label(
+            exec_card, text=self.tr("status_waiting_samples"), bg=P["bg_card"], fg=P["text_muted"],
+            font=(self.ui_font, 8), anchor="w", wraplength=310, justify="left"
+        )
+        lbl_prog_status.pack(side="top", fill="x", pady=(0, 4))
+
+        btn_test = ttk.Button(exec_card, text=self.tr("btn_test_model"), style="Ghost.TButton")
+        btn_test.pack(side="bottom", fill="x", pady=(4, 0))
+
+        txt_log = tk.Text(
+            exec_card, height=4, bg=P["bg_main"], fg=P["text_muted"],
+            font=(self.mono_font, 8), highlightthickness=1, highlightbackground=P["border"],
+            wrap="word"
+        )
+        txt_log.pack(side="top", fill="both", expand=True)
+
+        preview_layout_state = {"mode": None, "last_w": 0}
+
+        def _apply_preview_body_layout(mode, win_w):
+            right_w = min(355, max(310, int(win_w * 0.30)))
+            if preview_layout_state["mode"] != mode:
+                preview_layout_state["mode"] = mode
+                left_outer.grid_forget()
+                right_outer.grid_forget()
+                if mode == "split":
+                    body.grid_rowconfigure(0, weight=1, minsize=260)
+                    body.grid_rowconfigure(1, weight=0, minsize=0)
+                    body.grid_columnconfigure(0, weight=1, minsize=360)
+                    body.grid_columnconfigure(1, weight=0, minsize=right_w)
+                    right_outer.config(width=right_w)
+                    left_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 10), pady=0)
+                    right_outer.grid(row=0, column=1, sticky="nsew", padx=0, pady=0)
+                else:
+                    body.grid_rowconfigure(0, weight=3, minsize=240)
+                    body.grid_rowconfigure(1, weight=2, minsize=210)
+                    body.grid_columnconfigure(0, weight=1, minsize=280)
+                    body.grid_columnconfigure(1, weight=0, minsize=0)
+                    right_outer.config(width=max(280, win_w - 28))
+                    left_outer.grid(row=0, column=0, sticky="nsew", padx=0, pady=(0, 8))
+                    right_outer.grid(row=1, column=0, sticky="nsew", padx=0, pady=0)
+            elif mode == "split":
+                cur_min = body.grid_columnconfigure(1).get("minsize", 0)
+                if abs(right_w - cur_min) >= 6:
+                    body.grid_columnconfigure(1, weight=0, minsize=right_w)
+                    right_outer.config(width=right_w)
+
+        _apply_preview_body_layout("split", 1240)
+
+        def _on_preview_win_configure(event=None):
+            if event is not None and event.widget is not preview_win:
+                return
+            w = preview_win.winfo_width()
+            if w <= 100 or abs(w - preview_layout_state["last_w"]) < 4:
+                return
+            preview_layout_state["last_w"] = w
+            lbl_banner_sub.config(wraplength=max(260, w - 40))
+
+            target_mode = preview_layout_state["mode"] or "split"
+            if target_mode == "split" and w < 850:
+                target_mode = "stacked"
+            elif target_mode == "stacked" and w >= 880:
+                target_mode = "split"
+            _apply_preview_body_layout(target_mode, w)
+
+            left_avail_w = (w - 28) if target_mode == "stacked" else (w - min(355, max(310, int(w * 0.30))) - 40)
+            if nav_mode_state[0] == "1row" and left_avail_w < 620:
+                _apply_nav_layout("2row")
+            elif nav_mode_state[0] == "2row" and left_avail_w >= 645:
+                _apply_nav_layout("1row")
+
+            if annot_mode_state[0] == "1row" and left_avail_w < 700:
+                _apply_annot_layout("2row")
+            elif annot_mode_state[0] == "2row" and left_avail_w >= 725:
+                _apply_annot_layout("1row")
+
+        preview_win.bind("<Configure>", _on_preview_win_configure)
+
+        def _render_current_sample():
+            if not preview_win.winfo_exists():
+                return
+            if not samples_list or current_idx[0] < 0 or current_idx[0] >= len(samples_list):
+                canvas_view.delete("all")
+                cw = max(120, canvas_view.winfo_width())
+                ch = max(100, canvas_view.winfo_height())
+                canvas_view.create_text(
+                    cw // 2, ch // 2,
+                    text=self.tr("train_searching_canvas"),
+                    fill=P["text_muted"], font=(self.ui_font, 11, "bold"),
+                    width=max(100, cw - 24)
+                )
+                return
+
+            sample = samples_list[current_idx[0]]
+            
+            
+            crop, mask = unpack_sample_images(sample)
+            if crop is None:
+                return
+            ch_img, cw_img = crop.shape[:2]
+            vis = crop.copy()
+
+            
+            f_y = sample.get("fault_y_local", int(ch_img * 0.6))
+            cv2.line(vis, (0, f_y), (cw_img, f_y), (60, 70, 85), 1, cv2.LINE_AA)
+
+            # 2. Contour silhouette
+            if mask is not None:
+                cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(vis, cnts, -1, (0, 230, 255), 1, cv2.LINE_AA)
+
+            # 3. Ground Truth BBox
+            bbox = sample.get("bbox")
+            if bbox:
+                bx, by, bw, bh = bbox
+                cv2.rectangle(vis, (bx, by), (bx + bw, by + bh), (16, 185, 129), 2)
+                cv2.putText(vis, "Target BBox", (bx, max(14, by - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (16, 185, 129), 1, cv2.LINE_AA)
+
+            # 4. Skeleton & Anatomy
+            anat = sample.get("anatomy")
+            if anat:
+                spine = anat.get("spine_chain", [])
+                for i in range(len(spine) - 1):
+                    cv2.line(vis, spine[i], spine[i+1], (6, 182, 212), 2, cv2.LINE_AA)
+                tcx, tcy = int(anat.get("torso_cx", 0)), int(anat.get("torso_cy", 0))
+                if tcx > 0 and tcy > 0:
+                    cv2.circle(vis, (tcx, tcy), 5, (245, 158, 11), -1)
+                    cv2.putText(vis, "TORSO", (tcx - 18, tcy - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (245, 158, 11), 1)
+
+                keypoint_specs = [
+                    ("fore_paw_pt", (16, 235, 129), "🐾 MELLSŐ MANCS (KÉZI)", (16, 185, 129), "FOREPAW"),
+                    ("hind_paw_pt", (210, 85, 247), "🐾 HÁTSÓ MANCS (KÉZI)", (168, 85, 247), "HINDPAW"),
+                    ("nose_pt", (0, 0, 255), "🔴 ORR (KÉZI)", (239, 68, 68), "NOSE"),
+                    ("tail_base", (255, 140, 0), "🔵 FAROKTŐ (KÉZI)", (59, 130, 246), "TAIL"),
+                ]
+                for k_name, man_col, man_label, auto_col, auto_label in keypoint_specs:
+                    pt = anat.get(k_name)
+                    if pt:
+                        pt_int = (int(pt[0]), int(pt[1]))
+                        if anat.get(f"{k_name}_manual", False):
+                            cv2.circle(vis, pt_int, 9, man_col, 2, cv2.LINE_AA)
+                            cv2.circle(vis, pt_int, 4, man_col, -1, cv2.LINE_AA)
+                            cv2.circle(vis, pt_int, 1, (255, 255, 255), -1, cv2.LINE_AA)
+                            cv2.line(vis, (pt_int[0] - 12, pt_int[1]), (pt_int[0] + 12, pt_int[1]), man_col, 1, cv2.LINE_AA)
+                            cv2.line(vis, (pt_int[0], pt_int[1] - 12), (pt_int[0], pt_int[1] + 12), man_col, 1, cv2.LINE_AA)
+                            cv2.putText(vis, man_label, (pt_int[0] + 10, max(14, pt_int[1] - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, man_col, 1, cv2.LINE_AA)
+                        else:
+                            cv2.circle(vis, pt_int, 4 if "paw" in k_name else 5, auto_col, -1)
+                            if auto_label in ("NOSE", "TAIL"):
+                                shift_x = 6 if auto_label == "NOSE" else -34
+                                cv2.putText(vis, auto_label, (pt_int[0] + shift_x, pt_int[1] + 3), cv2.FONT_HERSHEY_SIMPLEX, 0.38, auto_col, 1)
+
+            # 5. AI Predicted Box & Specialized Paws (ONLY displayed on active, non-excluded samples!)
+            if var_show_ai.get() and not sample.get("excluded", False):
+                if sample.get("ai_pred_bbox"):
+                    px, py, pw, ph, conf = sample["ai_pred_bbox"]
+                    cv2.rectangle(vis, (px, py), (px + pw, py + ph), (236, 72, 153), 2)
+                    cv2.putText(vis, f"AI: {conf*100:.1f}%", (px, max(14, py - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (236, 72, 153), 1, cv2.LINE_AA)
+
+                ai_pose = sample.get("ai_pred_pose")
+                if ai_pose:
+                    # AI Limb Lines
+                    if "shoulder_pt" in ai_pose and "fore_paw_pt" in ai_pose:
+                        cv2.line(vis, ai_pose["shoulder_pt"], ai_pose["fore_paw_pt"], (16, 185, 129), 2, cv2.LINE_AA)
+                    if "hip_pt" in ai_pose and "hind_paw_pt" in ai_pose:
+                        cv2.line(vis, ai_pose["hip_pt"], ai_pose["hind_paw_pt"], (168, 85, 247), 2, cv2.LINE_AA)
+
+                    # Forepaw badge
+                    fp = ai_pose.get("fore_paw_pt")
+                    if fp:
+                        fp_c = ai_pose.get("fore_paw_pt_conf", 1.0)
+                        cv2.circle(vis, fp, 7, (16, 185, 129), 2, cv2.LINE_AA)
+                        cv2.circle(vis, fp, 3, (16, 185, 129), -1)
+                        cv2.putText(vis, f"🐾 FOREPAW {fp_c*100:.0f}%", (fp[0] + 8, fp[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (16, 185, 129), 1, cv2.LINE_AA)
+
+                    # Hindpaw badge
+                    hp = ai_pose.get("hind_paw_pt")
+                    if hp:
+                        hp_c = ai_pose.get("hind_paw_pt_conf", 1.0)
+                        cv2.circle(vis, hp, 7, (168, 85, 247), 2, cv2.LINE_AA)
+                        cv2.circle(vis, hp, 3, (168, 85, 247), -1)
+                        cv2.putText(vis, f"🐾 HINDPAW {hp_c*100:.0f}%", (hp[0] + 8, hp[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (168, 85, 247), 1, cv2.LINE_AA)
+
+            # 6. Excluded Banner & Warning Overlay
+            if sample.get("excluded", False):
+                red_tint = np.zeros_like(vis)
+                red_tint[:, :] = (20, 20, 140)
+                vis = cv2.addWeighted(vis, 0.62, red_tint, 0.38, 0)
+                cv2.rectangle(vis, (8, 8), (430, 42), (20, 20, 190), -1)
+                cv2.putText(vis, "🚫 KIZÁRVA — A MODELL NEM HASZNÁLJA", (14, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 2, cv2.LINE_AA)
+
+            # Focus on rodent if toggled
+            if var_zoom_rodent.get() and bbox:
+                bx, by, bw, bh = bbox
+                margin_x = max(80, int(bw * 0.7))
+                margin_y = max(40, int(bh * 0.6))
+                c_x1 = max(0, bx - margin_x)
+                c_y1 = max(0, by - margin_y)
+                c_x2 = min(cw_img, bx + bw + margin_x)
+                c_y2 = min(ch_img, by + bh + margin_y)
+                disp = vis[c_y1:c_y2, c_x1:c_x2]
+            else:
+                c_x1, c_y1 = 0, 0
+                disp = vis
+
+            # Zoom & Pan
+            z = view_state["zoom"]
+            if z > 1.01:
+                vh, vw = disp.shape[0] / z, disp.shape[1] / z
+                cx = float(disp.shape[1] * 0.5 + view_state["pan_x"])
+                cy = float(disp.shape[0] * 0.5 + view_state["pan_y"])
+                x1 = int(np.clip(cx - vw * 0.5, 0, disp.shape[1] - vw))
+                y1 = int(np.clip(cy - vh * 0.5, 0, disp.shape[0] - vh))
+                disp = disp[y1:y1 + int(vh), x1:x1 + int(vw)]
+            else:
+                x1, y1 = 0, 0
+
+            cw = max(120, canvas_view.winfo_width())
+            ch = max(100, canvas_view.winfo_height())
+            scale = min(cw / float(disp.shape[1]), ch / float(disp.shape[0]))
+            tw = max(10, int(disp.shape[1] * scale))
+            th = max(10, int(disp.shape[0] * scale))
+
+            current_transform["c_x1"] = c_x1
+            current_transform["c_y1"] = c_y1
+            current_transform["disp_x1"] = x1
+            current_transform["disp_y1"] = y1
+            current_transform["scale"] = scale
+            current_transform["offset_x"] = (cw - tw) // 2
+            current_transform["offset_y"] = (ch - th) // 2
+            current_transform["tw"] = tw
+            current_transform["th"] = th
+            current_transform["cw_img"] = cw_img
+            current_transform["ch_img"] = ch_img
+
+            resized = cv2.resize(disp, (tw, th), interpolation=cv2.INTER_LINEAR)
+            ok, buf = cv2.imencode(".ppm", resized)
+            if ok:
+                photo = tk.PhotoImage(data=buf.tobytes())
+                photo_ref[0] = photo
+                canvas_view.delete("all")
+                canvas_view.create_image(cw // 2, ch // 2, image=photo, anchor="center")
+
+            # Update Telemetry & Counts
+            s_idx = current_idx[0] + 1
+            tot = len(samples_list)
+            lbl_counter.config(text=self.tr("lbl_sample_counter", cur=s_idx, tot=tot))
+            slider_samples.config(to=max(1, tot))
+            slider_var.set(s_idx)
+
+            v_name = sample.get("video_name", "")
+            f_num = sample.get("f_idx", 0)
+            sec_val = sample.get("sec", 0.0)
+            area_val = sample.get("area", 0)
+            bw_val, bh_val = sample.get("bbox", (0, 0, 0, 0))[2:4]
+            is_ex = sample.get("excluded", False)
+
+            status_str = self.tr("sample_status_excluded") if is_ex else self.tr("sample_status_valid")
+            status_fg = P["danger"] if is_ex else P["emerald"]
+            lbl_sample_info.config(
+                text=f"{v_name} | #{f_num} ({sec_val:.2f}s) | {area_val:,} px | {bw_val}×{bh_val} px | {status_str}",
+                fg=status_fg
+            )
+
+            btn_exclude.config(
+                text=self.tr("btn_include_sample") if is_ex else self.tr("btn_exclude_sample"),
+                style="Emerald.TButton" if is_ex else "Ghost.TButton"
+            )
+
+            act_count = sum(1 for s in samples_list if not s.get("excluded", False))
+            ex_count = len(samples_list) - act_count
+            lbl_tot_val.config(text=str(len(samples_list)))
+            lbl_act_val.config(text=str(act_count))
+            lbl_excl_val.config(text=str(ex_count))
+
+        def _on_sample_harvested(sample, total_collected):
+            def _gui_add():
+                if not preview_win.winfo_exists():
+                    return
+                samples_list.append(sample)
+                lbl_tot_val.config(text=str(len(samples_list)))
+                lbl_act_val.config(text=str(sum(1 for s in samples_list if not s.get("excluded", False))))
+                if len(samples_list) == 1:
+                    current_idx[0] = 0
+                    _render_current_sample()
+                else:
+                    s_idx = current_idx[0] + 1
+                    lbl_counter.config(text=self.tr("lbl_sample_counter", cur=s_idx, tot=len(samples_list)))
+                    slider_samples.config(to=len(samples_list))
+            preview_win.after(0, _gui_add)
+
+        is_busy = [False]
+
+        def _set_controls_busy(busy):
+            is_busy[0] = bool(busy)
+            st = "disabled" if busy else "normal"
+            for w in (btn_train, btn_rescan, btn_test):
+                if w.winfo_exists():
+                    w.config(state=st)
+
+        def _start_harvest():
+            if is_busy[0]:
+                return
+            samples_list.clear()
+            current_idx[0] = 0
+            canvas_view.delete("all")
+            lbl_sample_info.config(text=self.tr("status_harvesting"), fg=P["cyan"])
+            lbl_prog_status.config(text=self.tr("train_searching_status"), fg=P["text_muted"])
+            _set_controls_busy(True)
+
+            def _worker():
+                try:
+                    harvest_stop_event.clear()
+                    self.dlc_addon.harvest_training_samples(
+                        self,
+                        max_samples_per_video=45,
+                        progress_cb=_on_sample_harvested,
+                        stop_event=harvest_stop_event
+                    )
+                finally:
+                    def _done():
+                        if not preview_win.winfo_exists():
+                            return
+                        _set_controls_busy(False)
+                        if samples_list:
+                            lbl_sample_info.config(text=self.tr("status_ready"), fg=P["emerald"])
+                            lbl_prog_status.config(text=self.tr("train_samples_ready_status", n=len(samples_list)), fg=P["emerald"])
+                            _render_current_sample()
+                        else:
+                            btn_train.config(state="disabled")
+                            lbl_sample_info.config(text=self.tr("train_no_samples_warn"), fg=P["amber"])
+                            lbl_prog_status.config(text=self.tr("train_insufficient_samples"), fg=P["amber"])
+                    preview_win.after(0, _done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _start_training():
+            if is_busy[0]:
+                return
+            active_cnt = sum(1 for s in samples_list if not s.get("excluded", False))
+            excl_cnt = len(samples_list) - active_cnt
+            if active_cnt < 6:
+                messagebox.showwarning(
+                    APP_NAME,
+                    self.tr("train_min_samples_msg", act=active_cnt, excl=excl_cnt),
+                    parent=preview_win
+                )
+                return
+
+            try:
+                ep_val = int(var_epochs.get())
+            except ValueError:
+                ep_val = 10
+
+            _set_controls_busy(True)
+            prog_bar["value"] = 0
+            lbl_prog_status.config(text=self.tr("train_preparing_status"), fg=P["cyan"])
+            samples_snapshot = list(samples_list)
+
+            def _log_append(text):
+                def _gui_log():
+                    if preview_win.winfo_exists():
+                        txt_log.insert("end", str(text) + "\n")
+                        txt_log.see("end")
+                preview_win.after(0, _gui_log)
+
+            def _train_progress(pct, text):
+                def _gui_upd():
+                    if preview_win.winfo_exists():
+                        prog_bar["value"] = pct
+                        lbl_prog_status.config(text=text, fg=P["cyan"] if pct < 100 else P["emerald"])
+                        txt_log.insert("end", f"[{pct:.0f}%] {text}\n")
+                        txt_log.see("end")
+                preview_win.after(0, _gui_upd)
+
+            def _train_worker():
+                try:
+                    _log_append(f"🧠 [Paw AI Tréning] Betanítás indítása: {active_cnt} aktív minta felhasználásával ({excl_cnt} kizárt minta mellőzve)...")
+                    target = self.dlc_addon.train_rodent_pose_from_samples(
+                        self, samples_snapshot, epochs=ep_val, progress_cb=_train_progress, stop_event=train_stop_event
+                    )
+                    if target and os.path.exists(target):
+                        _log_append(f"✅ Siker! Modell mentve: {os.path.basename(target)}")
+                        _log_append(f"🔍 Betanított modell tesztelése a {active_cnt} aktív mintán...")
+                        det_cnt, act_cnt = self.dlc_addon.test_model_on_samples(target, samples_snapshot)
+                        omitted_cnt = len(samples_snapshot) - act_cnt
+                        _log_append(f"✔ Detektálva {det_cnt} / {act_cnt} aktív mintán! ({omitted_cnt} kizárt minta kihagyva)")
+                        def _success_gui():
+                            if preview_win.winfo_exists():
+                                var_show_ai.set(True)
+                                _render_current_sample()
+                                messagebox.showinfo(
+                                    APP_NAME,
+                                    f"✅ Egyéni Rodent Paw Pose AI sikeresen betanítva és aktiválva!\n\n"
+                                    f"Modell: {os.path.basename(target)} (9-pontos Mancs & Tartás modell)\n"
+                                    f"Tesztelés: {det_cnt} / {act_cnt} aktív mintán sikeres!\n"
+                                    f"Kizárt minták: {omitted_cnt} db kizárt minta TELJESEN mellőzve (sem a tréningbe, sem a tesztelésbe nem került be).\n\n"
+                                    f"Az előnézeti képeken zöld színnel látható az elülső mancs (🐾 FOREPAW), és lila színnel a hátulsó mancs (🐾 HINDPAW).",
+                                    parent=preview_win
+                                )
+                        preview_win.after(0, _success_gui)
+                    else:
+                        _log_append("❌ A betanítás nem hozott létre modellt.")
+                finally:
+                    def _re_enable():
+                        if preview_win.winfo_exists():
+                            _set_controls_busy(False)
+                    preview_win.after(0, _re_enable)
+
+            threading.Thread(target=_train_worker, daemon=True).start()
+
+        def _test_current_model():
+            if is_busy[0]:
+                return
+            local_pt = None
+            for cand in ("mouse_pose_ai.pt", "rodent_detector.pt"):
+                safe_pt = os.path.join(_mt.SAFE_BASE_DIR, cand)
+                res_pt = get_resource_path(cand)
+                if os.path.exists(safe_pt) and os.path.exists(res_pt):
+                    try:
+                        local_pt = safe_pt if os.path.getmtime(safe_pt) >= os.path.getmtime(res_pt) else res_pt
+                    except OSError:
+                        local_pt = safe_pt
+                    break
+                elif os.path.exists(safe_pt):
+                    local_pt = safe_pt
+                    break
+                elif os.path.exists(res_pt):
+                    local_pt = res_pt
+                    break
+            if not local_pt:
+                messagebox.showinfo(APP_NAME, self.tr("train_no_model_msg"), parent=preview_win)
+                return
+            _set_controls_busy(True)
+            txt_log.insert("end", self.tr("train_testing_log", name=os.path.basename(local_pt)))
+            txt_log.see("end")
+            samples_snapshot = list(samples_list)
+
+            def _test_worker():
+                try:
+                    det_cnt, act_cnt = self.dlc_addon.test_model_on_samples(local_pt, samples_snapshot)
+                    omitted_cnt = len(samples_snapshot) - act_cnt
+
+                    def _on_test_done():
+                        if preview_win.winfo_exists():
+                            _set_controls_busy(False)
+                            txt_log.insert("end", self.tr("train_test_done_log", det=det_cnt, act=act_cnt, omitted=omitted_cnt))
+                            txt_log.see("end")
+                            var_show_ai.set(True)
+                            _render_current_sample()
+
+                    preview_win.after(0, _on_test_done)
+                except Exception as exc:
+                    err_msg = str(exc)
+
+                    def _on_test_err():
+                        if preview_win.winfo_exists():
+                            _set_controls_busy(False)
+                            txt_log.insert("end", self.tr("train_test_err_log", err=err_msg))
+                            txt_log.see("end")
+
+                    preview_win.after(0, _on_test_err)
+
+            threading.Thread(target=_test_worker, daemon=True).start()
+
+        def _prev_sample(event=None):
+            if samples_list:
+                current_idx[0] = (current_idx[0] - 1) % len(samples_list)
+                view_state["zoom"] = 1.0
+                view_state["pan_x"] = 0.0
+                view_state["pan_y"] = 0.0
+                _render_current_sample()
+
+        def _next_sample(event=None):
+            if samples_list:
+                current_idx[0] = (current_idx[0] + 1) % len(samples_list)
+                view_state["zoom"] = 1.0
+                view_state["pan_x"] = 0.0
+                view_state["pan_y"] = 0.0
+                _render_current_sample()
+
+        def _toggle_exclude(event=None):
+            if samples_list and 0 <= current_idx[0] < len(samples_list):
+                s = samples_list[current_idx[0]]
+                s["excluded"] = not s.get("excluded", False)
+                if s["excluded"]:
+                    s["ai_pred_bbox"] = None
+                    s["ai_pred_pose"] = None
+                _render_current_sample()
+            return "break"
+
+        def _auto_clean_samples():
+            changed = 0
+            for s in samples_list:
+                # If quality < 65 or aspect < 1.35 or area < 4500
+                is_marginal = (s.get("quality", 70) < 65) or (s.get("aspect", 2.0) < 1.35) or (s.get("area", 10000) < 4500)
+                if is_marginal and not s.get("excluded", False):
+                    s["excluded"] = True
+                    s["ai_pred_bbox"] = None
+                    s["ai_pred_pose"] = None
+                    changed += 1
+            _render_current_sample()
+            txt_log.insert("end", self.tr("train_auto_clean_log", n=changed))
+            txt_log.see("end")
+
+        def _on_slider(val):
+            idx = int(round(float(val))) - 1
+            if samples_list and 0 <= idx < len(samples_list) and idx != current_idx[0]:
+                current_idx[0] = idx
+                view_state["zoom"] = 1.0
+                view_state["pan_x"] = 0.0
+                view_state["pan_y"] = 0.0
+                _render_current_sample()
+
+        def _on_wheel(event):
+            factor = 1.25 if (getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0) else (1.0 / 1.25)
+            view_state["zoom"] = float(np.clip(view_state["zoom"] * factor, 1.0, 8.0))
+            _render_current_sample()
+
+        def _canvas_to_crop(canvas_x, canvas_y):
+            if not current_transform or "scale" not in current_transform:
+                return None
+            scale = current_transform["scale"]
+            ox = current_transform["offset_x"]
+            oy = current_transform["offset_y"]
+            rx = canvas_x - ox
+            ry = canvas_y - oy
+            tw = current_transform["tw"]
+            th = current_transform["th"]
+            if rx < 0 or rx >= tw or ry < 0 or ry >= th:
+                return None
+            sub_x = rx / scale
+            sub_y = ry / scale
+            disp_x = current_transform["disp_x1"] + sub_x
+            disp_y = current_transform["disp_y1"] + sub_y
+            crop_x = current_transform["c_x1"] + disp_x
+            crop_y = current_transform["c_y1"] + disp_y
+            crop_x = int(np.clip(crop_x, 0, current_transform["cw_img"] - 1))
+            crop_y = int(np.clip(crop_y, 0, current_transform["ch_img"] - 1))
+            return (crop_x, crop_y)
+
+        def _crop_to_canvas(crop_x, crop_y):
+            if not current_transform or "scale" not in current_transform:
+                return None
+            disp_x = crop_x - current_transform["c_x1"]
+            disp_y = crop_y - current_transform["c_y1"]
+            sub_x = disp_x - current_transform["disp_x1"]
+            sub_y = disp_y - current_transform["disp_y1"]
+            scale = current_transform["scale"]
+            canvas_x = int(current_transform["offset_x"] + sub_x * scale)
+            canvas_y = int(current_transform["offset_y"] + sub_y * scale)
+            return (canvas_x, canvas_y)
+
+        def _find_closest_keypoint(canvas_x, canvas_y, max_dist=18):
+            if not samples_list or current_idx[0] < 0 or current_idx[0] >= len(samples_list):
+                return None, None
+            sample = samples_list[current_idx[0]]
+            anat = sample.get("anatomy")
+            if not anat or not isinstance(anat, dict):
+                return None, None
+            best_k = None
+            best_d = max_dist
+            for k in ("fore_paw_pt", "hind_paw_pt", "nose_pt", "tail_base"):
+                pt = anat.get(k)
+                if pt:
+                    cpt = _crop_to_canvas(pt[0], pt[1])
+                    if cpt:
+                        d = float(np.hypot(canvas_x - cpt[0], canvas_y - cpt[1]))
+                        if d < best_d:
+                            best_d = d
+                            best_k = k
+            return best_k, best_d
+
+        def _clear_current_sample_points(event=None):
+            if not samples_list or current_idx[0] < 0 or current_idx[0] >= len(samples_list):
+                return
+            sample = samples_list[current_idx[0]]
+            if "anatomy" in sample and isinstance(sample["anatomy"], dict):
+                for k in ("fore_paw_pt", "hind_paw_pt", "nose_pt", "tail_base"):
+                    sample["anatomy"].pop(k, None)
+                    sample["anatomy"].pop(f"{k}_manual", None)
+            txt_log.insert("end", "🗑 Minden kézi kulcspont törölve az aktuális mintáról!\n")
+            txt_log.see("end")
+            _render_current_sample()
+
+        drag_state = {
+            "mode": None,          # 'point' or 'pan'
+            "target_kpt": None,
+            "placed_new": False,
+            "pan_start": None,
+        }
+
+        names = {
+            "fore_paw_pt": "🐾 Mellső mancs",
+            "hind_paw_pt": "🐾 Hátsó mancs",
+            "nose_pt": "🔴 Orr",
+            "tail_base": "🔵 Faroktő"
+        }
+
+        def _on_canvas_press(event):
+            if not samples_list or current_idx[0] < 0 or current_idx[0] >= len(samples_list):
+                return
+            sample = samples_list[current_idx[0]]
+            if "anatomy" not in sample or not isinstance(sample["anatomy"], dict):
+                sample["anatomy"] = {}
+
+            # 1. Grab closest existing keypoint if within click tolerance
+            k_near, _ = _find_closest_keypoint(event.x, event.y, max_dist=16)
+            if k_near:
+                drag_state["mode"] = "point"
+                drag_state["target_kpt"] = k_near
+                drag_state["placed_new"] = False
+                _set_tool(k_near)
+                canvas_view.config(cursor="hand2")
+                lbl_annot_hint.config(text=f"[Húzás: {names.get(k_near, k_near)} mozgatása]")
+                return
+
+            # 2. Pan tool
+            curr_tool = var_annot_tool.get()
+            if curr_tool == "pan":
+                drag_state["mode"] = "pan"
+                drag_state["target_kpt"] = None
+                drag_state["pan_start"] = (event.x, event.y)
+                canvas_view.config(cursor="fleur")
+                return
+
+            # 3. Place new / reposition active tool keypoint
+            pt = _canvas_to_crop(event.x, event.y)
+            if pt is None:
+                return
+
+            sample["anatomy"][curr_tool] = pt
+            sample["anatomy"][f"{curr_tool}_manual"] = True
+            sample["excluded"] = False
+            drag_state["mode"] = "point"
+            drag_state["target_kpt"] = curr_tool
+            drag_state["placed_new"] = True
+            canvas_view.config(cursor="hand2")
+            _render_current_sample()
+
+        def _on_canvas_motion(event):
+            # Mouse drag in progress
+            if drag_state["mode"] == "point" and drag_state["target_kpt"]:
+                pt = _canvas_to_crop(event.x, event.y)
+                if pt is not None and current_idx[0] < len(samples_list):
+                    sample = samples_list[current_idx[0]]
+                    k = drag_state["target_kpt"]
+                    sample["anatomy"][k] = pt
+                    sample["anatomy"][f"{k}_manual"] = True
+                    _render_current_sample()
+                return
+
+            if drag_state["mode"] == "pan" and drag_state["pan_start"] and view_state["zoom"] > 1.01:
+                dx = event.x - drag_state["pan_start"][0]
+                dy = event.y - drag_state["pan_start"][1]
+                drag_state["pan_start"] = (event.x, event.y)
+                view_state["pan_x"] -= dx
+                view_state["pan_y"] -= dy
+                _render_current_sample()
+                return
+
+            # Hover motion without click
+            k_near, _ = _find_closest_keypoint(event.x, event.y, max_dist=16)
+            if k_near:
+                canvas_view.config(cursor="hand2")
+                lbl_annot_hint.config(text=f"[Kattints és húzd a pontot: {names.get(k_near, k_near)}!]")
+            else:
+                curr_tool = var_annot_tool.get()
+                if curr_tool == "pan":
+                    canvas_view.config(cursor="fleur")
+                    lbl_annot_hint.config(text=self.tr("lbl_annot_hint_default"))
+                else:
+                    canvas_view.config(cursor="crosshair")
+                    lbl_annot_hint.config(text=f"[Kattints vagy húzz: {names.get(curr_tool, curr_tool)}]")
+
+        def _on_canvas_release(event):
+            if drag_state["mode"] == "point" and drag_state["target_kpt"]:
+                k = drag_state["target_kpt"]
+                sample = samples_list[current_idx[0]]
+                pt = sample["anatomy"].get(k)
+                if pt:
+                    lbl_name = names.get(k, k)
+                    action_txt = "rögzítve" if drag_state["placed_new"] else "áthelyezve"
+                    txt_log.insert("end", f"🎯 Kézi jelölés: {lbl_name} {action_txt} ({pt[0]}, {pt[1]})!\n")
+                    txt_log.see("end")
+
+                # Auto-advance if enabled and a new point was placed
+                if drag_state["placed_new"] and var_auto_advance.get():
+                    if k == "fore_paw_pt":
+                        _set_tool("hind_paw_pt")
+                    elif k == "hind_paw_pt":
+                        _set_tool("nose_pt")
+                    elif k == "nose_pt":
+                        _set_tool("tail_base")
+                    elif k == "tail_base":
+                        _set_tool("pan")
+
+            drag_state["mode"] = None
+            drag_state["target_kpt"] = None
+            drag_state["placed_new"] = False
+            drag_state["pan_start"] = None
+            _update_tool_buttons()
+            _render_current_sample()
+
+        def _on_canvas_right_click(event):
+            if not samples_list or current_idx[0] < 0 or current_idx[0] >= len(samples_list):
+                return
+            sample = samples_list[current_idx[0]]
+            anat = sample.get("anatomy")
+            if not anat or not isinstance(anat, dict):
+                return
+            k_near, _ = _find_closest_keypoint(event.x, event.y, max_dist=20)
+            target = k_near if k_near else (var_annot_tool.get() if var_annot_tool.get() in anat else None)
+            if target and target in anat:
+                anat.pop(target, None)
+                anat.pop(f"{target}_manual", None)
+                txt_log.insert("end", f"🗑 Pont eltávolítva: {names.get(target, target)}\n")
+                txt_log.see("end")
+                _render_current_sample()
+
+        btn_prev.config(command=_prev_sample)
+        btn_next.config(command=_next_sample)
+        btn_exclude.config(command=_toggle_exclude)
+        btn_auto_clean.config(command=_auto_clean_samples)
+        btn_rescan.config(command=_start_harvest)
+        btn_train.config(command=_start_training)
+        btn_test.config(command=_test_current_model)
+        slider_samples.config(command=_on_slider)
+
+        chk_zoom.config(command=_render_current_sample)
+        chk_ai.config(command=_render_current_sample)
+
+        canvas_cfg_state = {"w": 0, "h": 0, "after_id": None}
+
+        def _on_train_canvas_configure(event):
+            if abs(event.width - canvas_cfg_state["w"]) < 2 and abs(event.height - canvas_cfg_state["h"]) < 2:
+                return
+            canvas_cfg_state["w"] = event.width
+            canvas_cfg_state["h"] = event.height
+            if canvas_cfg_state["after_id"] is not None:
+                try:
+                    preview_win.after_cancel(canvas_cfg_state["after_id"])
+                except tk.TclError:
+                    pass
+            canvas_cfg_state["after_id"] = preview_win.after(16, _render_current_sample)
+
+        canvas_view.bind("<MouseWheel>", _on_wheel)
+        canvas_view.bind("<Button-4>", _on_wheel)
+        canvas_view.bind("<Button-5>", _on_wheel)
+        canvas_view.bind("<ButtonPress-1>", _on_canvas_press)
+        canvas_view.bind("<B1-Motion>", _on_canvas_motion)
+        canvas_view.bind("<ButtonRelease-1>", _on_canvas_release)
+        canvas_view.bind("<Motion>", _on_canvas_motion)
+        canvas_view.bind("<ButtonPress-2>", _on_canvas_right_click)
+        canvas_view.bind("<ButtonPress-3>", _on_canvas_right_click)
+        canvas_view.bind("<Configure>", _on_train_canvas_configure)
+
+        preview_win.bind("<Left>", _prev_sample)
+        preview_win.bind("<Right>", _next_sample)
+        preview_win.bind("<a>", _prev_sample)
+        preview_win.bind("<A>", _prev_sample)
+        preview_win.bind("<d>", _next_sample)
+        preview_win.bind("<D>", _next_sample)
+        preview_win.bind("<space>", _toggle_exclude)
+        preview_win.bind("<x>", _toggle_exclude)
+        preview_win.bind("<X>", _toggle_exclude)
+        canvas_view.bind("<space>", _toggle_exclude)
+        canvas_view.bind("<x>", _toggle_exclude)
+        canvas_view.bind("<X>", _toggle_exclude)
+        preview_win.bind("<c>", _clear_current_sample_points)
+        preview_win.bind("<C>", _clear_current_sample_points)
+        preview_win.bind("<Delete>", _clear_current_sample_points)
+        preview_win.bind("<BackSpace>", _clear_current_sample_points)
+        preview_win.bind("<z>", lambda e: (var_zoom_rodent.set(not var_zoom_rodent.get()), _render_current_sample()))
+        preview_win.bind("<Z>", lambda e: (var_zoom_rodent.set(not var_zoom_rodent.get()), _render_current_sample()))
+        preview_win.bind("<Escape>", lambda e: preview_win.destroy())
+
+        for k in ("0", "<p>", "<P>"):
+            preview_win.bind(k, lambda e: _set_tool("pan"))
+        for k in ("1", "<m>", "<M>"):
+            preview_win.bind(k, lambda e: _set_tool("fore_paw_pt"))
+        for k in ("2", "<h>", "<H>"):
+            preview_win.bind(k, lambda e: _set_tool("hind_paw_pt"))
+        for k in ("3", "<o>", "<O>"):
+            preview_win.bind(k, lambda e: _set_tool("nose_pt"))
+        for k in ("4", "<t>", "<T>", "<f>", "<F>"):
+            preview_win.bind(k, lambda e: _set_tool("tail_base"))
+
+        def _on_window_close():
+            harvest_stop_event.set()
+            train_stop_event.set()
+            preview_win.destroy()
+
+        preview_win.protocol("WM_DELETE_WINDOW", _on_window_close)
+
+        preview_win.after(100, _start_harvest)
+
+    def choose_output_folder(self):
+        if self.is_running:
+            return
+        chosen = filedialog.askdirectory(initialdir=self.output_base_dir)
+        if chosen:
+            self.output_base_dir = os.path.abspath(chosen)
+            os.makedirs(self.output_base_dir, exist_ok=True)
+            max_path_chars = max(32, int((max(800, self.root.winfo_width()) - 310) / 7.2))
+            self.lbl_output_dir.config(text=self._format_output_dir_text(max_path_chars))
+            self.log(f"📁 Output dir: {self.output_base_dir}")
+            self._try_autoload_last_profile()
+
+    # Display label -> hotpad_engine latency mode ("removal" | "reaction")
+    _HOTPAD_LATENCY_LABELS = ("Kivétel (asszisztens)", "Kivétel előtti reakció")
+
+    def _hotpad_latency_mode(self):
+        try:
+            lbl = str(self.var_hotpad_latency_mode.get())
+        except (AttributeError, tk.TclError):
+            return "removal"
+        return "reaction" if lbl == self._HOTPAD_LATENCY_LABELS[1] else "removal"
+
+    def _safe_hotpad_cutoff(self):
+        try:
+            return max(5.0, float(self.var_hotpad_cutoff.get()))
+        except (ValueError, AttributeError, tk.TclError):
+            return 30.0
+
+    def _build_profile_dict(self):
+        try:
+            cooldown_val = float(self.var_cooldown.get())
+        except ValueError:
+            cooldown_val = 0.50
+        try:
+            min_dist_val = int(self.var_min_dist.get())
+        except ValueError:
+            min_dist_val = 30
+        try:
+            gate_cm_val = float(self.var_gate_cm.get())
+        except ValueError:
+            gate_cm_val = 60.0
+        try:
+            stride_val = max(1, int(self.var_stride.get()))
+        except ValueError:
+            stride_val = 1
+
+        return {
+            "profile_version": "3.6",
+            "language": self.lang,
+            "calib_dark_thresh": self.calib_dark_thresh,
+            "calib_diff_thresh": self.calib_diff_thresh,
+            "calib_ladder_thresh": self.calib_ladder_thresh,
+            "calib_fault_Ratio": self.calib_fault_Ratio,
+            "dip_cooldown_sec": cooldown_val,
+            "dip_min_dist_px": min_dist_val,
+            "gate_dist_cm": gate_cm_val,
+            "frame_stride": stride_val,
+            "auto_calib": self.var_auto_calib.get(),
+            "per_video_calib": self.var_per_video_calib.get(),
+            "moving_camera": self.var_moving_camera.get(),
+            "hotpad_mode": self.var_hotpad_mode.get(),
+            "hotpad_cutoff_sec": self._safe_hotpad_cutoff(),
+            "hotpad_latency_mode": self._hotpad_latency_mode(),
+            "hotpad_use_dlc": self.var_hotpad_use_dlc.get(),
+            "hotpad_audit_video": self.var_hotpad_audit_video.get(),
+            "yolo_fusion": self.var_yolo_fusion.get(),
+            "bidirectional": self.var_bidirectional.get(),
+            "enable_zones": self.var_enable_zones.get(),
+            "enable_kinematics": self.var_enable_kinematics.get(),
+            "enable_review": self.var_enable_review.get(),
+            "use_gpu": self.var_use_gpu.get(),
+            "use_kalman": self.var_use_kalman.get(),
+            "dlc_superanimal": self.var_dlc_superanimal.get(),
+            "dlc_export_train": self.var_dlc_export_train.get(),
+            "lock_lr_direction": self.var_lock_lr_direction.get(),
+            "protocol_runs": self.var_protocol_runs.get(),
+            "ladder_model_path": self.var_ladder_model_path.get().strip(),
+            "geometry": self.saved_geometry
+        }
+
+    def _apply_profile_dict(self, data):
+        if "language" in data and data["language"] in ("hu", "en") and data["language"] != self.lang:
+            self.toggle_language()
+
+        if "calib_dark_thresh" in data:
+            self.calib_dark_thresh = int(np.clip(data["calib_dark_thresh"], 50, 210))
+        if "calib_diff_thresh" in data:
+            self.calib_diff_thresh = int(np.clip(data["calib_diff_thresh"], 8, 95))
+        if "calib_ladder_thresh" in data:
+            self.calib_ladder_thresh = int(np.clip(data["calib_ladder_thresh"], 40, 195))
+        if "calib_fault_Ratio" in data:
+            self.calib_fault_Ratio = int(np.clip(data["calib_fault_Ratio"], 35, 95))
+
+        if "dip_cooldown_sec" in data:
+            self.var_cooldown.set(f"{float(data['dip_cooldown_sec']):.2f}")
+        if "dip_min_dist_px" in data:
+            self.var_min_dist.set(str(int(data["dip_min_dist_px"])))
+        if "gate_dist_cm" in data:
+            self.var_gate_cm.set(f"{float(data['gate_dist_cm']):.1f}")
+        if "frame_stride" in data:
+            self.var_stride.set(str(max(1, int(data["frame_stride"]))))
+        if "hotpad_cutoff_sec" in data:
+            self.var_hotpad_cutoff.set(f"{max(5.0, float(data['hotpad_cutoff_sec'])):.1f}")
+        if "hotpad_latency_mode" in data:
+            self.var_hotpad_latency_mode.set(
+                self._HOTPAD_LATENCY_LABELS[1 if data["hotpad_latency_mode"] == "reaction" else 0]
+            )
+
+        for key, var in [
+            ("auto_calib", self.var_auto_calib),
+            ("per_video_calib", self.var_per_video_calib),
+            ("moving_camera", self.var_moving_camera),
+            ("hotpad_mode", self.var_hotpad_mode),
+            ("hotpad_use_dlc", self.var_hotpad_use_dlc),
+            ("hotpad_audit_video", self.var_hotpad_audit_video),
+            ("yolo_fusion", self.var_yolo_fusion),
+            ("bidirectional", self.var_bidirectional),
+            ("enable_zones", self.var_enable_zones),
+            ("enable_kinematics", self.var_enable_kinematics),
+            ("enable_review", self.var_enable_review),
+            ("use_gpu", self.var_use_gpu),
+            ("use_kalman", self.var_use_kalman),
+            ("dlc_superanimal", self.var_dlc_superanimal),
+            ("dlc_export_train", self.var_dlc_export_train),
+            ("lock_lr_direction", self.var_lock_lr_direction),
+        ]:
+            if key in data:
+                var.set(bool(data[key]))
+
+        if "protocol_runs" in data and str(data["protocol_runs"]).strip():
+            self.var_protocol_runs.set(str(data["protocol_runs"]))
+        if "ladder_model_path" in data:
+            self.var_ladder_model_path.set(str(data["ladder_model_path"] or "").strip())
+
+        geom = data.get("geometry")
+        if isinstance(geom, dict) and all(k in geom for k in ("rx", "ry", "rw", "rh", "left_gate_x", "right_gate_x")):
+            self.saved_geometry = geom
+        self._refresh_kpi_cards()
+
+    def _try_autoload_last_profile(self):
+        default_path = os.path.join(self.output_base_dir, "utolso_kalibracio.json")
+        if os.path.exists(default_path):
+            try:
+                with open(default_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                self._apply_profile_dict(data)
+            except Exception as e:
+                logger.debug("Failed autoloading last profile: %s", e)
+
+    def save_calibration_json(self):
+        fpath = filedialog.asksaveasfilename(
+            initialdir=self.output_base_dir,
+            defaultextension=".json",
+            initialfile="mouse_calibration_profile.json",
+            filetypes=[("JSON Profile", "*.json"), ("All files", "*.*")]
+        )
+        if not fpath:
+            return
+        try:
+            with open(fpath, "w", encoding="utf-8") as f:
+                json.dump(self._build_profile_dict(), f, indent=4, ensure_ascii=False)
+            self.log(f"💾 Profile saved: {fpath}")
+        except Exception as e:
+            messagebox.showerror("Error", str(e))
+
+    def load_calibration_json(self):
+        if self.is_running:
+            return
+        fpath = filedialog.askopenfilename(
+            initialdir=self.output_base_dir,
+            filetypes=[("JSON Profile", "*.json"), ("All files", "*.*")]
+        )
+        if not fpath:
+            return
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            data["profile_version"] = "3.6"
+            self._apply_profile_dict(data)
+            self.log(f"📂 Profile loaded: {os.path.basename(fpath)}")
+        except Exception as e:
+            messagebox.showerror("Error", str(e))
+
+    def load_ladder_model_json(self):
+        if self.is_running:
+            return
+        cur_path = self.var_ladder_model_path.get().strip()
+        init_dir = os.path.dirname(cur_path) if cur_path and os.path.isdir(os.path.dirname(cur_path)) else self.output_base_dir
+        fpath = filedialog.askopenfilename(
+            initialdir=init_dir,
+            filetypes=[("Ladder Model JSON", "*.json"), ("All files", "*.*")]
+        )
+        if not fpath:
+            return
+        if lg_mod is not None:
+            model = lg_mod.load_ladder_model(fpath)
+            if model is None:
+                messagebox.showerror(self.tr("ladder_model_invalid_title"), self.tr("ladder_model_invalid_body"))
+                return
+            self.var_ladder_model_path.set(fpath)
+            self._refresh_kpi_cards()
+            self.log(f"📏 Ladder model loaded: {os.path.basename(fpath)} ({len(model.rungs_mm)} rungs, {model.length_mm:.1f} mm)")
+        else:
+            self.var_ladder_model_path.set(fpath)
+            self._refresh_kpi_cards()
+            self.log(f"📏 Ladder model loaded: {os.path.basename(fpath)}")
+
+    def clear_ladder_model_json(self):
+        if self.is_running:
+            return
+        self.var_ladder_model_path.set("")
+        self._refresh_kpi_cards()
+        self.log("📏 Ladder model reset to auto-detect / bundled default.")
+
+    def log(self, message):
+        def _append():
+            if hasattr(self, "log_area"):
+                self.log_area.config(state="normal")
+                self.log_area.insert(tk.END, message + "\n")
+                self.log_area.see(tk.END)
+                self.log_area.config(state="disabled")
+        try:
+            self.root.after(0, _append)
+        except (RuntimeError, tk.TclError) as e:
+            logger.debug("log dispatch error: %s", e)
+
+    def update_row_status(self, uid, status_text):
+        def _update():
+            if self.tree.exists(uid):
+                vals = list(self.tree.item(uid, "values"))
+                vals[2] = status_text
+                self.tree.item(uid, values=vals)
+        try:
+            self.root.after(0, _update)
+        except (RuntimeError, tk.TclError) as e:
+            logger.debug("update_row_status error: %s", e)
+
+    def increment_progress(self, total):
+        def _inc():
+            self.completed_videos += 1
+            pct = (self.completed_videos / max(1, total)) * 100
+            self.progress_bar["value"] = pct
+            self.progress_lbl.config(text=self.tr("prog_run", done=self.completed_videos, total=total, pct=pct))
+        try:
+            self.root.after(0, _inc)
+        except (RuntimeError, tk.TclError) as e:
+            logger.debug("increment_progress error: %s", e)
+
+    def _next_uid(self):
+        self._uid_counter += 1
+        return f"vid_{self._uid_counter}"
+
+    def browse_folder(self):
+        if self.is_running:
+            return
+        chosen = filedialog.askdirectory(title=self.tr("btn_add_folder"))
+        if not chosen:
+            return
+        files = discover_videos_in_folder(chosen)
+        if not files:
+            messagebox.showinfo(APP_NAME, f"Nem található videófájl ebben a mappában:\n{chosen}" if self.lang == "hu" else f"No video files found inside:\n{chosen}")
+            return
+        added = self._append_video_list(files, root_dir=chosen)
+        self.log(f"+ {added} videos loaded recursively from folder: {chosen} (Total: {len(self.video_data)})")
+        self.progress_lbl.config(text=self.tr("prog_idle", done=0, total=len(self.video_data)))
+
+    def browse_videos(self):
+        if self.is_running:
+            return
+        files = filedialog.askopenfilenames(
+            filetypes=[("Video files", "*.mp4 *.mov *.avi *.mkv *.mts *.m2ts *.m4v *.MP4 *.MOV *.AVI *.MKV *.MTS *.M2TS *.M4V"), ("All files", "*.*")]
+        )
+        if not files:
+            return
+        added = self._append_video_list(files)
+        self.log(f"+ {added} videos added. (Total: {len(self.video_data)})")
+        self.progress_lbl.config(text=self.tr("prog_idle", done=0, total=len(self.video_data)))
+
+    def add_url_or_teams_dialog(self):
+        if self.is_running:
+            return
+        P = self.PALETTE
+        dlg = tk.Toplevel(self.root)
+        dlg.title(self.tr("url_dlg_title"))
+        dlg.geometry("580x270")
+        dlg.minsize(460, 250)
+        dlg.configure(bg=P["bg_card"])
+        dlg.resizable(True, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        box = tk.Frame(dlg, bg=P["bg_card"], padx=20, pady=16)
+        box.pack(fill="both", expand=True)
+
+        tk.Label(
+            box, text=self.tr("url_dlg_prompt"),
+            bg=P["bg_card"], fg=P["text_main"], font=(self.ui_font, 10, "bold")
+        ).pack(anchor="w")
+
+        url_entry = tk.Entry(
+            box, font=(self.mono_font, 10), bg=P["bg_main"], fg=P["cyan"],
+            insertbackground=P["cyan"], relief="flat", highlightthickness=1, highlightbackground=P["border"]
+        )
+        url_entry.pack(fill="x", pady=(6, 10), ipady=5)
+        url_entry.focus_force()
+
+        id_row = tk.Frame(box, bg=P["bg_card"])
+        id_row.pack(fill="x", pady=(0, 12))
+        tk.Label(id_row, text=f"{self.tr('col_id')}:", bg=P["bg_card"], fg=P["text_muted"], font=(self.ui_font, 9)).pack(side="left")
+        id_entry = tk.Entry(
+            id_row, width=10, font=(self.mono_font, 10, "bold"), justify="center",
+            bg=P["bg_main"], fg=P["emerald"], insertbackground=P["emerald"], relief="flat"
+        )
+        id_entry.insert(0, str(len(self.video_data) + 1))
+        id_entry.pack(side="left", padx=(8, 0), ipady=3)
+
+        def _open_local_teams_folder():
+            # Automatikusan megkeresi a gépben a szinkronizált OneDrive / Teams / SharePoint mappákat
+            home = os.path.expanduser("~")
+            candidates = [
+                os.environ.get("OneDriveCommercial", ""),
+                os.environ.get("OneDrive", ""),
+                os.path.join(home, "Library", "CloudStorage"),  # macOS OneDrive / SharePoint helye
+            ]
+            try:
+                home_entries = os.listdir(home)
+            except OSError:
+                home_entries = []
+            for p in home_entries:
+                if any(k in p.lower() for k in ("onedrive", "sharepoint", "teams")):
+                    candidates.append(os.path.join(home, p))
+            start_dir = next((c for c in candidates if c and os.path.exists(c)), home)
+            dlg.destroy()
+            files = filedialog.askopenfilenames(
+                initialdir=start_dir,
+                title=self.tr("url_dlg_file_title"),
+                filetypes=[("Video files", "*.mp4 *.mov *.avi *.mkv *.mts *.m2ts *.MP4 *.MOV *.AVI *.MKV *.MTS *.M2TS"), ("All files", "*.*")]
+            )
+            if files:
+                self._append_video_list(files)
+
+        def _submit_url(event=None):
+            raw_url = url_entry.get().strip()
+            subj_id = id_entry.get().strip() or "1"
+            if not raw_url:
+                return
+            dlg.destroy()
+
+            def _bg_resolve():
+                self.log(f"🌐 [Teams/URL] Előkészítés és letöltés: {raw_url}")
+                try:
+                    local_path = CloudVideoResolver.resolve_to_local_path(raw_url, log_cb=self.log)
+                except (ValueError, RuntimeError, OSError) as exc:
+                    self.log(f"❌ [Teams/URL] Letöltési hiba / elutasítva: {exc}")
+                    return
+
+                def _add_ui():
+                    if self.is_running:
+                        return
+                    if any(item["path"] == local_path for item in self.video_data):
+                        return
+                    fname = os.path.basename(local_path.split("?")[0]) or "Remote_Stream.mp4"
+                    uid = self._next_uid()
+                    self.video_data.append({"uid": uid, "path": local_path, "name": fname, "id": subj_id})
+                    self.tree.insert("", "end", iid=uid, values=(fname, subj_id, self.tr("status_waiting"), local_path))
+                    self._refresh_kpi_cards()
+
+                try:
+                    self.root.after(0, _add_ui)
+                except (RuntimeError, tk.TclError) as e:
+                    logger.debug("URL resolve UI dispatch skipped: %s", e)
+
+            threading.Thread(target=_bg_resolve, daemon=True).start()
+
+        url_entry.bind("<Return>", _submit_url)
+        btn_bar = tk.Frame(box, bg=P["bg_card"])
+        btn_bar.pack(side="bottom", fill="x", pady=(6, 0))
+        ttk.Button(btn_bar, text=self.tr("url_dlg_local_btn"), command=_open_local_teams_folder, style="Teal.TButton").pack(side="left")
+        ttk.Button(btn_bar, text=self.tr("btn_cancel"), command=dlg.destroy, style="Ghost.TButton").pack(side="right", padx=(6, 0))
+        ttk.Button(btn_bar, text=self.tr("url_dlg_add_btn"), command=_submit_url, style="Emerald.TButton").pack(side="right")
+
+    def _append_video_list(self, files, root_dir=None):
+        existing_paths = {os.path.normpath(item["path"]) for item in self.video_data}
+        existing_ids = {item["id"] for item in self.video_data}
+        cam_prefixes = ("IMG", "MVI", "DSC", "VID", "MOV", "VIDEO", "CLIP", "PXL", "GOPR", "DJI")
+        norm_root = os.path.abspath(root_dir) if root_dir else None
+
+        # Detect base-stem collisions across subfolders when loading recursively
+        stem_counts = {}
+        for fpath in files:
+            raw_stem = os.path.splitext(os.path.basename(fpath))[0].strip().lower()
+            stem_counts[raw_stem] = stem_counts.get(raw_stem, 0) + 1
+
+        added = 0
+        for fpath in files:
+            norm_path = os.path.normpath(fpath)
+            if norm_path in existing_paths:
+                continue
+            existing_paths.add(norm_path)
+            fname = os.path.basename(fpath)
+            stem = unicodedata.normalize("NFC", os.path.splitext(fname)[0]).strip()
+            clean_stem = "".join(c if (c.isalnum() or c in ("-", "_")) else "_" for c in stem).strip("_")
+            upper_stem = clean_stem.upper()
+            is_generic_cam = any(
+                upper_stem.startswith(p + "_") or upper_stem.startswith(p + "-") or (upper_stem.startswith(p) and upper_stem[len(p):].isdigit())
+                for p in cam_prefixes
+            )
+            digits = "".join(filter(str.isdigit, stem))
+            if clean_stem and not is_generic_cam and len(clean_stem) <= 24:
+                base_id = clean_stem
+            else:
+                base_id = digits[-3:] if digits else (clean_stem or str(len(self.video_data) + 1))
+
+            suggested_id = base_id
+            raw_low = stem.lower()
+            need_sub_prefix = (stem_counts.get(raw_low, 0) > 1 or suggested_id in existing_ids)
+            if norm_root and need_sub_prefix:
+                rel_dir = os.path.relpath(os.path.dirname(os.path.abspath(fpath)), norm_root)
+                if rel_dir and rel_dir != ".":
+                    rel_ascii = unicodedata.normalize("NFKD", rel_dir).encode("ascii", "ignore").decode("ascii")
+                    sub_prefix = re.sub(r"[^A-Za-z0-9]+", "_", rel_ascii).strip("_")
+                    if sub_prefix:
+                        suggested_id = f"{sub_prefix}__{base_id}"
+
+            if suggested_id in existing_ids and clean_stem and clean_stem not in existing_ids:
+                suggested_id = clean_stem
+            if suggested_id in existing_ids:
+                base_uniq = suggested_id
+                k_u = 2
+                while f"{base_uniq}_{k_u}" in existing_ids:
+                    k_u += 1
+                suggested_id = f"{base_uniq}_{k_u}"
+
+            existing_ids.add(suggested_id)
+            uid = self._next_uid()
+            self.video_data.append({"uid": uid, "path": fpath, "name": fname, "id": suggested_id})
+            self.tree.insert("", "end", iid=uid, values=(fname, suggested_id, self.tr("status_waiting"), fpath))
+            added += 1
+        self._refresh_kpi_cards()
+        return added
+
+    def remove_selected_video(self):
+        if self.is_running:
+            return
+        if self._inline_id_entry and self._inline_id_entry.winfo_exists():
+            try:
+                self._inline_id_entry.destroy()
+            except (tk.TclError, AttributeError) as e:
+                logger.debug("Inline id entry destroy exception: %s", e)
+            self._inline_id_entry = None
+            self._inline_id_uid = None
+        sel = self.tree.selection()
+        if not sel:
+            return
+        uid = sel[0]
+        self.tree.delete(uid)
+        self.video_data = [v for v in self.video_data if v["uid"] != uid]
+        self._refresh_kpi_cards()
+        self.progress_lbl.config(text=self.tr("prog_idle", done=0, total=len(self.video_data)))
+
+    def clear_videos(self):
+        if self.is_running:
+            return
+        if self._inline_id_entry and self._inline_id_entry.winfo_exists():
+            try:
+                self._inline_id_entry.destroy()
+            except (tk.TclError, AttributeError) as e:
+                logger.debug("Inline id entry destroy exception: %s", e)
+            self._inline_id_entry = None
+            self._inline_id_uid = None
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        self.video_data.clear()
+        self._refresh_kpi_cards()
+        self.progress_bar["value"] = 0
+        self.progress_lbl.config(text=self.tr("prog_idle", done=0, total=0))
+
+    def edit_animal_id(self, event=None, force_dialog=False):
+        """
+        Interactive Subject ID Editor with comprehensive Enter key support:
+        - Triggerable via Enter/Return, numpad KP_Enter, F2, double-click, or toolbar button.
+        - Inline cell editing directly inside the table for immediate, seamless modification.
+        - Pressing Enter inside the entry commits the change and advances selection to the next row.
+        - Pressing Escape cancels editing.
+        - Automatic fallback to focused modal dialog if table row is off-screen.
+        """
+        if self.is_running:
+            return "break"
+
+        # If triggered by mouse double-click, resolve the exact row clicked
+        if event and hasattr(event, "x") and hasattr(event, "y") and event.widget == self.tree:
+            row_id = self.tree.identify_row(event.y)
+            if row_id:
+                self.tree.selection_set(row_id)
+                self.tree.focus(row_id)
+
+        sel = self.tree.selection()
+        if not sel:
+            children = self.tree.get_children()
+            if children:
+                self.tree.selection_set(children[0])
+                self.tree.focus(children[0])
+                sel = [children[0]]
+            else:
+                messagebox.showinfo("Info", self.tr("msg_select_row"))
+                return "break"
+
+        uid = sel[0]
+        current_values = list(self.tree.item(uid, "values"))
+        cur_id = current_values[1]
+
+        # Clean up any lingering inline editor
+        if self._inline_id_entry and self._inline_id_entry.winfo_exists():
+            try:
+                self._inline_id_entry.destroy()
+            except (tk.TclError, AttributeError) as e:
+                logger.debug("Inline id entry cleanup exception: %s", e)
+            self._inline_id_entry = None
+            self._inline_id_uid = None
+
+        bbox = self.tree.bbox(uid, "animal_id")
+        if not bbox or bbox[2] <= 0 or force_dialog:
+            self._open_modal_edit_id(uid, current_values)
+            return "break"
+
+        # --- Inline Cell Editing directly over the Subject ID cell ---
+        x, y, w, h = bbox
+        entry_h = max(24, h + 4)
+        entry_y = max(0, y - 2)
+        P = self.PALETTE
+
+        entry = tk.Entry(
+            self.tree,
+            font=(self.ui_font, 10, "bold"),
+            justify="center",
+            bg=P["bg_main"],
+            fg=P["emerald"],
+            insertbackground=P["emerald"],
+            relief="solid",
+            bd=1,
+            highlightthickness=1,
+            highlightcolor=P["emerald"]
+        )
+        entry.insert(0, cur_id)
+        entry.select_range(0, tk.END)
+        entry.place(x=x, y=entry_y, width=w, height=entry_h)
+        entry.focus_force()
+        self._inline_id_entry = entry
+        self._inline_id_uid = uid
+
+        is_committing = False
+
+        def commit_change(e=None):
+            nonlocal is_committing
+            if is_committing:
+                return "break"
+            is_committing = True
+
+            new_id = entry.get().strip() if entry.winfo_exists() else ""
+            if new_id and new_id != cur_id:
+                current_values[1] = new_id
+                self.tree.item(uid, values=current_values)
+                for item in self.video_data:
+                    if item["uid"] == uid:
+                        item["id"] = new_id
+                        break
+                self.log(f"Subject ID updated: {current_values[0]} -> #{new_id}")
+
+            if entry.winfo_exists():
+                entry.destroy()
+            self._inline_id_entry = None
+            self._inline_id_uid = None
+            self.tree.focus_set()
+
+            # Advance selection to the next item for rapid sequential editing with Enter
+            next_uid = self.tree.next(uid)
+            if next_uid:
+                self.tree.selection_set(next_uid)
+                self.tree.focus(next_uid)
+                self.tree.see(next_uid)
+            return "break"
+
+        def cancel_change(e=None):
+            nonlocal is_committing
+            if is_committing:
+                return "break"
+            is_committing = True
+            if entry.winfo_exists():
+                entry.destroy()
+            self._inline_id_entry = None
+            self._inline_id_uid = None
+            self.tree.focus_set()
+            return "break"
+
+        entry.bind("<Return>", commit_change)
+        entry.bind("<KP_Enter>", commit_change)
+        entry.bind("<Escape>", cancel_change)
+        entry.bind("<FocusOut>", lambda e: commit_change())
+        return "break"
+
+    def _open_modal_edit_id(self, uid, current_values):
+        P = self.PALETTE
+        top = tk.Toplevel(self.root)
+        top.title(self.tr("edit_id_title"))
+        top.geometry("380x180")
+        top.configure(bg=P["bg_card"])
+        top.resizable(False, False)
+        top.transient(self.root)
+        top.grab_set()
+
+        tk.Label(top, text=current_values[0], bg=P["bg_card"], fg=P["text_muted"], font=(self.ui_font, 9)).pack(pady=(12, 2))
+        tk.Label(top, text=self.tr("edit_id_prompt"), bg=P["bg_card"], fg=P["text_main"], font=(self.ui_font, 10, "bold")).pack(pady=2)
+
+        entry = tk.Entry(
+            top, font=(self.ui_font, 12, "bold"), justify="center",
+            bg=P["bg_main"], fg=P["emerald"], insertbackground=P["emerald"], relief="flat"
+        )
+        entry.pack(pady=8, padx=35, fill="x", ipady=4)
+        entry.insert(0, current_values[1])
+        entry.select_range(0, tk.END)
+
+        def save_id(event_key=None):
+            new_id = entry.get().strip()
+            if new_id:
+                self.tree.item(uid, values=(current_values[0], new_id, current_values[2], current_values[3]))
+                for item in self.video_data:
+                    if item["uid"] == uid:
+                        item["id"] = new_id
+                        break
+                self.log(f"Subject ID updated: {current_values[0]} -> #{new_id}")
+                next_uid = self.tree.next(uid)
+                if next_uid:
+                    self.tree.selection_set(next_uid)
+                    self.tree.focus(next_uid)
+                    self.tree.see(next_uid)
+            top.destroy()
+
+        entry.bind("<Return>", save_id)
+        entry.bind("<KP_Enter>", save_id)
+        top.bind("<Return>", save_id)
+        top.bind("<KP_Enter>", save_id)
+        top.bind("<Escape>", lambda e: top.destroy())
+        top.after(50, lambda: (entry.focus_force(), entry.select_range(0, tk.END)))
+
+        btn_row = tk.Frame(top, bg=P["bg_card"])
+        btn_row.pack(pady=4)
+        ttk.Button(btn_row, text=self.tr("btn_cancel"), command=top.destroy, style="Ghost.TButton").pack(side="left", padx=4)
+        ttk.Button(btn_row, text=self.tr("btn_save_enter"), command=save_id, style="Emerald.TButton").pack(side="left", padx=4)
+
+    def open_results_folder(self):
+        folder = os.path.abspath(self.output_base_dir)
+        os.makedirs(folder, exist_ok=True)
+        try:
+            if sys.platform == "win32":
+                startfile_fn = getattr(os, "startfile", None)
+                if callable(startfile_fn):
+                    startfile_fn(folder)
+                else:
+                    subprocess.run(["explorer", folder], check=False)
+            elif sys.platform == "darwin":
+                subprocess.run(["open", folder], check=False)
+            else:
+                subprocess.run(["xdg-open", folder], check=False)
+        except (OSError, subprocess.SubprocessError):
+            messagebox.showinfo("Folder", folder)
+
+    def _set_queue_controls_state(self, state):
+        for btn_attr in (
+            "btn_add_folder",
+            "btn_add_vid",
+            "btn_edit_id",
+            "btn_remove_vid",
+            "btn_clear_vid",
+            "btn_change_dir",
+            "btn_mode_fixed",
+            "btn_mode_moving",
+            "btn_mode_hotpad",
+        ):
+            btn = getattr(self, btn_attr, None)
+            if btn is not None:
+                try:
+                    btn.config(state=state)
+                except (tk.TclError, AttributeError):
+                    pass
+
+    def start_workflow(self):
+        if not self.video_data:
+            messagebox.showerror(self.tr("msg_no_vid_title"), self.tr("msg_no_vid_body"))
+            return
+
+        self.is_running = True
+        self.completed_videos = 0
+        self.pending_results.clear()
+        self._pending_overhead_results.clear()
+        self.progress_bar["value"] = 0
+        self.btn_start.config(state="disabled")
+        self.btn_quick_start.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        self._set_queue_controls_state("disabled")
+
+        self.root.after(100, self.setup_and_run_parallel)
+
+    def start_quick_workflow(self):
+        if not self.video_data:
+            messagebox.showerror(self.tr("msg_no_vid_title"), self.tr("msg_no_vid_body"))
+            return
+
+        self.is_running = True
+        self.completed_videos = 0
+        self.pending_results.clear()
+        self._pending_overhead_results.clear()
+        self.progress_bar["value"] = 0
+        self.btn_start.config(state="disabled")
+        self.btn_quick_start.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        self._set_queue_controls_state("disabled")
+
+        for v_item in self.video_data:
+            v_item.pop("custom_calib", None)
+
+        if getattr(self, "var_hotpad_mode", None) is not None and bool(self.var_hotpad_mode.get()):
+            self.log("🔥 [Hotpad Mode] Top-view hotplate analysis active (skipping ladder calibration).")
+            self._launch_processing_thread(0, 0, 1080, 1920, 100, 980)
+            return
+
+        if getattr(self, "var_moving_camera", None) is not None and bool(self.var_moving_camera.get()):
+            self.log("🎥 [Moving Camera Mode] Skipping static background calibration (using dynamic rail + optical-flow odometry).")
+            self._launch_processing_thread(0, 0, 1440, 1080, 120, 1320)
+            return
+
+        if self.saved_geometry and not self.var_auto_calib.get():
+            g = self.saved_geometry
+            self._launch_processing_thread(
+                g["rx"], g["ry"], g["rw"], g["rh"],
+                g["left_gate_x"], g["right_gate_x"]
+            )
+        else:
+            first_video = self.video_data[0]["path"]
+            cap = open_video_accelerated(first_video, use_hw=self.var_use_gpu.get())
+            try:
+                calib = self.auto_engine.auto_calibrate_from_video(cap, num_bg_samples=28)
+                self.calib_dark_thresh = calib["calib_dark_thresh"]
+                self.calib_diff_thresh = calib["calib_diff_thresh"]
+                self.calib_ladder_thresh = calib["calib_ladder_thresh"]
+                self.calib_fault_Ratio = calib["calib_fault_Ratio"]
+                self.saved_geometry = {
+                    "rx": calib["rx"], "ry": calib["ry"],
+                    "rw": calib["rw"], "rh": calib["rh"],
+                    "left_gate_x": calib["left_gate_x"],
+                    "right_gate_x": calib["right_gate_x"],
+                    "fault_curve_3pt": calib.get("fault_curve_3pt", (0.0, 0.0, 0.0)),
+                }
+                self._cached_first_video_bg = (
+                    first_video,
+                    (calib["rx"], calib["ry"], calib["rw"], calib["rh"]),
+                    calib.get("roi_bg"),
+                )
+                self._refresh_kpi_cards()
+                self._launch_processing_thread(
+                    calib["rx"], calib["ry"], calib["rw"], calib["rh"],
+                    calib["left_gate_x"], calib["right_gate_x"]
+                )
+            except Exception as e:
+                messagebox.showerror("Auto-Calib Error", str(e))
+                self.reset_ui()
+            finally:
+                cap.release()
+
+    def _compute_clean_background(self, cap, rx, ry, rw, rh, num_samples=28):
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        bg_frames = []
+
+        if total_frames > num_samples:
+            indices = np.linspace(0, total_frames - 2, num_samples, dtype=int)
+            for idx in indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+                r, f = cap.read()
+                if r and f is not None:
+                    crop = f[ry:ry + rh, rx:rx + rw]
+                    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+                    bg_frames.append(np.squeeze(gray))
+        else:
+            for _ in range(14):
+                r, f = cap.read()
+                if r and f is not None:
+                    crop = f[ry:ry + rh, rx:rx + rw]
+                    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+                    bg_frames.append(np.squeeze(gray))
+
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        if not bg_frames:
+            return None
+        stack = np.stack(bg_frames, axis=0)
+        return AutoAdaptiveLadderEngine.compute_outlier_rejected_bg(stack)
+
+    def _create_ladder_mask(self, base_gray, ladder_thresh, fault_y_local=None):
+        if base_gray.ndim == 3:
+            base_gray = cv2.cvtColor(base_gray, cv2.COLOR_BGR2GRAY)
+        base_gray = np.squeeze(base_gray).astype(np.uint8)
+        rh, rw = base_gray.shape[:2]
+
+        fc_col = None
+        if fault_y_local is None:
+            fault_y_scalar = int(rh * 0.72)
+        elif isinstance(fault_y_local, np.ndarray):
+            fc_flat = np.asarray(fault_y_local, dtype=np.float32).reshape(-1)
+            fault_y_scalar = int(np.median(fc_flat)) if fc_flat.size > 0 else int(rh * 0.72)
+            if fc_flat.size >= rw:
+                fc_col = np.clip(np.round(fc_flat[:rw]), 5, rh - 1).astype(np.int32)
+            elif fc_flat.size > 0:
+                fc_col = np.clip(np.round(np.pad(fc_flat, (0, rw - fc_flat.size), mode="edge")), 5, rh - 1).astype(np.int32)
+        else:
+            fault_y_scalar = int(fault_y_local)
+
+        if fc_col is not None:
+            rows_2d = np.arange(rh, dtype=np.int32)[:, None]
+            out_band = (rows_2d < np.maximum(5, fc_col[None, :] - 20)) | (rows_2d >= np.minimum(rh, fc_col[None, :] + 18))
+        else:
+            out_band = None
+            top_clear_y = max(5, fault_y_scalar - 20)
+            bottom_cutoff = min(rh, fault_y_scalar + 18)
+
+        _, dark_rungs = cv2.threshold(base_gray, ladder_thresh, 255, cv2.THRESH_BINARY_INV)
+        blackhat = cv2.morphologyEx(base_gray, cv2.MORPH_BLACKHAT, self.kernel_blackhat_13)
+        _, bh_mask = cv2.threshold(blackhat, max(14, int((205 - ladder_thresh) * 0.26)), 255, cv2.THRESH_BINARY)
+
+        raw_rungs = cv2.bitwise_or(dark_rungs, bh_mask)
+        if out_band is not None:
+            raw_rungs[out_band] = 0
+        else:
+            raw_rungs[:top_clear_y, :] = 0
+            raw_rungs[bottom_cutoff:, :] = 0
+
+        closed_rungs = cv2.morphologyEx(raw_rungs, cv2.MORPH_CLOSE, self.kernel_small)
+        contours, _ = cv2.findContours(closed_rungs, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        clean_ladder = np.zeros_like(base_gray)
+
+        for c in contours:
+            area = cv2.contourArea(c)
+            if area < 10:
+                continue
+            x_c, y_c, w_c, h_c = cv2.boundingRect(c)
+            if w_c <= 42 and h_c <= 34 and area <= 850:
+                cv2.drawContours(clean_ladder, [c], -1, 255, -1)
+            else:
+                clean_ladder[y_c:y_c + h_c, x_c:x_c + w_c] = cv2.bitwise_or(
+                    clean_ladder[y_c:y_c + h_c, x_c:x_c + w_c],
+                    bh_mask[y_c:y_c + h_c, x_c:x_c + w_c]
+                )
+
+        ladder_mask = cv2.dilate(clean_ladder, self.kernel_small, iterations=2)
+        if out_band is not None:
+            ladder_mask[out_band] = 0
+        else:
+            ladder_mask[:top_clear_y, :] = 0
+            ladder_mask[bottom_cutoff:, :] = 0
+        return ladder_mask
+
+    @staticmethod
+    def _bbox_iou(first, second):
+        if first is None or second is None:
+            return 0.0
+        ax, ay, aw, ah = first
+        bx, by, bw, bh = second
+        left, top = max(ax, bx), max(ay, by)
+        right, bottom = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+        intersection = max(0, right - left) * max(0, bottom - top)
+        union = aw * ah + bw * bh - intersection
+        return intersection / max(1.0, float(union))
+
+    def _select_mouse_contour(self, candidate_masks, gray, base_gray, previous_bbox, anchor_bbox, fault_y_local=None):
+        rh, rw = gray.shape[:2]
+        fault_curve_1d = None
+        if fault_y_local is None:
+            fault_y_scalar = int(rh * 0.72)
+        elif isinstance(fault_y_local, np.ndarray):
+            fault_curve_1d = np.asarray(fault_y_local, dtype=np.float32).reshape(-1)
+            fault_y_scalar = int(np.median(fault_curve_1d)) if fault_curve_1d.size > 0 else int(rh * 0.72)
+        else:
+            fault_y_scalar = int(fault_y_local)
+        torso_corridor_y = max(14, fault_y_scalar - 8)
+        min_corridor_bottom = max(10, int(torso_corridor_y * 0.32))
+        max_valid_torso_top = max(12, fault_y_scalar - max(45, int(rh * 0.16)))
+        min_torso_h = max(24, int(rh * 0.09))
+
+        best_contour = None
+        best_mask = None
+        best_score = float("-inf")
+        for candidate_mask, gate_bonus in candidate_masks:
+            contours, _ = cv2.findContours(
+                candidate_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
+            for contour in contours:
+                area = cv2.contourArea(contour)
+                if area < 1200 or area > rw * rh * 0.70:
+                    continue
+                x, y, width, height = cv2.boundingRect(contour)
+                if fault_curve_1d is not None and fault_curve_1d.size >= rw:
+                    local_fault_y = float(np.median(fault_curve_1d[max(0, x):min(rw, x + width)]))
+                else:
+                    local_fault_y = float(fault_y_scalar)
+                local_corridor_y = max(14, int(round(local_fault_y)) - 8)
+                upper_h = min(y + height, local_corridor_y) - y
+                aspect_ratio = width / max(1.0, float(height))
+                if (
+                    width < 35
+                    or height < min_torso_h
+                    or upper_h < min_torso_h
+                    or upper_h < height * 0.40
+                    or y >= max_valid_torso_top
+                    or (y + height) < min_corridor_bottom
+                    or aspect_ratio < 0.38
+                    or aspect_ratio > 11.5
+                ):
+                    continue
+                if (y + height * 0.45) >= local_fault_y:
+                    continue
+                fill_ratio = area / max(1.0, float(width * height))
+                if fill_ratio < 0.10:
+                    continue
+
+                roi_gray = gray[y:y + height, x:x + width]
+                roi_base = base_gray[y:y + height, x:x + width]
+                foreground = candidate_mask[y:y + height, x:x + width] > 0
+                if np.any(foreground):
+                    fg_diff = (
+                        roi_base[foreground].astype(np.int16) - roi_gray[foreground].astype(np.int16)
+                    )
+                    contrast = float(np.percentile(np.abs(fg_diff), 65))
+                    darkening = float(np.mean(np.maximum(0, fg_diff)))
+                    p85_darkening = float(np.percentile(np.maximum(0, fg_diff), 85))
+                else:
+                    contrast = 0.0
+                    darkening = 0.0
+                    p85_darkening = 0.0
+                if p85_darkening < 24.0 and previous_bbox is None and anchor_bbox is None:
+                    continue
+                if (contrast < 10.0 or darkening < 7.0) and anchor_bbox is None and previous_bbox is None:
+                    continue
+
+                corridor_align = 1.0 - min(1.0, abs(min(y + height, local_corridor_y) - local_corridor_y) / max(18.0, float(local_corridor_y)))
+
+                score = np.log1p(area) + 2.2 * fill_ratio + 0.8 * corridor_align
+                score += float(np.clip(contrast / 26.0, -1.0, 2.5)) + gate_bonus
+                candidate_bbox = (x, y, width, height)
+                score += 2.2 * self._bbox_iou(candidate_bbox, anchor_bbox)
+
+                if previous_bbox is not None:
+                    previous_cx = previous_bbox[0] + previous_bbox[2] / 2.0
+                    previous_cy = previous_bbox[1] + previous_bbox[3] / 2.0
+                    candidate_cx = x + width / 2.0
+                    candidate_cy = y + height / 2.0
+                    distance = np.hypot(candidate_cx - previous_cx, candidate_cy - previous_cy)
+                    distance_scale = max(36.0, min(140.0, rw * 0.18))
+                    score += 3.2 * np.exp(-distance / distance_scale)
+                    score -= min(3.2, distance / distance_scale)
+                    score += 1.2 * self._bbox_iou(candidate_bbox, previous_bbox)
+
+                if score > best_score:
+                    best_score = score
+                    best_contour = contour
+                    best_mask = candidate_mask
+        return best_contour, best_mask
+
+    @staticmethod
+    def _compute_skin_chromaticity(crop_bgr):
+        """
+        Fast biological skin chromaticity index (Numba-compiled machine code core).
+        Preserves exact chrominance of pink paws, digits, and snout tip without heap churn.
+        """
+        if crop_bgr is None or crop_bgr.ndim != 3 or crop_bgr.shape[2] < 3:
+            return None
+
+        lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB)
+        # Subsampled ambient baseline computation using strided views (no heap churn)
+        sub_bgr = crop_bgr[::8, ::8].astype(np.float32)
+        raw_rg_sub = sub_bgr[:, :, 2] - sub_bgr[:, :, 1]
+        raw_rb_sub = sub_bgr[:, :, 2] - sub_bgr[:, :, 0]
+        amb_rg = max(0.0, float(np.median(raw_rg_sub)) * 0.70)
+        amb_rb = max(0.0, float(np.median(raw_rb_sub)) * 0.70)
+
+        a_star_sub = lab[::8, ::8, 1].astype(np.float32) - 128.0
+        amb_a = max(0.0, float(np.median(a_star_sub)) * 0.75)
+
+        h, w = crop_bgr.shape[:2]
+        out = np.empty((h, w), dtype=np.float32)
+        _skin_chromaticity_numba_core(crop_bgr, lab, amb_rg, amb_rb, amb_a, out)
+        return cv2.GaussianBlur(out, (3, 3), 0)
+
+    @staticmethod
+    def _compute_spectral_rung_suppression_mask(crop_bgr, gray_raw, fault_y_local, skin_index=None):
+        rh, rw = gray_raw.shape[:2]
+        keep_mask = np.full((rh, rw), 255, dtype=np.uint8)
+        fc_col = None
+        if isinstance(fault_y_local, np.ndarray):
+            fc_flat = np.asarray(fault_y_local, dtype=np.float32).reshape(-1)
+            fault_y_scalar = int(np.median(fc_flat)) if fc_flat.size > 0 else int(rh * 0.72)
+            if fc_flat.size >= rw:
+                fc_col = np.clip(np.round(fc_flat[:rw]), 9, rh - 9).astype(np.int32)
+        else:
+            fault_y_scalar = int(fault_y_local)
+
+        if fc_col is not None:
+            y1 = max(9, int(np.min(fc_col)) - 20)
+            y2 = min(rh - 9, int(np.max(fc_col)) + 18)
+        else:
+            y1 = max(9, fault_y_scalar - 20)
+            y2 = min(rh - 9, fault_y_scalar + 18)
+        if y2 <= y1:
+            return keep_mask
+
+        in_band = None
+        if fc_col is not None:
+            band_rows = np.arange(y1, y2, dtype=np.int32)[:, None]
+            in_band = (band_rows >= (fc_col[None, :] - 20)) & (band_rows < (fc_col[None, :] + 18))
+
+        if crop_bgr is not None and crop_bgr.ndim == 3 and crop_bgr.shape[2] >= 3:
+            band_bgr = crop_bgr[y1:y2, :].astype(np.float32)
+            b_c, g_c, r_c = band_bgr[:, :, 0], band_bgr[:, :, 1], band_bgr[:, :, 2]
+            chroma_rung = (
+                ((b_c - np.maximum(r_c, g_c)) > 22.0)
+                | ((g_c - np.maximum(r_c, b_c)) > 22.0)
+            )
+            if in_band is not None:
+                chroma_rung = chroma_rung & in_band
+            if np.any(chroma_rung):
+                keep_mask[y1:y2, :][chroma_rung] = 0
+
+        g_f = gray_raw.astype(np.float32)
+        band_g = g_f[y1:y2, :]
+        above_g = np.maximum(g_f[y1 - 7:y2 - 7, :], g_f[y1 - 9:y2 - 9, :])
+        below_g = np.maximum(g_f[y1 + 7:y2 + 7, :], g_f[y1 + 9:y2 + 9, :])
+
+        sandwiched_rung = (
+            (above_g > 148.0)
+            & (below_g > 148.0)
+            & (((0.5 * (above_g + below_g)) - band_g) > 28.0)
+            & (band_g > 48.0)
+        )
+        if in_band is not None:
+            sandwiched_rung = sandwiched_rung & in_band
+        if skin_index is not None:
+            sandwiched_rung = sandwiched_rung & (skin_index[y1:y2, :] < 9.5)
+
+        if np.any(sandwiched_rung):
+            keep_mask[y1:y2, :][sandwiched_rung] = 0
+
+        return keep_mask
+
+    def _detect_mouse_on_crop(
+        self, crop, base_gray, inv_ladder_mask, rw, rh, dark_t, diff_t,
+        fault_y_local=None, stream_id=None, frame_idx=None, ai_max_age=3,
+        previous_bbox=None, base_smooth_cached=None, return_skin=False, use_yolo=None,
+        gray_raw_cached=None, static_blemish_cached=None
+    ):
+        fault_curve_1d = None
+        if fault_y_local is None:
+            fault_y_scalar = int(rh * 0.72)
+        elif isinstance(fault_y_local, np.ndarray):
+            fault_curve_1d = np.asarray(fault_y_local, dtype=np.float32).reshape(-1)
+            fault_y_scalar = int(np.median(fault_curve_1d)) if fault_curve_1d.size > 0 else int(rh * 0.72)
+        else:
+            fault_y_scalar = int(fault_y_local)
+
+        if gray_raw_cached is not None:
+            gray_raw = gray_raw_cached
+        else:
+            gray_raw = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+            gray_raw = np.squeeze(gray_raw).astype(np.uint8)
+        skin_index = self._compute_skin_chromaticity(crop)
+
+        if skin_index is not None:
+            gray_eff = np.clip(gray_raw.astype(np.float32) - 1.8 * skin_index, 0, 255).astype(np.uint8)
+        else:
+            gray_eff = gray_raw
+
+        gray_raw_smooth = cv2.GaussianBlur(gray_raw, (3, 3), 0)
+        gray_eff_smooth = cv2.GaussianBlur(gray_eff, (3, 3), 0)
+        base_smooth_raw = base_smooth_cached if base_smooth_cached is not None else cv2.GaussianBlur(base_gray, (3, 3), 0)
+
+        illum_shift = ParallelYoloOpenCVEngine._estimate_illumination_shift(
+            gray_raw_smooth, base_smooth_raw, max(15, fault_y_scalar - 8), previous_bbox=previous_bbox
+        )
+        if abs(illum_shift) >= 1:
+            base_smooth = np.clip(base_smooth_raw.astype(np.int16) + illum_shift, 0, 255).astype(np.uint8)
+        else:
+            base_smooth = base_smooth_raw
+
+        bg_grad = cv2.morphologyEx(base_smooth_raw, cv2.MORPH_GRADIENT, self.kernel_grad_3)
+        fg_grad = cv2.morphologyEx(gray_raw_smooth, cv2.MORPH_GRADIENT, self.kernel_grad_3)
+        edge_gain = cv2.subtract(fg_grad, bg_grad)
+
+        if static_blemish_cached is not None and static_blemish_cached.shape == base_smooth_raw.shape:
+            static_blemish = static_blemish_cached
+        else:
+            static_blemish = (base_smooth_raw <= min(215, dark_t + 8)) | (bg_grad >= 16)
+            static_blemish = cv2.dilate(
+                static_blemish.astype(np.uint8) * 255, self.kernel_small, iterations=1
+            ) > 0
+
+        core_bbox, spatial_gate = None, None
+        if use_yolo is None:
+            run_flags = getattr(self, "_run_flags", None)
+            if isinstance(run_flags, dict) and "use_yolo_fusion" in run_flags:
+                use_yolo = bool(run_flags["use_yolo_fusion"])
+            elif threading.current_thread() is threading.main_thread():
+                try:
+                    use_yolo = bool(self.var_yolo_fusion.get())
+                except (RuntimeError, tk.TclError):
+                    use_yolo = True
+            else:
+                use_yolo = True
+        if use_yolo:
+            core_bbox, spatial_gate = self.hybrid_locator.locate_animal_roi_and_mask(
+                crop, gray_raw_smooth, base_smooth, inv_ladder_mask, fault_y_local, dark_t,
+                diff_t, stream_id=stream_id, frame_idx=frame_idx, ai_max_age=ai_max_age,
+                previous_bbox=previous_bbox, static_imperfection_cached=static_blemish
+            )
+
+        diff_dark = cv2.subtract(base_smooth, gray_raw_smooth)
+        diff_abs = cv2.absdiff(base_smooth, gray_raw_smooth)
+        if skin_index is not None:
+            diff_eff = np.clip(diff_dark.astype(np.float32) + 0.85 * skin_index + 0.35 * edge_gain.astype(np.float32), 0, 255).astype(np.uint8)
+        else:
+            diff_eff = np.clip(diff_dark.astype(np.float32) + 0.35 * edge_gain.astype(np.float32), 0, 255).astype(np.uint8)
+
+        strict_diff_t = max(10, int(diff_t * 0.74))
+        low_diff_t = max(5, int(diff_t * 0.35))
+        blemish_diff_t = max(strict_diff_t + 14, int(diff_t * 1.55))
+
+        _, diff_mask = cv2.threshold(diff_eff, strict_diff_t, 255, cv2.THRESH_BINARY)
+        _, blemish_pass = cv2.threshold(diff_dark, blemish_diff_t, 255, cv2.THRESH_BINARY)
+        diff_mask[static_blemish] = blemish_pass[static_blemish]
+
+        _, dark_mask = cv2.threshold(gray_eff_smooth, min(230, dark_t + 8), 255, cv2.THRESH_BINARY_INV)
+        raw_mask = cv2.bitwise_and(diff_mask, dark_mask)
+
+        _, strong_abs_mask = cv2.threshold(diff_abs, max(22, int(diff_t * 1.25)), 255, cv2.THRESH_BINARY)
+        strong_abs_mask[static_blemish] = blemish_pass[static_blemish]
+        _, body_dark_mask = cv2.threshold(gray_raw_smooth, min(220, dark_t + 12), 255, cv2.THRESH_BINARY_INV)
+        raw_mask = cv2.bitwise_or(raw_mask, cv2.bitwise_and(strong_abs_mask, body_dark_mask))
+
+        # Rescue pink paws / snout tips with high biological skin chromaticity (rejecting warm bright background walls)
+        if skin_index is not None:
+            pink_gray_cap = min(190, dark_t + 68)
+            pink_extremity_mask = (
+                (skin_index >= 11.0)
+                & ((gray_raw_smooth <= pink_gray_cap) | (skin_index >= 26.0))
+                & (diff_eff >= max(6, int(diff_t * 0.42)))
+                & ((diff_dark >= max(6, int(diff_t * 0.35))) | (edge_gain >= 10) | (skin_index >= 26.0))
+                & ((~static_blemish) | (skin_index >= 14.5))
+            ).astype(np.uint8) * 255
+            raw_mask = cv2.bitwise_or(raw_mask, pink_extremity_mask)
+
+        if fault_curve_1d is not None and fault_curve_1d.size >= rw:
+            fc_col_f = np.clip(fault_curve_1d[:rw], 10.0, float(rh - 2))
+            torso_top_zone = max(10, min(rh, int(np.max(fc_col_f)) - 16))
+            rows_u = np.arange(torso_top_zone, dtype=np.float32)[:, None]
+            upper_curve_mask = rows_u <= (fc_col_f[None, :] - 16.0)
+        else:
+            fc_col_f = None
+            upper_curve_mask = None
+            torso_top_zone = max(10, fault_y_scalar - 16)
+        seed_upper = raw_mask[:torso_top_zone, :].copy()
+        if previous_bbox is not None:
+            px, py, pw, ph = previous_bbox
+            px1, px2 = max(0, int(px - 14)), min(rw, int(px + pw + 14))
+            py1, py2 = max(0, int(py - 8)), min(torso_top_zone, int(py + ph + 8))
+            if px2 > px1 and py2 > py1:
+                stat_seed = (
+                    ((diff_dark[py1:py2, px1:px2] >= low_diff_t) | (edge_gain[py1:py2, px1:px2] >= 12))
+                    & (gray_eff_smooth[py1:py2, px1:px2] <= min(225, dark_t + 6))
+                    & (~static_blemish[py1:py2, px1:px2])
+                ).astype(np.uint8) * 255
+                seed_upper[py1:py2, px1:px2] = cv2.bitwise_or(seed_upper[py1:py2, px1:px2], stat_seed)
+
+        support_upper = (
+            (gray_eff_smooth[:torso_top_zone, :] <= min(225, dark_t + 4))
+            & (
+                (
+                    ((diff_dark[:torso_top_zone, :] >= low_diff_t) | (edge_gain[:torso_top_zone, :] >= 14))
+                    & (~static_blemish[:torso_top_zone, :])
+                )
+                | (diff_dark[:torso_top_zone, :] >= blemish_diff_t)
+            )
+        ).astype(np.uint8) * 255
+        support_upper = cv2.bitwise_and(support_upper, inv_ladder_mask[:torso_top_zone, :])
+        if upper_curve_mask is not None:
+            support_upper[~upper_curve_mask] = 0
+
+        seed_upper_dilated = cv2.dilate(seed_upper, self.kernel_upper_bridge, iterations=3)
+        reconstructed_torso = cv2.bitwise_and(support_upper, seed_upper_dilated)
+        raw_mask[:torso_top_zone, :] = cv2.bitwise_or(raw_mask[:torso_top_zone, :], reconstructed_torso)
+
+        if fc_col_f is not None:
+            reach_pad = float(max(38, int(rh * 0.24)))
+            reach_col = np.minimum(float(rh), fc_col_f + reach_pad)
+            rows_all = np.arange(rh, dtype=np.float32)[:, None]
+            raw_mask[rows_all >= reach_col[None, :]] = 0
+            max_reach_y = min(rh, int(np.max(reach_col)))
+        else:
+            max_reach_y = min(rh, fault_y_scalar + max(38, int(rh * 0.24)))
+            if max_reach_y < rh:
+                raw_mask[max_reach_y:, :] = 0
+
+        spectral_rung_keep = self._compute_spectral_rung_suppression_mask(
+            crop, gray_raw_smooth, fault_y_local if fc_col_f is not None else fault_y_scalar, skin_index=skin_index
+        )
+        effective_inv_ladder = cv2.bitwise_and(inv_ladder_mask, spectral_rung_keep)
+        fg_occludes_rung = (diff_dark >= max(26, int(diff_t * 1.15))) & (gray_raw_smooth <= min(78, dark_t - 28))
+        if skin_index is not None:
+            fg_occludes_rung = fg_occludes_rung | (skin_index >= 10.5)
+        dynamic_inv_ladder = cv2.bitwise_or(effective_inv_ladder, fg_occludes_rung.astype(np.uint8) * 255)
+
+        raw_mask = cv2.bitwise_and(raw_mask, dynamic_inv_ladder)
+
+        clean_mask = cv2.morphologyEx(raw_mask, cv2.MORPH_OPEN, self.kernel_small)
+        clean_mask = cv2.morphologyEx(clean_mask, cv2.MORPH_CLOSE, self.kernel_horiz)
+        clean_mask = cv2.bitwise_and(clean_mask, dynamic_inv_ladder)
+
+        candidate_masks = []
+        if spatial_gate is not None:
+            gated_clean = cv2.bitwise_and(clean_mask, spatial_gate)
+            candidate_masks.append((gated_clean, 1.25))
+        candidate_masks.append((clean_mask, 0.0))
+
+        best_contour, selected_mask = self._select_mouse_contour(
+            candidate_masks, gray_raw_smooth, base_smooth, previous_bbox, core_bbox,
+            fault_y_local=fault_y_local
+        )
+
+        if best_contour is None:
+            ai_pose = None
+            if stream_id is not None:
+                ai_pose = self.hybrid_locator.get_latest_pose_for_bbox(
+                    0, 0, rw, rh, rw, rh, stream_id=stream_id, frame_idx=frame_idx, max_age=ai_max_age
+                )
+            else:
+                ai_pose = getattr(self.hybrid_locator._tls, "last_pose", None) or getattr(self.hybrid_locator, "last_sync_pose", None)
+                if ai_pose is not None and frame_idx is not None and ai_max_age is not None:
+                    pose_fidx = ai_pose.get("frame_idx")
+                    if pose_fidx is not None and abs(int(frame_idx) - int(pose_fidx)) > int(ai_max_age):
+                        ai_pose = None
+            if use_yolo and getattr(self.hybrid_locator, "is_rodent_pose", False) and ai_pose and "bbox" in ai_pose:
+                ai_mask = self.hybrid_locator._build_capsule_mask_from_pose(ai_pose, ai_pose["bbox"], rw, rh)
+                ai_cnts, _ = cv2.findContours(ai_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if ai_cnts:
+                    best_contour = max(ai_cnts, key=cv2.contourArea)
+                    clean_mask = cv2.bitwise_or(clean_mask, ai_mask)
+            if best_contour is None:
+                if return_skin:
+                    return False, None, None, skin_index
+                return False, None, None
+
+        attachment_source = cv2.bitwise_and(clean_mask, spatial_gate) if spatial_gate is not None else clean_mask
+        contours, _ = cv2.findContours(
+            attachment_source, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        final_mouse_mask = np.zeros_like(clean_mask)
+        x_c, y_c, w_c, h_c = cv2.boundingRect(best_contour)
+        cv2.drawContours(final_mouse_mask, [best_contour], -1, 255, -1)
+
+        col_heights = np.sum(final_mouse_mask[:max(12, fault_y_scalar - 6), x_c:x_c + w_c] > 0, axis=0)
+        thick_cols = np.where(col_heights >= max(6, int(h_c * 0.25)))[0]
+        if len(thick_cols) >= 10:
+            torso_x1 = x_c + int(thick_cols[0])
+            torso_x2 = x_c + int(thick_cols[-1]) + 1
+        else:
+            torso_x1, torso_x2 = x_c, x_c + w_c
+        torso_w = max(16, torso_x2 - torso_x1)
+
+        min_x, min_y = x_c, y_c
+        max_x, max_y = x_c + w_c, y_c + h_c
+
+        for c in contours:
+            if cv2.boundingRect(c) != (x_c, y_c, w_c, h_c):
+                c_area = cv2.contourArea(c)
+                if 6 <= c_area < 2200:
+                    cx, cy, cw, ch = cv2.boundingRect(c)
+                    center_x = cx + cw / 2.0
+                    body_x_min = torso_x1 - max(6, int(torso_w * 0.05))
+                    body_x_max = torso_x2 + max(8, int(torso_w * 0.08))
+                    if fault_curve_1d is not None and fault_curve_1d.size >= rw:
+                        local_fault_c = int(round(float(np.median(fault_curve_1d[max(0, cx):min(rw, cx + cw)]))))
+                    else:
+                        local_fault_c = fault_y_scalar
+                    max_paw_y = min(max_reach_y, max(y_c + h_c + 34, local_fault_c + int(rh * 0.26)))
+
+                    if (
+                        (cy + ch) <= torso_top_zone
+                        and cy >= y_c
+                        and ch <= max(28, int(h_c * 0.45))
+                        and (abs(cx + cw - min_x) <= 28 or abs(cx - max_x) <= 28)
+                    ):
+                        cv2.drawContours(final_mouse_mask, [c], -1, 255, -1)
+                        min_x, min_y = min(min_x, cx), min(min_y, cy)
+                        max_x, max_y = max(max_x, cx + cw), max(max_y, cy + ch)
+                        continue
+
+                    has_pink_paw = False
+                    if skin_index is not None:
+                        sub_skin = skin_index[cy:cy + ch, cx:cx + cw]
+                        if sub_skin.size > 0 and float(np.percentile(sub_skin, 85)) >= 9.0:
+                            has_pink_paw = True
+                    if c_area < 10 and not has_pink_paw:
+                        continue
+                    if cw > ch * (2.2 if has_pink_paw else 1.9) or ch < (3 if has_pink_paw else 4):
+                        continue
+                    if body_x_min <= center_x <= body_x_max and y_c <= cy <= max_paw_y:
+                        cv2.drawContours(final_mouse_mask, [c], -1, 255, -1)
+                        # Bridge narrow vertical rung gaps (<= 14 px) between the torso above and a paw below a rung
+                        bx0 = max(0, cx)
+                        bx1 = min(rw, cx + cw)
+                        if bx1 > bx0 and cy > y_c:
+                            torso_slice = final_mouse_mask[:cy, bx0:bx1]
+                            ty_s, _ = np.where(torso_slice > 0)
+                            if len(ty_s) > 0:
+                                torso_bottom_y = int(np.max(ty_s))
+                                gap_h = cy - torso_bottom_y
+                                if 1 <= gap_h <= 14:
+                                    bridge_x0 = max(bx0, int(round(center_x)) - max(1, cw // 3))
+                                    bridge_x1 = min(bx1, int(round(center_x)) + max(2, cw // 3 + 1))
+                                    final_mouse_mask[torso_bottom_y:cy + 1, bridge_x0:bridge_x1] = 255
+                        min_x = min(min_x, cx)
+                        min_y = min(min_y, cy)
+                        max_x = max(max_x, cx + cw)
+                        max_y = max(max_y, cy + ch)
+
+        upper_cut = max(10, fault_y_scalar - 16)
+        final_mouse_mask[:upper_cut, :] = cv2.morphologyEx(
+            final_mouse_mask[:upper_cut, :], cv2.MORPH_CLOSE, self.kernel_upper_bridge
+        )
+        # Fill internal hollow cavities inside the upper torso silhouette (e.g. from specular fur highlights)
+        upper_cnts, _ = cv2.findContours(
+            final_mouse_mask[:upper_cut, :], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        for u_c in upper_cnts:
+            if cv2.contourArea(u_c) >= 180:
+                cv2.drawContours(final_mouse_mask[:upper_cut, :], [u_c], -1, 255, -1)
+        final_mouse_mask[:upper_cut, :] = cv2.bitwise_and(
+            final_mouse_mask[:upper_cut, :], dynamic_inv_ladder[:upper_cut, :]
+        )
+        final_mouse_mask[upper_cut:, :] = cv2.bitwise_and(
+            final_mouse_mask[upper_cut:, :], dynamic_inv_ladder[upper_cut:, :]
+        )
+
+        ys, xs = np.where(final_mouse_mask > 0)
+        if len(xs) == 0:
+            if return_skin:
+                return False, None, None, skin_index
+            return False, None, None
+        min_x, max_x = int(np.min(xs)), int(np.max(xs))
+        min_y, max_y = int(np.min(ys)), int(np.max(ys))
+
+        merged_bbox = (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+        if return_skin:
+            return True, final_mouse_mask, merged_bbox, skin_index
+        return True, final_mouse_mask, merged_bbox
+
+    def _quick_check_start_gate(self, crop, base_gray, inv_ladder_mask, x1_loc, x2_loc, dark_t, diff_t):
+        sub_crop = crop[:, x1_loc:x2_loc]
+        sub_base = base_gray[:, x1_loc:x2_loc]
+        sub_inv_lad = inv_ladder_mask[:, x1_loc:x2_loc]
+
+        gray = cv2.cvtColor(sub_crop, cv2.COLOR_BGR2GRAY) if sub_crop.ndim == 3 else sub_crop
+        illum_shift = ParallelYoloOpenCVEngine._estimate_illumination_shift(gray, sub_base)
+        if abs(illum_shift) >= 1:
+            sub_base_adj = np.clip(sub_base.astype(np.int16) + illum_shift, 0, 255).astype(np.uint8)
+        else:
+            sub_base_adj = sub_base
+        diff = cv2.subtract(sub_base_adj, gray)
+        _, diff_mask = cv2.threshold(diff, max(10, int(diff_t * 0.68)), 255, cv2.THRESH_BINARY)
+        _, dark_mask = cv2.threshold(gray, min(220, dark_t + 12), 255, cv2.THRESH_BINARY_INV)
+        diff_mask = cv2.bitwise_and(diff_mask, dark_mask)
+        diff_mask = cv2.bitwise_and(diff_mask, sub_inv_lad)
+        return cv2.countNonZero(diff_mask) > 850
+
+
+    def _extract_rodent_anatomy(
+        self, mouse_mask, fault_curve, bbox, previous_bbox=None, move_dir=1.0, crop=None,
+        skin_map=None, stream_id=None, frame_idx=None, ai_max_age=None
+    ):
+        mh, mw = mouse_mask.shape[:2]
+        if bbox is None:
+            ys, xs = np.where(mouse_mask > 0)
+            if len(xs) == 0:
+                return None
+            bx, by = int(np.min(xs)), int(np.min(ys))
+            bw, bh = int(np.max(xs) - bx + 1), int(np.max(ys) - by + 1)
+        else:
+            bx, by, bw, bh = bbox
+
+        torso_limit = max(12, min(mh, int(np.min(fault_curve)) - 2))
+        bx_end = min(mw, bx + bw)
+        upper_mask = mouse_mask[:torso_limit, bx:bx_end].copy()
+        if upper_mask.size == 0:
+            return None
+
+        if bx <= 3 and upper_mask.shape[1] > 24:
+            for c_i in range(min(12, upper_mask.shape[1])):
+                ys_c = np.where(upper_mask[:, c_i] > 0)[0]
+                if len(ys_c) > 0 and int(np.min(ys_c)) <= 12:
+                    upper_mask[:, c_i] = 0
+                else:
+                    break
+
+        torso_open = cv2.morphologyEx(upper_mask, cv2.MORPH_OPEN, self.kernel_torso_open)
+        col_thickness = np.sum(torso_open > 0, axis=0).astype(np.float32)
+        if col_thickness.size == 0 or np.max(col_thickness) < 6:
+            col_thickness = np.sum(upper_mask > 0, axis=0).astype(np.float32)
+
+        if col_thickness.size >= 5:
+            col_smooth = np.convolve(np.pad(col_thickness, (2, 2), mode="edge"), np.ones(5) / 5.0, mode="valid")
+        else:
+            col_smooth = col_thickness
+
+        max_thick = float(np.max(col_smooth)) if col_smooth.size > 0 else 0.0
+        min_torso_thick = max(8.0, max_thick * 0.32)
+        peak_col = int(np.argmax(col_smooth)) if col_smooth.size > 0 else 0
+
+        l_idx = peak_col
+        gap_cnt = 0
+        while l_idx > 0:
+            if col_smooth[l_idx - 1] >= min_torso_thick:
+                l_idx -= 1
+                gap_cnt = 0
+            elif gap_cnt < 5 and l_idx - 2 >= 0 and col_smooth[l_idx - 2] >= min_torso_thick:
+                l_idx -= 1
+                gap_cnt += 1
+            else:
+                break
+
+        r_idx = peak_col
+        gap_cnt = 0
+        n_cols = len(col_smooth)
+        while r_idx < n_cols - 1:
+            if col_smooth[r_idx + 1] >= min_torso_thick:
+                r_idx += 1
+                gap_cnt = 0
+            elif gap_cnt < 5 and r_idx + 2 < n_cols and col_smooth[r_idx + 2] >= min_torso_thick:
+                r_idx += 1
+                gap_cnt += 1
+            else:
+                break
+
+        if (r_idx - l_idx + 1) >= 14:
+            torso_left_x = bx + int(l_idx)
+            torso_right_x = bx + int(r_idx) + 1
+        else:
+            thick_cols = np.where(col_smooth >= max(6.0, max_thick * 0.25))[0]
+            if len(thick_cols) >= 10:
+                torso_left_x = bx + int(thick_cols[0])
+                torso_right_x = bx + int(thick_cols[-1]) + 1
+            else:
+                torso_left_x, torso_right_x = bx, bx_end
+        torso_width = max(20, torso_right_x - torso_left_x)
+
+        t_x0 = max(0, torso_left_x - bx)
+        t_x1 = min(upper_mask.shape[1], torso_right_x - bx)
+        left_tail_ext = int(t_x0)
+        right_tail_ext = int(upper_mask.shape[1] - t_x1)
+
+        # --- VALÓDI IRÁNYZÁR (chk_lock_lr) ÉS KÉTIRÁNYÚ ORIENTÁCIÓ ---
+        try:
+            if threading.current_thread() is threading.main_thread():
+                lock_lr_active = bool(self.var_lock_lr_direction.get()) and not bool(self.var_bidirectional.get())
+            else:
+                lock_lr_active = bool((getattr(self, "_run_flags", {}) or {}).get("lock_lr_active", False))
+        except (AttributeError, KeyError, tk.TclError, RuntimeError):
+            lock_lr_active = False
+
+        if lock_lr_active:
+            move_dir = 1.0
+        else:
+            # Ha nincs rögzítve a Bal->Jobb tengely, és a faroknyúlvány egyértelműen a jobb oldalon van:
+            if move_dir == 0.0:
+                move_dir = -1.0 if (right_tail_ext > left_tail_ext + 14) else 1.0
+            else:
+                move_dir = 1.0 if float(move_dir) >= 0.0 else -1.0
+
+        # Ha Bal -> Jobb (+1.0): Faroktő (rump) balra, Orr (snout) jobbra
+        # Ha Jobb -> Bal (-1.0): Faroktő (rump) jobbra, Orr (snout) balra
+        if move_dir >= 0.0:
+            rump_x = float(torso_left_x)
+            snout_x = float(torso_right_x - 1)
+        else:
+            rump_x = float(torso_right_x - 1)
+            snout_x = float(torso_left_x)
+
+        span_vector = snout_x - rump_x  # Előjeles vektor a faroktőtől az orrig!
+        if abs(span_vector) < 18.0:
+            span_vector = 18.0 if move_dir >= 0.0 else -18.0
+
+        torso_crop = upper_mask[:, t_x0:t_x1]
+        dist_crop = cv2.distanceTransform((torso_crop > 0).astype(np.uint8), cv2.DIST_L2, 3)
+
+        ty, tx = np.where(torso_crop > 0)
+        if len(ty) > 0:
+            w_mass = dist_crop[ty, tx] + 0.5
+            torso_cx = float(torso_left_x) + float(np.sum(tx * w_mass) / np.sum(w_mass))
+            torso_cy = float(np.sum(ty * w_mass) / np.sum(w_mass))
+            fallback_y = torso_cy
+        else:
+            torso_cx = float(torso_left_x + torso_width * 0.5)
+            torso_cy = float(by + bh * 0.45)
+            fallback_y = torso_cy
+
+        def sample_anatomical_joint(rel_norm, dorsal_bias=0.0, window_frac=0.06):
+            # rel_norm = 0.0 (Faroktő) ---> rel_norm = 1.0 (Orrhegy), mindkét irányban helyes!
+            gx = int(round(rump_x + rel_norm * span_vector))
+            lx = int(np.clip(gx - torso_left_x, 0, max(0, torso_crop.shape[1] - 1)))
+            half_w = max(2, int(round(torso_width * window_frac)))
+            c0 = max(0, lx - half_w)
+            c1 = min(torso_crop.shape[1], lx + half_w + 1)
+            sub_m = torso_crop[:, c0:c1]
+            sub_d = dist_crop[:, c0:c1]
+            ys_s, xs_s = np.where(sub_m > 0)
+            if len(ys_s) == 0:
+                return (int(np.clip(gx, 0, mw - 1)), int(np.clip(round(fallback_y), 0, mh - 1)))
+            weights = sub_d[ys_s, xs_s] + 0.5
+            medial_y = float(np.sum(ys_s * weights) / np.sum(weights))
+            if dorsal_bias > 0.0:
+                dorsal_y = float(np.percentile(ys_s, 18))
+                medial_y = (1.0 - dorsal_bias) * medial_y + dorsal_bias * dorsal_y
+            elif dorsal_bias < 0.0:
+                ventral_y = float(np.percentile(ys_s, 82))
+                medial_y = (1.0 + dorsal_bias) * medial_y - dorsal_bias * ventral_y
+            return (int(np.clip(gx, 0, mw - 1)), int(np.clip(round(medial_y), 0, mh - 1)))
+
+        tail_base = sample_anatomical_joint(0.03, dorsal_bias=0.0)
+        hip_pt = sample_anatomical_joint(0.24, dorsal_bias=0.12)
+        spine_mid = sample_anatomical_joint(0.47, dorsal_bias=0.30)
+        shoulder_pt = sample_anatomical_joint(0.67, dorsal_bias=0.14)
+        head_pt = sample_anatomical_joint(0.85, dorsal_bias=0.16)
+        nose_pt = sample_anatomical_joint(0.98, dorsal_bias=-0.22, window_frac=0.035)
+
+        ant_x_a = int(round(rump_x + 0.78 * span_vector))
+        ant_x_b = int(round(rump_x + 1.00 * span_vector))
+        ax1, ax2 = max(0, min(ant_x_a, ant_x_b)), min(mw, max(ant_x_a, ant_x_b) + 1)
+        snout_pitched_down = False
+        if ax2 > ax1 and head_pt[1] < mh:
+            ant_full = mouse_mask[max(0, head_pt[1]):, ax1:ax2]
+            ay_s, ax_s = np.where(ant_full > 0)
+            if len(ay_s) >= 8:
+                max_ant_y = int(head_pt[1] + np.max(ay_s))
+                if max_ant_y >= torso_limit + 4:
+                    tip_band = ay_s >= max(0, int(np.percentile(ay_s, 90)) - 2)
+                    nose_pt = (
+                        int(np.clip(ax1 + round(np.mean(ax_s[tip_band])), 0, mw - 1)),
+                        int(np.clip(head_pt[1] + round(np.max(ay_s[tip_band])), 0, mh - 1)),
+                    )
+                    snout_pitched_down = True
+                    crown_pt = sample_anatomical_joint(0.88, dorsal_bias=0.32, window_frac=0.05)
+                    if move_dir >= 0:
+                        head_pt = (max(crown_pt[0], min(int(snout_x) - 6, nose_pt[0])), crown_pt[1])
+                    else:
+                        head_pt = (min(crown_pt[0], max(int(snout_x) + 6, nose_pt[0])), crown_pt[1])
+
+        tail_tip = tail_base
+        tail_chain = [tail_base]
+        if move_dir >= 0 and t_x0 > 8:
+            tail_strip = upper_mask[:, :t_x0]
+            col_h_tail = np.sum(tail_strip > 0, axis=0)
+            t_ys, t_xs = np.where(tail_strip > 0)
+            valid_t = (
+                (np.abs(t_ys - tail_base[1]) <= 34)
+                & (col_h_tail[t_xs] <= max(18, int(max_thick * 0.42)))
+                & ((bx + t_xs) >= 4)
+            )
+            t_ys, t_xs = t_ys[valid_t], t_xs[valid_t]
+            if len(t_xs) >= 6:
+                min_tx = int(np.min(t_xs))
+                if (t_x0 - min_tx) >= 8:
+                    pts_t = []
+                    for frac in (0.0, 0.35, 0.70):
+                        target_x = int(round(min_tx + frac * (t_x0 - min_tx)))
+                        band = np.abs(t_xs - target_x) <= 4
+                        if np.any(band):
+                            pts_t.append((int(bx + target_x), int(round(np.median(t_ys[band])))))
+                    if pts_t:
+                        tail_tip = pts_t[0]
+                        tail_chain = pts_t + [tail_base]
+        elif move_dir < 0 and t_x1 < upper_mask.shape[1] - 8:
+            tail_strip = upper_mask[:, t_x1:]
+            col_h_tail = np.sum(tail_strip > 0, axis=0)
+            t_ys, t_xs = np.where(tail_strip > 0)
+            valid_t = (
+                (np.abs(t_ys - tail_base[1]) <= 34)
+                & (col_h_tail[t_xs] <= max(18, int(max_thick * 0.42)))
+                & ((bx + t_x1 + t_xs) < mw - 4)
+            )
+            t_ys, t_xs = t_ys[valid_t], t_xs[valid_t]
+            if len(t_xs) >= 6:
+                max_tx = int(np.max(t_xs))
+                if max_tx >= 8:
+                    pts_t = []
+                    for frac in (1.0, 0.65, 0.30):
+                        target_x = int(round(frac * max_tx))
+                        band = np.abs(t_xs - target_x) <= 4
+                        if np.any(band):
+                            pts_t.append((int(bx + t_x1 + target_x), int(round(np.median(t_ys[band])))))
+                    if pts_t:
+                        tail_tip = pts_t[0]
+                        tail_chain = pts_t + [tail_base]
+
+        def sample_ventral_paw(rel_start, rel_end, parent_joint):
+            x_a = int(round(rump_x + rel_start * span_vector))
+            x_b = int(round(rump_x + rel_end * span_vector))
+            px1 = max(0, min(x_a, x_b))
+            px2 = min(mw, max(x_a, x_b) + 1)
+            py1 = max(0, parent_joint[1])
+            if px2 <= px1 or py1 >= mh:
+                return (parent_joint[0], min(mh - 1, parent_joint[1] + 8))
+            sub_limb = mouse_mask[py1:, px1:px2]
+            ly, lx = np.where(sub_limb > 0)
+            if len(ly) < 3:
+                return (parent_joint[0], min(mh - 1, parent_joint[1] + 8))
+            p92_y = float(np.percentile(ly, 92))
+            bottom_band = ly >= max(0, int(p92_y) - 2)
+            bx_band = lx[bottom_band]
+            by_band = ly[bottom_band]
+            if skin_map is not None and skin_map.shape[:2] == (mh, mw):
+                skin_weights = np.maximum(0.5, skin_map[py1 + by_band, px1 + bx_band].astype(np.float32))
+                paw_x = px1 + int(round(float(np.sum(bx_band * skin_weights) / np.sum(skin_weights))))
+            else:
+                paw_x = px1 + int(round(np.mean(bx_band)))
+            paw_y = py1 + int(round(np.max(by_band)))
+            return (int(np.clip(paw_x, 0, mw - 1)), int(np.clip(paw_y, 0, mh - 1)))
+
+        hind_paw_pt = sample_ventral_paw(0.08, 0.44, hip_pt)
+        fore_paw_pt = sample_ventral_paw(0.46, 0.74, shoulder_pt)
+
+        if hasattr(self, "hybrid_locator") and getattr(self.hybrid_locator, "is_rodent_pose", False):
+            ai_pose = self.hybrid_locator.get_latest_pose_for_bbox(
+                bx, by, bw, bh, mw, mh, stream_id=stream_id, frame_idx=frame_idx, max_age=ai_max_age
+            )
+            if ai_pose is not None:
+                ai_nose = ai_pose.get("nose_pt")
+                ai_tbase = ai_pose.get("tail_base")
+                ai_dir_ok = True
+                if ai_nose is not None and ai_tbase is not None:
+                    ai_dir = 1.0 if (ai_nose[0] - ai_tbase[0]) >= 0 else -1.0
+                    if ai_dir != move_dir:
+                        ai_dir_ok = False
+
+                if ai_dir_ok:
+                    def _blend_pt(geo_pt, key_name, ai_w=0.35):
+                        ap = ai_pose.get(key_name)
+                        if ap is None:
+                            return geo_pt
+                        if abs(ap[0] - geo_pt[0]) > max(35, torso_width * 0.35) or abs(ap[1] - geo_pt[1]) > 32:
+                            return geo_pt
+                        return (
+                            int(np.clip(round((1.0 - ai_w) * geo_pt[0] + ai_w * ap[0]), 0, mw - 1)),
+                            int(np.clip(round((1.0 - ai_w) * geo_pt[1] + ai_w * ap[1]), 0, mh - 1)),
+                        )
+
+                    tail_base = _blend_pt(tail_base, "tail_base", 0.30)
+                    hip_pt = _blend_pt(hip_pt, "hip_pt", 0.35)
+                    spine_mid = _blend_pt(spine_mid, "spine_mid", 0.35)
+                    shoulder_pt = _blend_pt(shoulder_pt, "shoulder_pt", 0.35)
+                    if not snout_pitched_down:
+                        head_pt = _blend_pt(head_pt, "head_pt", 0.35)
+                        nose_pt = _blend_pt(nose_pt, "nose_pt", 0.35)
+
+                    # Paw-Specialized AI Locking (Forepaw & Hindpaw):
+                    # Prioritize deep neural network detections for paws even when dipping below ladder rungs.
+                    def _blend_paw(geo_pt, key_name, parent_joint):
+                        ap = ai_pose.get(key_name)
+                        if ap is None:
+                            return geo_pt
+                        conf = float(ai_pose.get(key_name + "_conf", 0.5))
+                        dx = abs(ap[0] - parent_joint[0])
+                        dy = ap[1] - parent_joint[1]
+                        # Verify anatomically viable limb reach from parent joint
+                        if dx > max(48, torso_width * 0.48) or dy < -10 or dy > 95:
+                            return geo_pt
+                        # When the trained AI detects a paw slip below the fault line that OpenCV missed,
+                        # or when AI confidence is high, trust the trained AI keypoint directly.
+                        f_y_at_ap = int(fault_curve[int(np.clip(ap[0], 0, len(fault_curve) - 1))])
+                        if ap[1] >= f_y_at_ap + 4 and geo_pt[1] < f_y_at_ap and conf >= 0.35:
+                            ai_w = 0.92
+                        elif conf >= 0.50:
+                            ai_w = 0.85
+                        elif conf >= 0.30:
+                            ai_w = 0.70
+                        else:
+                            ai_w = 0.45
+                        return (
+                            int(np.clip(round((1.0 - ai_w) * geo_pt[0] + ai_w * ap[0]), 0, mw - 1)),
+                            int(np.clip(round((1.0 - ai_w) * geo_pt[1] + ai_w * ap[1]), 0, mh - 1)),
+                        )
+
+                    hind_paw_pt = _blend_paw(hind_paw_pt, "hind_paw_pt", hip_pt)
+                    fore_paw_pt = _blend_paw(fore_paw_pt, "fore_paw_pt", shoulder_pt)
+                    if tail_chain:
+                        tail_chain[-1] = tail_base
+
+        knee_offset = int(-6 * move_dir)
+        elbow_offset = int(-4 * move_dir)
+        hind_knee_pt = (
+            int(np.clip(round(0.52 * hip_pt[0] + 0.48 * hind_paw_pt[0] + knee_offset), 0, mw - 1)),
+            int(np.clip(round(0.45 * hip_pt[1] + 0.55 * hind_paw_pt[1]), 0, mh - 1)),
+        )
+        fore_elbow_pt = (
+            int(np.clip(round(0.52 * shoulder_pt[0] + 0.48 * fore_paw_pt[0] + elbow_offset), 0, mw - 1)),
+            int(np.clip(round(0.45 * shoulder_pt[1] + 0.55 * fore_paw_pt[1]), 0, mh - 1)),
+        )
+
+        spine_chain = [tail_base, hip_pt, spine_mid, shoulder_pt, head_pt, nose_pt]
+
+        head_pitch_down = bool(snout_pitched_down)
+        if nose_pt[1] - shoulder_pt[1] >= 8 and head_pt[1] - spine_mid[1] >= 6:
+            head_pitch_down = True
+
+        return {
+            "torso_left_x": int(torso_left_x),
+            "torso_right_x": int(torso_right_x),
+            "torso_width": int(torso_width),
+            "torso_cx": float(torso_cx),
+            "torso_cy": float(torso_cy),
+            "move_dir": float(move_dir),
+            "tail_tip": tail_tip,
+            "tail_base": tail_base,
+            "tail_chain": tail_chain,
+            "hip_pt": hip_pt,
+            "spine_mid": spine_mid,
+            "shoulder_pt": shoulder_pt,
+            "head_pt": head_pt,
+            "nose_pt": nose_pt,
+            "hind_knee_pt": hind_knee_pt,
+            "hind_paw_pt": hind_paw_pt,
+            "fore_elbow_pt": fore_elbow_pt,
+            "estimated_joints": ("hind_knee_pt", "fore_elbow_pt"),  # interpolated between hip/shoulder and paw, not detected
+            "fore_paw_pt": fore_paw_pt,
+            "spine_chain": spine_chain,
+            "head_pitch_down": bool(head_pitch_down),
+        }
+
+    @staticmethod
+    def _draw_rodent_skeleton(disp, anat, offset_x=0, offset_y=0):
+        if anat is None:
+            return
+        ox, oy = int(offset_x), int(offset_y)
+
+        def sh(pt):
+            return (int(pt[0]) + ox, int(pt[1]) + oy)
+
+        t_chain = anat.get("tail_chain")
+        if t_chain and len(t_chain) >= 2:
+            t_pts = [sh(pt) for pt in t_chain]
+            for i_t in range(len(t_pts) - 1):
+                if t_pts[i_t] != t_pts[i_t + 1]:
+                    cv2.line(disp, t_pts[i_t], t_pts[i_t + 1], (175, 180, 190), 2, cv2.LINE_AA)
+            for pt_t in t_pts[:-1]:
+                cv2.circle(disp, pt_t, 3, (165, 170, 180), -1, cv2.LINE_AA)
+
+        if "hip_pt" in anat and "hind_paw_pt" in anat:
+            p_hip, p_hpaw = sh(anat["hip_pt"]), sh(anat["hind_paw_pt"])
+            if "hind_knee_pt" in anat:
+                p_hknee = sh(anat["hind_knee_pt"])
+                cv2.line(disp, p_hip, p_hknee, (0, 140, 255), 1, cv2.LINE_AA)
+                cv2.line(disp, p_hknee, p_hpaw, (0, 140, 255), 1, cv2.LINE_AA)
+                cv2.circle(disp, p_hknee, 3, (0, 165, 255), 1, cv2.LINE_AA)  # hollow: estimated, not detected
+            else:
+                cv2.line(disp, p_hip, p_hpaw, (0, 140, 255), 2, cv2.LINE_AA)
+            cv2.circle(disp, p_hpaw, 4, (0, 100, 255), -1, cv2.LINE_AA)
+            cv2.circle(disp, p_hpaw, 4, (20, 20, 20), 1, cv2.LINE_AA)
+
+        if "shoulder_pt" in anat and "fore_paw_pt" in anat:
+            p_sh, p_fpaw = sh(anat["shoulder_pt"]), sh(anat["fore_paw_pt"])
+            if "fore_elbow_pt" in anat:
+                p_felb = sh(anat["fore_elbow_pt"])
+                cv2.line(disp, p_sh, p_felb, (80, 255, 160), 1, cv2.LINE_AA)
+                cv2.line(disp, p_felb, p_fpaw, (80, 255, 160), 1, cv2.LINE_AA)
+                cv2.circle(disp, p_felb, 3, (80, 255, 160), 1, cv2.LINE_AA)  # hollow: estimated, not detected
+            else:
+                cv2.line(disp, p_sh, p_fpaw, (80, 255, 160), 2, cv2.LINE_AA)
+            cv2.circle(disp, p_fpaw, 4, (0, 230, 140), -1, cv2.LINE_AA)
+            cv2.circle(disp, p_fpaw, 4, (20, 20, 20), 1, cv2.LINE_AA)
+
+        chain = anat.get("spine_chain")
+        if not chain:
+            chain = [
+                anat.get("tail_base", (0, 0)),
+                anat.get("hip_pt", (0, 0)),
+                anat.get("shoulder_pt", (0, 0)),
+                anat.get("nose_pt", (0, 0)),
+            ]
+        pts_global = [sh(pt) for pt in chain]
+        for i_p in range(len(pts_global) - 1):
+            if pts_global[i_p] == pts_global[i_p + 1]:
+                continue
+            cv2.line(disp, pts_global[i_p], pts_global[i_p + 1], (255, 225, 0), 2, cv2.LINE_AA)
+
+        joint_styles = [
+            ("tail_base", (200, 200, 200), 4),
+            ("hip_pt", (0, 165, 255), 5),
+            ("spine_mid", (255, 200, 0), 4),
+            ("shoulder_pt", (0, 255, 255), 5),
+            ("head_pt", (255, 120, 255), 4),
+            ("nose_pt", (255, 0, 255), 5),
+        ]
+        for j_key, j_col, j_rad in joint_styles:
+            if j_key in anat:
+                pt_g = sh(anat[j_key])
+                cv2.circle(disp, pt_g, j_rad, j_col, -1, cv2.LINE_AA)
+                cv2.circle(disp, pt_g, j_rad, (20, 20, 20), 1, cv2.LINE_AA)
+
+    def _anatomical_dip_mask(
+        self, mouse_mask, fault_y_or_curve, bbox, previous_bbox, inv_ladder_mask, anatomy=None, below_fault=None
+    ):
+        mh, mw = mouse_mask.shape[:2]
+        if isinstance(fault_y_or_curve, np.ndarray) and fault_y_or_curve.ndim == 1:
+            fault_curve = np.clip(fault_y_or_curve[:mw], 0, mh - 1).astype(np.int32)
+        else:
+            fault_curve = np.full(mw, int(fault_y_or_curve), dtype=np.int32)
+
+        if anatomy is None:
+            anatomy = self._extract_rodent_anatomy(mouse_mask, fault_curve, bbox, previous_bbox)
+        if anatomy is None:
+            return mouse_mask
+
+        t_left = anatomy["torso_left_x"]
+        t_right = anatomy["torso_right_x"]
+        move_dir = anatomy["move_dir"]
+
+        if move_dir >= 0:
+            active_x1 = max(0, t_left - 4)
+            active_x2 = min(mw, t_right + 12)
+        else:
+            active_x1 = max(0, t_left - 12)
+            active_x2 = min(mw, t_right + 4)
+
+        spotlight = np.zeros_like(mouse_mask)
+        if active_x2 > active_x1:
+            spotlight[:, active_x1:active_x2] = 255
+
+        if below_fault is None:
+            rows = np.arange(mh, dtype=np.int32)[:, None]
+            below_fault = (rows >= fault_curve[None, :]).astype(np.uint8) * 255
+        paw_zone = cv2.bitwise_and(mouse_mask, cv2.bitwise_and(spotlight, below_fault))
+
+        # Reinforce paw_zone with trained AI pose keypoints when a paw dips below the fault curve
+        if getattr(self, "hybrid_locator", None) is not None and getattr(self.hybrid_locator, "is_rodent_pose", False):
+            for p_parent, p_paw in (("shoulder_pt", "fore_paw_pt"), ("hip_pt", "hind_paw_pt")):
+                pt_paw = anatomy.get(p_paw)
+                pt_par = anatomy.get(p_parent)
+                if pt_paw is not None and pt_par is not None:
+                    px_k, py_k = int(np.clip(pt_paw[0], 0, mw - 1)), int(np.clip(pt_paw[1], 0, mh - 1))
+                    f_y_k = int(fault_curve[px_k])
+                    if py_k >= f_y_k + 6 and active_x1 <= px_k <= active_x2:
+                        ai_limb = np.zeros_like(mouse_mask)
+                        cv2.line(ai_limb, (int(pt_par[0]), int(pt_par[1])), (px_k, py_k), 255, 6, cv2.LINE_AA)
+                        cv2.circle(ai_limb, (px_k, py_k), 4, 255, -1)
+                        paw_zone = cv2.bitwise_or(paw_zone, cv2.bitwise_and(ai_limb, below_fault))
+
+        gated_mask = cv2.bitwise_and(
+            mouse_mask, cv2.bitwise_or(cv2.bitwise_not(below_fault), paw_zone)
+        )
+        if np.any(paw_zone):
+            gated_mask = cv2.bitwise_or(gated_mask, paw_zone)
+        return gated_mask
+
+    def _check_real_dip_below_line(
+        self, final_mouse_mask, fault_y_or_curve, crop=None, bbox=None,
+        previous_bbox=None, inv_ladder_mask=None, move_dir=1.0, return_meta=False,
+        skin_map=None, valid_x_bounds=None, base_gray=None,
+        gray=None, gray_eff=None, stream_id=None, frame_idx=None, ai_max_age=None
+    ):
+        mh, mw = final_mouse_mask.shape[:2]
+        if isinstance(fault_y_or_curve, np.ndarray) and fault_y_or_curve.ndim == 1:
+            fault_curve = np.clip(fault_y_or_curve[:mw], 0, mh - 1).astype(np.int32)
+        else:
+            fault_curve = np.full(mw, int(fault_y_or_curve), dtype=np.int32)
+
+        if skin_map is None and crop is not None:
+            skin_map = self._compute_skin_chromaticity(crop)
+
+        anatomy = self._extract_rodent_anatomy(
+            final_mouse_mask, fault_curve, bbox, previous_bbox=previous_bbox,
+            move_dir=move_dir, crop=crop, skin_map=skin_map, stream_id=stream_id,
+            frame_idx=frame_idx, ai_max_age=ai_max_age
+        )
+        row_grid = np.arange(mh, dtype=np.int32)[:, None]
+        below_fault = (row_grid >= fault_curve[None, :mw]).astype(np.uint8) * 255
+
+        if crop is not None and bbox is not None:
+            gated_mouse_mask = self._anatomical_dip_mask(
+                final_mouse_mask, fault_curve, bbox, previous_bbox, inv_ladder_mask,
+                anatomy=anatomy, below_fault=below_fault
+            )
+        else:
+            gated_mouse_mask = final_mouse_mask
+
+        below_mask = below_fault.copy() if valid_x_bounds is not None else below_fault
+        if valid_x_bounds is not None:
+            vx1, vx2 = max(0, int(valid_x_bounds[0])), min(mw, int(valid_x_bounds[1]))
+            if vx1 > 0:
+                below_mask[:, :vx1] = 0
+            if vx2 < mw:
+                below_mask[:, vx2:] = 0
+        below_zone = cv2.bitwise_and(gated_mouse_mask, below_mask)
+
+        empty_meta = {
+            "dlc_part": "MELLSŐ LÁB (Lábhiba)",
+            "dlc_code": "PAW",
+            "dlc_subcode": "FOREPAW",
+            "rel_pos_norm": 0.5,
+            "paw_skin_score": 0.0,
+            "head_pitch_down": False,
+            "anatomy": anatomy,
+        }
+        if cv2.countNonZero(below_zone) < 12:
+            if return_meta:
+                return False, 0, 0, 1.0, 0.0, empty_meta
+            return False, 0, 0, 1.0, 0.0
+
+        crop_g = gray
+        if crop_g is None and crop is not None:
+            crop_g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+
+        if gray_eff is None and crop_g is not None:
+            if skin_map is not None:
+                gray_eff = np.clip(crop_g.astype(np.float32) - 1.8 * skin_map, 0, 255).astype(np.uint8)
+            else:
+                gray_eff = crop_g
+
+        sub_contours, _ = cv2.findContours(below_zone, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        best_candidate = None
+        best_priority_score = float("-inf")
+
+        t_left = anatomy["torso_left_x"] if anatomy else (bbox[0] if bbox else 0)
+        t_width = max(22.0, float(anatomy["torso_width"] if anatomy else (bbox[2] if bbox else 60)))
+        eff_dir = anatomy["move_dir"] if anatomy else move_dir
+        head_pitch = anatomy["head_pitch_down"] if anatomy else False
+
+        for sc in sub_contours:
+            c_area = cv2.contourArea(sc)
+            if c_area < 14:
+                continue
+            sx, sy, sw, sh = cv2.boundingRect(sc)
+            if sw > sh * 2.2:
+                continue
+
+            pts = sc.reshape(-1, 2)
+            xs = np.clip(pts[:, 0], 0, mw - 1)
+            ys = pts[:, 1]
+            depths = ys - fault_curve[xs]
+            max_idx = int(np.argmax(depths))
+            depth_val = int(depths[max_idx])
+            if depth_val < 7:
+                continue
+
+            dip_x_local = int(xs[max_idx])
+            dip_y_local = int(ys[max_idx])
+
+            skin_score = 0.0
+            tip_skin_score = 0.0
+            ty1_tip = max(sy, dip_y_local - 5)
+            ty2_tip = min(mh, dip_y_local + 3)
+            tx1_tip = max(0, dip_x_local - 4)
+            tx2_tip = min(mw, dip_x_local + 5)
+            if skin_map is not None:
+                patch_skin = skin_map[sy:min(mh, sy + sh), sx:min(mw, sx + sw)]
+                if patch_skin.size > 0:
+                    skin_score = float(np.percentile(patch_skin, 80))
+                tip_skin_patch = skin_map[ty1_tip:ty2_tip, tx1_tip:tx2_tip]
+                if tip_skin_patch.size > 0:
+                    tip_skin_score = float(np.percentile(tip_skin_patch, 80))
+                    skin_score = 0.65 * tip_skin_score + 0.35 * skin_score
+
+            if crop_g is not None:
+                sub_mask_sc = below_zone[sy:min(mh, sy + sh), sx:min(mw, sx + sw)] > 0
+                ref_g_img = gray_eff if gray_eff is not None else crop_g
+                patch_g = ref_g_img[sy:min(mh, sy + sh), sx:min(mw, sx + sw)]
+                pix_g = patch_g[sub_mask_sc] if np.any(sub_mask_sc) else patch_g.reshape(-1)
+                if pix_g.size > 0 and skin_score < 12.0:
+                    p10_g = float(np.percentile(pix_g, 10))
+                    p50_g = float(np.percentile(pix_g, 50))
+                    if depth_val <= 14 and (p10_g > 78.0 or p50_g > 120.0):
+                        continue
+                    if skin_score < 8.5 and p10_g > 92.0:
+                        continue
+
+                # Verify that the actual dip tip is not empty bright background
+                tip_g_patch = ref_g_img[ty1_tip:ty2_tip, tx1_tip:tx2_tip]
+                if tip_g_patch.size > 0 and tip_skin_score < 11.5:
+                    if float(np.percentile(tip_g_patch, 25)) > 142.0:
+                        continue
+
+                if base_gray is not None:
+                    if depth_val <= 16 and skin_score < 12.5:
+                        py1, py2 = max(8, sy - 2), min(mh - 8, sy + sh + 2)
+                        px1, px2 = max(0, sx - 3), min(mw, sx + sw + 3)
+                        if (py2 - py1) >= 4 and (px2 - px1) >= 4:
+                            cur_p = crop_g[py1:py2, px1:px2].astype(np.float32)
+                            best_rung_mad = 999.0
+                            for dy_test in range(-8, 3):
+                                by1, by2 = py1 + dy_test, py2 + dy_test
+                                if 0 <= by1 and by2 <= mh:
+                                    bg_p = base_gray[by1:by2, px1:px2].astype(np.float32)
+                                    mad = float(np.mean(np.abs(cur_p - bg_p)))
+                                    if mad < best_rung_mad:
+                                        best_rung_mad = mad
+                            if best_rung_mad < 20.0:
+                                continue
+
+                    # Check the lower tip region specifically so upper body pixels above the rung
+                    # or hallucinated AI keypoints in static background cannot mask a static tip
+                    tpy1 = max(8, max(sy, dip_y_local - 6))
+                    tpy2 = min(mh - 8, dip_y_local + 3)
+                    tpx1 = max(0, dip_x_local - 5)
+                    tpx2 = min(mw, dip_x_local + 6)
+                    if (tpy2 - tpy1) >= 4 and (tpx2 - tpx1) >= 4:
+                        cur_tip = crop_g[tpy1:tpy2, tpx1:tpx2].astype(np.float32)
+                        best_tip_mad = 999.0
+                        for dy_test in range(-14, 5):
+                            by1, by2 = tpy1 + dy_test, tpy2 + dy_test
+                            if 0 <= by1 and by2 <= mh:
+                                for dx_test in (-3, 0, 3):
+                                    bx1, bx2 = tpx1 + dx_test, tpx2 + dx_test
+                                    if 0 <= bx1 and bx2 <= mw:
+                                        bg_tip = base_gray[by1:by2, bx1:bx2].astype(np.float32)
+                                        mad_t = float(np.mean(np.abs(cur_tip - bg_tip)))
+                                        if mad_t < best_tip_mad:
+                                            best_tip_mad = mad_t
+                        if best_tip_mad < 18.5 or (best_tip_mad < 24.0 and tip_skin_score < 12.0 and depth_val <= 18):
+                            continue
+
+            if gray_eff is not None:
+                f_y_at_dip = int(fault_curve[dip_x_local])
+                cy1, cy2 = max(0, f_y_at_dip - 10), min(mh, f_y_at_dip + 1)
+                cx1, cx2 = max(0, dip_x_local - 5), min(mw, dip_x_local + 6)
+                if cy2 > cy1 and cx2 > cx1:
+                    cross_band = gray_eff[cy1:cy2, cx1:cx2]
+                    row_min_g = np.min(cross_band, axis=1)
+                    neck_max_g = int(np.max(row_min_g))
+                    if neck_max_g > 175:
+                        if skin_score < 14.0 or float(np.percentile(row_min_g, 55)) > 170.0:
+                            continue
+
+            top_pts_x = xs[ys <= (np.min(ys) + max(2, int(sh * 0.35)))]
+            top_w = float(np.max(top_pts_x) - np.min(top_pts_x) + 1) if len(top_pts_x) > 0 else float(sw)
+            aspect = max(float(sw), top_w) / max(1.0, float(sh))
+
+            # In Left-to-Right locomotion, anterior (head/forelimb) is strictly towards right (+X)
+            if eff_dir >= 0:
+                rel_pos_norm = float(np.clip((dip_x_local - t_left) / max(1.0, float(t_width)), 0.0, 1.0))
+            else:
+                rel_pos_norm = float(np.clip(((t_left + t_width) - dip_x_local) / max(1.0, float(t_width)), 0.0, 1.0))
+
+            nose_is_dipping_here = False
+            if anatomy is not None and "nose_pt" in anatomy:
+                nx, ny = anatomy["nose_pt"]
+                if abs(nx - dip_x_local) <= 18 and ny >= int(fault_curve[np.clip(nx, 0, mw - 1)]) - 1:
+                    nose_is_dipping_here = True
+
+            if nose_is_dipping_here and rel_pos_norm >= 0.80:
+                part_label, part_code = "ORR (Exploráció)", "NOSE"
+            else:
+                part_label, part_code = DLCAddonManager.classify_dip_with_anatomy(
+                    dip_x_local, dip_y_local, anatomy, rel_pos_norm, aspect, float(depth_val),
+                    skin_score=skin_score, head_pitch_down=head_pitch, move_dir=eff_dir
+                )
+
+            type_bonus = (20.0 if depth_val < 14 else 60.0) if part_code == "PAW" else (10.0 if part_code == "NOSE" else 0.0)
+            priority_score = type_bonus + float(depth_val) + 0.15 * skin_score
+
+            if priority_score > best_priority_score:
+                best_priority_score = priority_score
+                part_subcode = DLCAddonManager.resolve_limb_subtype(part_code, part_label)
+                cand_anat = None
+                if anatomy is not None:
+                    cand_anat = dict(anatomy)
+                    if "spine_chain" in anatomy and anatomy["spine_chain"]:
+                        cand_anat["spine_chain"] = list(anatomy["spine_chain"])
+                    dip_pt_local = (int(dip_x_local), int(dip_y_local))
+                    if part_subcode == "NOSE":
+                        cand_anat["nose_pt"] = dip_pt_local
+                        if cand_anat.get("spine_chain"):
+                            cand_anat["spine_chain"][-1] = dip_pt_local
+                    elif part_subcode == "FOREPAW":
+                        cand_anat["fore_paw_pt"] = dip_pt_local
+                        sh_pt = cand_anat.get("shoulder_pt", dip_pt_local)
+                        cand_anat["fore_elbow_pt"] = (
+                            int(round(0.52 * sh_pt[0] + 0.48 * dip_pt_local[0] - 4 * eff_dir)),
+                            int(round(0.45 * sh_pt[1] + 0.55 * dip_pt_local[1])),
+                        )
+                    elif part_subcode == "HINDPAW":
+                        cand_anat["hind_paw_pt"] = dip_pt_local
+                        hp_pt = cand_anat.get("hip_pt", dip_pt_local)
+                        cand_anat["hind_knee_pt"] = (
+                            int(round(0.52 * hp_pt[0] + 0.48 * dip_pt_local[0] - 6 * eff_dir)),
+                            int(round(0.45 * hp_pt[1] + 0.55 * dip_pt_local[1])),
+                        )
+                    elif part_subcode == "HIND_TAIL":
+                        cand_anat["tail_base"] = dip_pt_local
+
+                meta = {
+                    "dlc_part": part_label,
+                    "dlc_code": part_code,
+                    "dlc_subcode": part_subcode,
+                    "rel_pos_norm": float(rel_pos_norm),
+                    "paw_skin_score": float(skin_score),
+                    "head_pitch_down": bool(head_pitch or nose_is_dipping_here),
+                    "torso_left_x": int(t_left),
+                    "torso_width": int(t_width),
+                    "move_dir": float(eff_dir),
+                    "anatomy": cand_anat,
+                }
+                best_candidate = (True, dip_x_local, dip_y_local, aspect, float(depth_val), meta)
+
+        if best_candidate is None:
+            if return_meta:
+                return False, 0, 0, 1.0, 0.0, empty_meta
+            return False, 0, 0, 1.0, 0.0
+
+        if return_meta:
+            return best_candidate
+        return best_candidate[:5]
+
+    def _generate_heatmap_image(
+        self, base_frame, trajectory_pts, valid_dips, title_text,
+        blend_alpha=0.48, draw_dip_circles_red=False
+    ):
+        h, w = base_frame.shape[:2]
+        acc = np.zeros((h, w), dtype=np.float32)
+
+        if (
+            trajectory_pts
+            and isinstance(trajectory_pts[0], (tuple, list))
+            and len(trajectory_pts[0]) >= 3
+            and isinstance(trajectory_pts[0][0], (int, float, np.number))
+        ):
+            runs_trajectories = [trajectory_pts]
+        else:
+            runs_trajectories = trajectory_pts if trajectory_pts else []
+
+        for traj in runs_trajectories:
+            for pt in traj:
+                px, py = int(pt[0]), int(pt[1])
+                if 0 <= px < w and 0 <= py < h:
+                    cv2.circle(acc, (px, py), 18, 1.0, -1)
+
+        for d in valid_dips:
+            dx, dy = int(d.get("zone_x", d["x"])), int(d.get("summary_y", d["y"]))
+            if 0 <= dx < w and 0 <= dy < h:
+                cv2.circle(acc, (dx, dy), 26, 3.5, -1)
+
+        if np.max(acc) > 0:
+            # Háttérszálból (export) hívódik: Tk változó helyett a pillanatképet használjuk
+            use_gpu_hm = bool((getattr(self, "_run_flags", {}) or {}).get("use_gpu", False))
+            if self.gpu_available and use_gpu_hm:
+                try:
+                    u_acc = cv2.UMat(acc)
+                    u_blur = cv2.GaussianBlur(u_acc, (51, 51), 0)
+                    acc = u_blur.get()
+                except Exception:
+                    acc = cv2.GaussianBlur(acc, (51, 51), 0)
+            else:
+                acc = cv2.GaussianBlur(acc, (51, 51), 0)
+
+            norm = cv2.normalize(acc, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+            color_hm = cv2.applyColorMap(norm, cv2.COLORMAP_JET)
+            mask = norm > 12
+            result = base_frame.copy()
+            blended = cv2.addWeighted(base_frame, 1.0 - blend_alpha, color_hm, blend_alpha, 0)
+            result[mask] = blended[mask]
+        else:
+            result = base_frame.copy()
+
+        all_segments = []
+        all_positive_speeds = []
+
+        for traj in runs_trajectories:
+            if len(traj) < 2:
+                continue
+            raw_speeds = []
+            pts_pairs = []
+            for i in range(1, len(traj)):
+                x0, y0, t0 = traj[i - 1][:3]
+                x1, y1, t1 = traj[i][:3]
+                dt = t1 - t0
+                dist = float(np.hypot(x1 - x0, y1 - y0))
+                spd = dist / dt if dt > 0.0001 else 0.0
+                raw_speeds.append(spd)
+                pts_pairs.append(((int(x0), int(y0)), (int(x1), int(y1))))
+
+            smoothed = []
+            for i in range(len(raw_speeds)):
+                w_slice = raw_speeds[max(0, i - 1):min(len(raw_speeds), i + 2)]
+                s_val = float(sum(w_slice) / len(w_slice))
+                smoothed.append(s_val)
+                if s_val > 2.0:
+                    all_positive_speeds.append(s_val)
+
+            for pair, s_val in zip(pts_pairs, smoothed, strict=False):
+                all_segments.append((pair[0], pair[1], s_val))
+
+        v_ref = max(float(np.percentile(all_positive_speeds, 90)), 15.0) if all_positive_speeds else 100.0
+
+        for p0, p1, _ in all_segments:
+            cv2.line(result, p0, p1, (20, 20, 20), 6, cv2.LINE_AA)
+
+        for p0, p1, spd in all_segments:
+            ratio = min(1.0, max(0.0, spd / v_ref))
+            # Colorblind-safe (deuteranopia/protanopia friendly) progression:
+            # Slow (0.0): Deep Magenta/Red (BGR: 90, 30, 235)
+            # Mid  (0.5): High-luminance Amber/Yellow (BGR: 0, 215, 255)
+            # Fast (1.0): Bright Cyan/Teal (BGR: 255, 235, 30)
+            if ratio < 0.5:
+                r_norm = ratio * 2.0
+                b_c = int(90 * (1.0 - r_norm))
+                g_c = int(30 + 185 * r_norm)
+                r_c = int(235 + 20 * r_norm)
+            else:
+                r_norm = (ratio - 0.5) * 2.0
+                b_c = int(255 * r_norm)
+                g_c = int(215 + 20 * r_norm)
+                r_c = int(255 * (1.0 - 0.88 * r_norm))
+            cv2.line(result, p0, p1, (b_c, g_c, r_c), 3, cv2.LINE_AA)
+
+        for idx, d in enumerate(valid_dips, start=1):
+            dx, dy, d_sec = int(d.get("zone_x", d["x"])), int(d.get("summary_y", d["y"])), d["sec"]
+            short_code = d.get("dlc_code", "")
+            tag_suffix = f"[{short_code}]" if short_code else ""
+            if draw_dip_circles_red:
+                cv2.circle(result, (dx, dy), 14, (255, 255, 255), 3)
+                cv2.circle(result, (dx, dy), 12, (0, 0, 255), 2)
+                cv2.putText(
+                    result, f"#{idx}{tag_suffix} ({d_sec:.2f}s)", (dx - 30, dy + 26),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 220), 2
+                )
+            else:
+                cv2.circle(result, (dx, dy), 12, (20, 20, 20), 3)
+                cv2.circle(result, (dx, dy), 10, (255, 255, 255), 2)
+                cv2.putText(
+                    result, f"#{idx}{tag_suffix}", (dx - 15, dy - 14),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 2
+                )
+
+        if title_text:
+            cv2.putText(
+                result, title_text, (25, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.56,
+                (20, 20, 220) if draw_dip_circles_red else (255, 255, 255), 2
+            )
+
+        leg_x = max(25, w - 330)
+        cv2.rectangle(result, (leg_x - 10, 12), (w - 15, 52), (15, 23, 42), -1)
+        cv2.putText(result, "Path:", (leg_x, 37), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1)
+        cv2.putText(result, "SLOW (Warm)", (leg_x + 56, 37), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (90, 60, 255), 2)
+        cv2.putText(result, "->", (leg_x + 165, 37), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 215, 255), 1)
+        cv2.putText(result, "FAST (Cyan)", (leg_x + 195, 37), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 235, 30), 2)
+
+        return result
+
+    def _find_best_mouse_preview_frame(self, cap, base_gray, rx, ry, rw, rh, total_frames):
+        if total_frames <= 5:
+            return 0
+        sample_indices = np.linspace(int(total_frames * 0.05), int(total_frames * 0.90), 24, dtype=int)
+        best_idx = min(690, total_frames - 1)
+        best_score = -1.0
+
+        body_y1 = int(rh * 0.12)
+        body_y2 = int(rh * 0.65)
+        mid_x1 = int(rw * 0.18)
+        mid_x2 = int(rw * 0.80)
+
+        for idx in sample_indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+            r, f = cap.read()
+            if not r or f is None:
+                continue
+            crop = f[ry:ry + rh, rx:rx + rw]
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+            sub_bg = base_gray[body_y1:body_y2, mid_x1:mid_x2]
+            sub_g = gray[body_y1:body_y2, mid_x1:mid_x2]
+            diff = cv2.subtract(sub_bg, sub_g)
+            mask = (diff > 22) & (sub_g < 115)
+            cnt = int(np.count_nonzero(mask))
+            if 450 < cnt < (sub_g.size * 0.50):
+                score = float(cnt) * float(np.mean(diff[mask]) + 15.0)
+                if score > best_score:
+                    best_score = score
+                    best_idx = int(idx)
+        return best_idx
+
+    def _interactive_calibrate_video(self, video_item, idx, total_to_calibrate, prev_calib=None):
+        """
+        Opens the interactive OpenCV visual calibration preview for a single video.
+        Returns a tuple `(calib_dict, apply_to_remaining)` where `calib_dict` is None if cancelled.
+        Supports:
+        - Left-click to reposition Start (left) or Goal (right) gate X.
+        - Shift + Left-drag to draw/adjust the ladder ROI box (rx, ry, rw, rh).
+        - Trackbars for Frame, Dark threshold, Motion diff threshold, Ladder mask threshold, and Fault line %.
+        - Enter / Space to confirm for this video and advance to the next.
+        - 'A' to confirm and apply these settings to all remaining videos in the queue.
+        - 'R' to reset zoom/pan viewport.
+        - Esc / closing window to cancel the calibration workflow.
+        """
+        video_path = video_item["path"]
+        video_name = video_item.get("name", os.path.basename(video_path))
+        animal_id = video_item.get("id", "1")
+        uid = video_item.get("uid", "")
+
+        if uid:
+            self.update_row_status(uid, f"Calibrating ({idx}/{total_to_calibrate})...")
+
+        cap = open_video_accelerated(video_path, use_hw=self.var_use_gpu.get())
+        if not cap.isOpened():
+            messagebox.showerror("Error", f"Could not open video: {video_name}")
+            return None, False
+
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        ret, first_frame = cap.read()
+        if not ret or first_frame is None:
+            cap.release()
+            messagebox.showerror("Error", f"Could not read first video frame: {video_name}")
+            return None, False
+
+        frame_h, frame_w = first_frame.shape[:2]
+        start_preview_frame = None
+        base_gray = None
+        auto_curve_3pt = None
+
+        dark_t_init = int(prev_calib.get("dark_t", self.calib_dark_thresh)) if prev_calib else self.calib_dark_thresh
+        diff_t_init = int(prev_calib.get("diff_t", self.calib_diff_thresh)) if prev_calib else self.calib_diff_thresh
+        ladder_t_init = int(prev_calib.get("ladder_t", self.calib_ladder_thresh)) if prev_calib else self.calib_ladder_thresh
+        fault_pct_init = int(prev_calib.get("fault_pct", self.calib_fault_Ratio)) if prev_calib else self.calib_fault_Ratio
+
+        if self.var_auto_calib.get():
+            try:
+                calib = self.auto_engine.auto_calibrate_from_video(cap, num_bg_samples=28)
+                rx, ry, rw, rh = calib["rx"], calib["ry"], calib["rw"], calib["rh"]
+                left_gate_x, right_gate_x = calib["left_gate_x"], calib["right_gate_x"]
+                dark_t_init = calib["calib_dark_thresh"]
+                diff_t_init = calib["calib_diff_thresh"]
+                ladder_t_init = calib["calib_ladder_thresh"]
+                fault_pct_init = calib["calib_fault_Ratio"]
+                auto_curve_3pt = calib.get("fault_curve_3pt")
+                start_preview_frame = calib.get("best_preview_frame")
+                base_gray = calib.get("roi_bg")
+            except Exception as e:
+                self.log(f"⚠ Auto-calib fallback for {video_name} ({e})")
+                if prev_calib:
+                    rx = min(max(0, int(prev_calib["rx"])), frame_w - 20)
+                    ry = min(max(0, int(prev_calib["ry"])), frame_h - 20)
+                    rw = min(max(60, int(prev_calib["rw"])), frame_w - rx)
+                    rh = min(max(30, int(prev_calib["rh"])), frame_h - ry)
+                    left_gate_x = int(np.clip(prev_calib["left_gate_x"], rx + 5, rx + rw - 45))
+                    right_gate_x = int(np.clip(prev_calib["right_gate_x"], left_gate_x + 40, rx + rw - 5))
+                else:
+                    rx, ry, rw, rh = int(frame_w * 0.05), int(frame_h * 0.35), int(frame_w * 0.90), int(frame_h * 0.30)
+                    left_gate_x, right_gate_x = int(rx + rw * 0.10), int(rx + rw * 0.86)
+        elif prev_calib:
+            rx = min(max(0, int(prev_calib["rx"])), frame_w - 20)
+            ry = min(max(0, int(prev_calib["ry"])), frame_h - 20)
+            rw = min(max(60, int(prev_calib["rw"])), frame_w - rx)
+            rh = min(max(30, int(prev_calib["rh"])), frame_h - ry)
+            left_gate_x = int(np.clip(prev_calib["left_gate_x"], rx + 5, rx + rw - 45))
+            right_gate_x = int(np.clip(prev_calib["right_gate_x"], left_gate_x + 40, rx + rw - 5))
+        elif self.saved_geometry:
+            g = self.saved_geometry
+            rx = min(max(0, int(g["rx"])), frame_w - 20)
+            ry = min(max(0, int(g["ry"])), frame_h - 20)
+            rw = min(max(60, int(g["rw"])), frame_w - rx)
+            rh = min(max(30, int(g["rh"])), frame_h - ry)
+            left_gate_x = int(np.clip(g["left_gate_x"], rx + 5, rx + rw - 45))
+            right_gate_x = int(np.clip(g["right_gate_x"], left_gate_x + 40, rx + rw - 5))
+        else:
+            rx, ry, rw, rh = int(frame_w * 0.05), int(frame_h * 0.35), int(frame_w * 0.90), int(frame_h * 0.30)
+            left_gate_x, right_gate_x = int(rx + rw * 0.10), int(rx + rw * 0.86)
+
+        if base_gray is None or base_gray.shape[:2] != (rh, rw):
+            base_gray = self._compute_clean_background(cap, rx, ry, rw, rh, num_samples=28)
+        if base_gray is None:
+            cap.release()
+            return None, False
+
+        if start_preview_frame is None:
+            start_preview_frame = self._find_best_mouse_preview_frame(cap, base_gray, rx, ry, rw, rh, total_frames)
+
+        init_3pt = (
+            (prev_calib.get("fault_curve_3pt") if prev_calib else None)
+            or auto_curve_3pt
+            or (self.saved_geometry.get("fault_curve_3pt") if self.saved_geometry else None)
+            or self.auto_engine.fit_static_fault_curve_3pt(base_gray, max(10, int(rh * fault_pct_init / 100.0) - 15), ladder_t_init)
+        )
+        curve_3pt = [float(v) for v in list(init_3pt)[:3]]
+        while len(curve_3pt) < 3:
+            curve_3pt.append(0.0)
+
+        win_calib = self.tr("calib_win_title")
+        cv2.namedWindow(win_calib, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(win_calib, min(1180, frame_w), min(820, frame_h + 120))
+
+        vp_calib = OpenCVZoomPanViewport(frame_w, frame_h)
+
+        def on_trackbar_change(val):
+            vp_calib.dirty = True
+
+        tb_frame = self.tr("calib_tb_frame")
+        tb_dark = self.tr("calib_tb_dark")
+        tb_diff = self.tr("calib_tb_diff")
+        tb_ladder = self.tr("calib_tb_ladder")
+        tb_fault = self.tr("calib_tb_fault")
+
+        cv2.createTrackbar(tb_frame, win_calib, int(start_preview_frame), max(1, total_frames - 1), on_trackbar_change)
+        cv2.createTrackbar(tb_dark, win_calib, int(dark_t_init), 220, on_trackbar_change)
+        cv2.createTrackbar(tb_diff, win_calib, int(diff_t_init), 100, on_trackbar_change)
+        cv2.createTrackbar(tb_ladder, win_calib, int(ladder_t_init), 200, on_trackbar_change)
+        cv2.createTrackbar(tb_fault, win_calib, int(fault_pct_init), 96, on_trackbar_change)
+
+        roi_drag_start = [None]
+        roi_drag_preview = [None]
+        curve_drag_idx = [None]
+
+        def calib_mouse_cb(event, x, y, flags, param):
+            nonlocal rx, ry, rw, rh, left_gate_x, right_gate_x, base_gray
+            if vp_calib.handle_mouse(event, x, y, flags):
+                return
+            shift_held = bool(flags & cv2.EVENT_FLAG_SHIFTKEY)
+            f_pct_now = max(25, cv2.getTrackbarPos(tb_fault, win_calib))
+            fy_base_now = int(rh * (f_pct_now / 100.0))
+            handle_xs = (
+                rx + int(round(0.10 * (rw - 1))),
+                rx + int(round(0.50 * (rw - 1))),
+                rx + int(round(0.90 * (rw - 1))),
+            )
+
+            if event == cv2.EVENT_LBUTTONDOWN:
+                ix, iy = vp_calib.screen_to_image(x, y)
+                if shift_held:
+                    roi_drag_start[0] = (ix, iy)
+                    roi_drag_preview[0] = (ix, iy, ix, iy)
+                else:
+                    hit_h = None
+                    best_hd = 20.0
+                    for hi, hx in enumerate(handle_xs):
+                        hy = ry + fy_base_now + curve_3pt[hi]
+                        d_h = float(np.hypot(ix - hx, iy - hy))
+                        if d_h <= best_hd:
+                            best_hd = d_h
+                            hit_h = hi
+                    if hit_h is not None:
+                        curve_drag_idx[0] = hit_h
+                        curve_3pt[hit_h] = float(np.clip(iy - (ry + fy_base_now), -60.0, 60.0))
+                    else:
+                        if abs(ix - left_gate_x) <= abs(ix - right_gate_x):
+                            left_gate_x = int(np.clip(ix, rx + 5, right_gate_x - 40))
+                        else:
+                            right_gate_x = int(np.clip(ix, left_gate_x + 40, rx + rw - 5))
+                vp_calib.dirty = True
+            elif event == cv2.EVENT_MOUSEMOVE:
+                if curve_drag_idx[0] is not None:
+                    _ix, iy = vp_calib.screen_to_image(x, y)
+                    curve_3pt[curve_drag_idx[0]] = float(np.clip(iy - (ry + fy_base_now), -60.0, 60.0))
+                    vp_calib.dirty = True
+                elif roi_drag_start[0] is not None:
+                    ix, iy = vp_calib.screen_to_image(x, y)
+                    sx, sy = roi_drag_start[0]
+                    roi_drag_preview[0] = (sx, sy, ix, iy)
+                    vp_calib.dirty = True
+            elif event == cv2.EVENT_LBUTTONUP:
+                if curve_drag_idx[0] is not None:
+                    curve_drag_idx[0] = None
+                    vp_calib.dirty = True
+                elif roi_drag_start[0] is not None:
+                    ix, iy = vp_calib.screen_to_image(x, y)
+                    sx, sy = roi_drag_start[0]
+                    roi_drag_start[0] = None
+                    roi_drag_preview[0] = None
+                    x0, x1 = sorted((int(np.clip(sx, 0, frame_w - 1)), int(np.clip(ix, 0, frame_w - 1))))
+                    y0, y1 = sorted((int(np.clip(sy, 0, frame_h - 1)), int(np.clip(iy, 0, frame_h - 1))))
+                    if (x1 - x0) >= 80 and (y1 - y0) >= 35:
+                        rx, ry, rw, rh = x0, y0, x1 - x0, y1 - y0
+                        left_gate_x = int(np.clip(left_gate_x, rx + 5, rx + rw - 45))
+                        right_gate_x = int(np.clip(right_gate_x, left_gate_x + 40, rx + rw - 5))
+                        new_bg = self._compute_clean_background(cap, rx, ry, rw, rh, num_samples=20)
+                        if new_bg is not None:
+                            base_gray = new_bg
+                            refit_3pt = self.auto_engine.fit_static_fault_curve_3pt(
+                                base_gray, max(10, int(rh * f_pct_now / 100.0) - 15), ladder_t_init
+                            )
+                            curve_3pt[0], curve_3pt[1], curve_3pt[2] = [float(v) for v in refit_3pt]
+                    vp_calib.dirty = True
+
+        cv2.setMouseCallback(win_calib, calib_mouse_cb)
+
+        last_track_frame = -1
+        current_calib_frame = first_frame.copy()
+        cached_disp = first_frame.copy()
+        last_params = None
+        apply_to_remaining = False
+        confirmed = False
+
+        while True:
+            # Service Tkinter event loop to prevent OS application hang alerts
+            try:
+                self.root.update_idletasks()
+                self.root.update()
+            except (tk.TclError, RuntimeError) as e:
+                logger.debug("Calibration loop update ignored: %s", e)
+
+            if not self.is_running or not is_window_open(win_calib):
+                close_opencv_windows()
+                cap.release()
+                return None, False
+
+            f_idx = max(0, cv2.getTrackbarPos(tb_frame, win_calib))
+            dark_t = max(50, cv2.getTrackbarPos(tb_dark, win_calib))
+            diff_t = max(8, cv2.getTrackbarPos(tb_diff, win_calib))
+            ladder_t = max(30, cv2.getTrackbarPos(tb_ladder, win_calib))
+            fault_pct = max(25, cv2.getTrackbarPos(tb_fault, win_calib))
+
+            curr_params = (
+                f_idx, dark_t, diff_t, ladder_t, fault_pct,
+                rx, ry, rw, rh, left_gate_x, right_gate_x,
+                roi_drag_preview[0], tuple(round(v, 2) for v in curve_3pt),
+            )
+
+            if curr_params != last_params:
+                if f_idx != last_track_frame:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+                    r, f_read = cap.read()
+                    if r and f_read is not None:
+                        current_calib_frame = f_read
+                    last_track_frame = f_idx
+
+                disp = current_calib_frame.copy()
+                crop = disp[ry:ry + rh, rx:rx + rw]
+
+                fault_y_local = int(rh * (fault_pct / 100.0))
+                fault_curve_local = build_curved_fault_from_3pt(rw, rh, fault_y_local, tuple(curve_3pt))
+
+                ladder_mask = self._create_ladder_mask(base_gray, ladder_t, fault_y_local=fault_curve_local)
+                inv_ladder_mask = cv2.bitwise_not(ladder_mask)
+                detected, mask, bbox, skin_map = self._detect_mouse_on_crop(
+                    crop, base_gray, inv_ladder_mask, rw, rh, dark_t, diff_t,
+                    fault_y_local=fault_curve_local, return_skin=True
+                )
+
+                overlay = np.zeros_like(crop)
+                overlay[ladder_mask == 255] = (255, 110, 0)
+                if mask is not None:
+                    overlay[mask == 255] = (0, 255, 0)
+                disp[ry:ry + rh, rx:rx + rw] = cv2.addWeighted(crop, 0.65, overlay, 0.35, 0)
+
+                xs_curve = np.linspace(0, rw - 1, 64, dtype=np.int32)
+                pts_curve = np.array([[rx + int(xc), ry + int(fault_curve_local[int(xc)])] for xc in xs_curve], dtype=np.int32)
+                cv2.polylines(disp, [pts_curve.reshape(-1, 1, 2)], False, (0, 0, 255), 2, cv2.LINE_AA)
+                for frac in (0.10, 0.50, 0.90):
+                    hx_l = int(round(frac * (rw - 1)))
+                    hy_g = ry + int(fault_curve_local[hx_l])
+                    cv2.circle(disp, (rx + hx_l, hy_g), 7, (255, 255, 255), -1)
+                    cv2.circle(disp, (rx + hx_l, hy_g), 7, (0, 0, 255), 2)
+
+                if detected and bbox is not None and mask is not None:
+                    bx, by, bw, bh = bbox
+                    cv2.rectangle(disp, (rx + bx, ry + by), (rx + bx + bw, ry + by + bh), (0, 255, 0), 2)
+
+                    crop_g_calib = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+                    gray_eff_calib = (
+                        np.clip(crop_g_calib.astype(np.float32) - 1.8 * skin_map, 0, 255).astype(np.uint8)
+                        if skin_map is not None else crop_g_calib
+                    )
+                    is_dip, dip_x_loc, dip_y_loc, _, _, dip_meta = self._check_real_dip_below_line(
+                        mask, fault_curve_local, crop=crop, bbox=bbox, inv_ladder_mask=inv_ladder_mask,
+                        return_meta=True, skin_map=skin_map, gray=crop_g_calib, gray_eff=gray_eff_calib
+                    )
+                    anat = dip_meta.get("anatomy") if dip_meta else None
+                    if anat is not None:
+                        self._draw_rodent_skeleton(disp, anat, offset_x=rx, offset_y=ry)
+
+                    if is_dip:
+                        d_code = dip_meta.get("dlc_code", "PAW")
+                        d_part = dip_meta.get("dlc_part", "MANCS")
+                        dip_col = (0, 0, 255) if d_code == "PAW" else ((255, 220, 0) if d_code == "NOSE" else (180, 105, 255))
+                        cv2.circle(disp, (rx + dip_x_loc, ry + dip_y_loc), 12, dip_col, 3)
+                        cv2.putText(
+                            disp, d_part, (rx + dip_x_loc - 35, ry + dip_y_loc + 24),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.48, dip_col, 2
+                        )
+                elif getattr(self.hybrid_locator, "is_rodent_pose", False):
+                    ai_pose_cal = getattr(self.hybrid_locator._tls, "last_pose", None) or getattr(self.hybrid_locator, "last_sync_pose", None)
+                    if ai_pose_cal:
+                        self._draw_rodent_skeleton(disp, ai_pose_cal, offset_x=rx, offset_y=ry)
+
+                cv2.rectangle(disp, (rx, ry), (rx + rw, ry + rh), (255, 140, 0), 2)
+                if roi_drag_preview[0] is not None:
+                    sx, sy, ex, ey = roi_drag_preview[0]
+                    cv2.rectangle(disp, (int(sx), int(sy)), (int(ex), int(ey)), (0, 255, 255), 2)
+
+                cv2.line(disp, (left_gate_x, ry), (left_gate_x, ry + rh), (50, 255, 50), 2)
+                cv2.line(disp, (right_gate_x, ry), (right_gate_x, ry + rh), (50, 50, 255), 2)
+
+                if total_to_calibrate > 1:
+                    hint_txt = self.tr("calib_overlay_hint_multi", idx=idx, total=total_to_calibrate)
+                else:
+                    hint_txt = self.tr("calib_overlay_hint")
+
+                cv2.putText(
+                    disp, hint_txt,
+                    (20, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 2
+                )
+                banner_txt = self.tr("calib_video_banner", idx=idx, total=total_to_calibrate, name=video_name, id=animal_id)
+                cv2.putText(
+                    disp, banner_txt,
+                    (20, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (50, 255, 200), 2
+                )
+
+                cached_disp = disp
+                last_params = curr_params
+                vp_calib.dirty = True
+
+            if vp_calib.dirty:
+                cv2.imshow(win_calib, vp_calib.render(cached_disp))
+                vp_calib.dirty = False
+
+            key = cv2.waitKey(40) & 0xFF
+            if key in (13, 32):
+                confirmed = True
+                break
+            elif key in (ord('a'), ord('A')) and total_to_calibrate > 1:
+                confirmed = True
+                apply_to_remaining = True
+                break
+            elif key in (ord('c'), ord('C')):
+                refit = self.auto_engine.fit_static_fault_curve_3pt(
+                    base_gray, max(10, int(rh * (fault_pct / 100.0)) - 15), ladder_t
+                )
+                curve_3pt[0], curve_3pt[1], curve_3pt[2] = [float(v) for v in refit]
+            elif key == ord('0'):
+                curve_3pt[0], curve_3pt[1], curve_3pt[2] = 0.0, 0.0, 0.0
+            elif key in (ord('r'), ord('R')):
+                vp_calib.reset()
+            elif key == 27:
+                close_opencv_windows()
+                cap.release()
+                return None, False
+
+        close_opencv_windows()
+        cap.release()
+
+        if not confirmed:
+            return None, False
+
+        calib_res = {
+            "rx": rx,
+            "ry": ry,
+            "rw": rw,
+            "rh": rh,
+            "left_gate_x": left_gate_x,
+            "right_gate_x": right_gate_x,
+            "dark_t": dark_t,
+            "diff_t": diff_t,
+            "ladder_t": ladder_t,
+            "fault_pct": fault_pct,
+            "fault_curve_3pt": tuple(round(float(v), 2) for v in curve_3pt),
+            "base_gray": base_gray,
+        }
+        return calib_res, apply_to_remaining
+
+    def setup_and_run_parallel(self):
+        if getattr(self, "var_hotpad_mode", None) is not None and bool(self.var_hotpad_mode.get()):
+            self.log("🔥 [Hotpad Mode] Top-view hotplate analysis active (skipping ladder calibration).")
+            self._launch_processing_thread(0, 0, 1080, 1920, 100, 980)
+            return
+
+        if getattr(self, "var_moving_camera", None) is not None and bool(self.var_moving_camera.get()):
+            self.log("🎥 [Moving Camera Mode] Dynamic per-frame ladder tracking + optical-flow odometry active.")
+            self._launch_processing_thread(0, 0, 1440, 1080, 120, 1320)
+            return
+
+        per_video_mode = bool(self.var_per_video_calib.get()) and len(self.video_data) > 1
+        videos_to_calibrate = list(self.video_data) if per_video_mode else [self.video_data[0]]
+        total_cal = len(videos_to_calibrate)
+
+        for v_item in self.video_data:
+            v_item.pop("custom_calib", None)
+
+        prev_calib = None
+        first_calib = None
+
+        for idx, v_item in enumerate(videos_to_calibrate, start=1):
+            calib_res, apply_all = self._interactive_calibrate_video(
+                v_item, idx, total_cal, prev_calib=prev_calib
+            )
+            if calib_res is None:
+                self.reset_ui()
+                return
+
+            if idx == 1:
+                first_calib = calib_res
+                self._cached_first_video_bg = (
+                    v_item["path"],
+                    (calib_res["rx"], calib_res["ry"], calib_res["rw"], calib_res["rh"]),
+                    calib_res.get("base_gray"),
+                )
+
+            self.calib_dark_thresh = calib_res["dark_t"]
+            self.calib_diff_thresh = calib_res["diff_t"]
+            self.calib_ladder_thresh = calib_res["ladder_t"]
+            self.calib_fault_Ratio = calib_res["fault_pct"]
+
+            if per_video_mode:
+                v_item["custom_calib"] = dict(calib_res)
+                if v_item.get("uid"):
+                    self.update_row_status(v_item["uid"], self.tr("status_waiting"))
+                self.log(
+                    f"🎯 [{idx}/{total_cal}] Calibrated {v_item['name']} (#{v_item['id']}): "
+                    f"Gates=[{calib_res['left_gate_x']}, {calib_res['right_gate_x']}] px, "
+                    f"ROI={calib_res['rw']}x{calib_res['rh']}, Fault={calib_res['fault_pct']}%"
+                )
+                if apply_all and idx < total_cal:
+                    for rem_item in videos_to_calibrate[idx:]:
+                        rem_copy = dict(calib_res)
+                        rem_copy.pop("base_gray", None)
+                        rem_item["custom_calib"] = rem_copy
+                        if rem_item.get("uid"):
+                            self.update_row_status(rem_item["uid"], self.tr("status_waiting"))
+                    self.log(f"⏭ Applied calibration settings from {v_item['name']} to remaining {total_cal - idx} video(s).")
+                    break
+
+            prev_calib = calib_res
+
+        if first_calib is None:
+            self.reset_ui()
+            return
+
+        rx = first_calib["rx"]
+        ry = first_calib["ry"]
+        rw = first_calib["rw"]
+        rh = first_calib["rh"]
+        left_gate_x = first_calib["left_gate_x"]
+        right_gate_x = first_calib["right_gate_x"]
+
+        self.saved_geometry = {
+            "rx": rx, "ry": ry, "rw": rw, "rh": rh,
+            "left_gate_x": left_gate_x, "right_gate_x": right_gate_x,
+            "fault_curve_3pt": first_calib.get("fault_curve_3pt", (0.0, 0.0, 0.0)),
+        }
+        self._refresh_kpi_cards()
+
+        try:
+            default_profile_path = os.path.join(self.output_base_dir, "utolso_kalibracio.json")
+            with open(default_profile_path, "w", encoding="utf-8") as f:
+                json.dump(self._build_profile_dict(), f, indent=4, ensure_ascii=False)
+        except OSError as e:
+            logger.debug("Could not write default profile %s: %s", default_profile_path, e)
+
+        self._launch_processing_thread(rx, ry, rw, rh, left_gate_x, right_gate_x)
+
+    def _launch_processing_thread(self, rx, ry, rw, rh, left_gate_x, right_gate_x):
+        try:
+            dip_cooldown_sec = float(self.var_cooldown.get())
+        except ValueError:
+            dip_cooldown_sec = 0.50
+
+        try:
+            dip_min_dist_px = int(self.var_min_dist.get())
+        except ValueError:
+            dip_min_dist_px = 30
+
+        try:
+            gate_dist_cm = max(0.1, float(self.var_gate_cm.get()))
+        except ValueError:
+            gate_dist_cm = 60.0
+
+        try:
+            frame_stride = max(1, int(self.var_stride.get()))
+        except ValueError:
+            frame_stride = 1
+
+        gate_px_span = max(1, right_gate_x - left_gate_x)
+        px_per_cm = gate_px_span / gate_dist_cm
+
+        roi_data = ROIConfig(
+            rx=rx,
+            ry=ry,
+            rw=rw,
+            rh=rh,
+            left_gate_x=left_gate_x,
+            right_gate_x=right_gate_x,
+            dark_t=self.calib_dark_thresh,
+            diff_t=self.calib_diff_thresh,
+            ladder_t=self.calib_ladder_thresh,
+            fault_pct=self.calib_fault_Ratio,
+            z_active=bool(self.var_enable_zones.get()),
+            kin_active=bool(self.var_enable_kinematics.get()),
+            dip_cooldown_sec=dip_cooldown_sec,
+            dip_min_dist_px=dip_min_dist_px,
+            gate_dist_cm=gate_dist_cm,
+            px_per_cm=px_per_cm,
+            frame_stride=frame_stride,
+            use_gpu=bool(self.var_use_gpu.get()),
+            use_kalman=bool(self.var_use_kalman.get()),
+            bidirectional=bool(self.var_bidirectional.get()),
+            protocol_runs=self.var_protocol_runs.get(),
+            lock_lr=bool(self.var_lock_lr_direction.get()),
+        )
+
+        try:
+            max_workers = int(self.var_threads.get())
+        except ValueError:
+            max_workers = 4
+
+        # Szálbiztos pillanatkép a Tk változókról (háttérszálak nem olvashatnak közvetlenül Tk változót)
+        self._run_flags = {
+            "use_gpu": bool(self.var_use_gpu.get()),
+            "auto_calib": bool(self.var_auto_calib.get()),
+            "moving_camera": bool(self.var_moving_camera.get()) if getattr(self, "var_moving_camera", None) is not None else False,
+            "hotpad_mode": bool(self.var_hotpad_mode.get()) if getattr(self, "var_hotpad_mode", None) is not None else False,
+            "hotpad_cutoff_sec": self._safe_hotpad_cutoff(),
+            "hotpad_latency_mode": self._hotpad_latency_mode(),
+            "hotpad_use_dlc": bool(self.var_hotpad_use_dlc.get()) if getattr(self, "var_hotpad_use_dlc", None) is not None else True,
+            "hotpad_audit_video": bool(self.var_hotpad_audit_video.get()) if getattr(self, "var_hotpad_audit_video", None) is not None else True,
+            "use_yolo_fusion": bool(self.var_yolo_fusion.get()),
+            "dlc_superanimal": bool(self.var_dlc_superanimal.get()),
+            "dlc_export_train": bool(self.var_dlc_export_train.get()),
+            "enable_review": bool(self.var_enable_review.get()),
+            "lock_lr_active": bool(self.var_lock_lr_direction.get()) and not bool(self.var_bidirectional.get()),
+            "use_comma": bool(self.var_decimal.get().startswith(",")),
+            "ladder_model_path": (self.var_ladder_model_path.get().strip() or None) if getattr(self, "var_ladder_model_path", None) is not None else None,
+        }
+
+        threading.Thread(
+            target=self.execute_parallel_processing,
+            args=(list(self.video_data), roi_data, max_workers),
+            daemon=True
+        ).start()
+
+
+    def execute_parallel_processing(self, video_data, roi_data, max_workers):
+        lock = threading.Lock()
+        total_videos = len(video_data)
+        if not hasattr(self, "_pending_overhead_results"):
+            self._pending_overhead_results = []
+
+        roi_cfg = ROIConfig.from_sequence(roi_data)
+        (
+            rx, ry, rw, rh, left_gate_x, right_gate_x, dark_t, diff_t,
+            ladder_t, fault_pct, z_active, kin_active,
+            dip_cooldown_sec, dip_min_dist_px, _gate_dist_cm, px_per_cm,
+            frame_stride, use_gpu, use_kalman, bidirectional,
+            proto_runs_cfg, lock_lr
+        ) = roi_cfg
+        target_runs = roi_cfg.target_runs
+
+        gpu_active = bool(use_gpu and self.gpu_available)
+        try:
+            cv2.ocl.setUseOpenCL(gpu_active)
+        except (cv2.error, AttributeError) as e:
+            logger.debug("OpenCL configuration skipped: %s", e)
+
+        prev_cv_threads = None
+        try:
+            prev_cv_threads = cv2.getNumThreads()
+            cpu_cores = os.cpu_count() or 4
+            cv2.setNumThreads(max(1, cpu_cores // max(1, min(max_workers, total_videos))))
+        except (cv2.error, AttributeError) as e:
+            logger.debug("OpenCV thread limit configuration skipped: %s", e)
+
+        run_flags_snap = getattr(self, "_run_flags", {}) or {}
+        use_yolo_fusion = bool(run_flags_snap.get("use_yolo_fusion", True))
+        moving_camera_mode = bool(run_flags_snap.get("moving_camera", False))
+        hotpad_mode = bool(run_flags_snap.get("hotpad_mode", False))
+        hotpad_cutoff = float(run_flags_snap.get("hotpad_cutoff_sec", 30.0))
+        hotpad_use_dlc = bool(run_flags_snap.get("hotpad_use_dlc", True))
+
+        gpu_tag = f"GPU: {self.gpu_device_name} (Active)" if gpu_active else "GPU: Inactive (CPU Mode)"
+        eff_workers = min(max_workers, 2) if moving_camera_mode else max_workers
+        self.log(
+            f"\n[Workstation Engine Started] Videos: {total_videos} | Workers: {eff_workers} | "
+            f"Stride: {frame_stride} | Protocol Target: {target_runs} Runs ({'L<->R' if (bidirectional and not lock_lr) else 'L->R'}) | "
+            f"Scale: {px_per_cm:.2f} px/cm | {gpu_tag}"
+        )
+
+        # Pair queued overhead (*felulrol*) videos with side moving-camera videos in same directory when possible
+        side_by_dir = {}
+        for it in video_data:
+            if not _is_overhead_video_name(it.get("name", "")):
+                d_it = os.path.dirname(os.path.abspath(it["path"]))
+                side_by_dir.setdefault(d_it, []).append(it)
+        ov_pair_id = {}
+        if moving_camera_mode:
+            for it in video_data:
+                if _is_overhead_video_name(it.get("name", "")):
+                    d_it = os.path.dirname(os.path.abspath(it["path"]))
+                    cands = side_by_dir.get(d_it, [])
+                    if len(cands) == 1:
+                        ov_pair_id[it["uid"]] = cands[0]["id"]
+                    elif cands:
+                        stem_ov = os.path.splitext(it.get("name", ""))[0]
+                        ov_nums = re.findall(r"\d+", stem_ov)
+                        matched = next((c["id"] for c in cands if ov_nums and re.findall(r"\d+", c["name"]) == ov_nums), cands[0]["id"])
+                        ov_pair_id[it["uid"]] = matched
+                    else:
+                        ov_pair_id[it["uid"]] = it["id"]
+
+        def process_single_video(item):
+            if not self.is_running:
+                return
+            try:
+                self._process_single_video_impl(
+                    item, lock, total_videos, roi_data, roi_cfg, target_runs,
+                    rx, ry, rw, rh, left_gate_x, right_gate_x, dark_t, diff_t,
+                    ladder_t, fault_pct, z_active, kin_active, dip_cooldown_sec,
+                    dip_min_dist_px, _gate_dist_cm, px_per_cm, frame_stride,
+                    use_gpu, use_kalman, bidirectional, lock_lr, use_yolo_fusion,
+                    moving_camera_mode, hotpad_mode, hotpad_cutoff, hotpad_use_dlc,
+                    video_data, ov_pair_id,
+                )
+            except Exception as exc:
+                uid = item.get("uid", "")
+                logger.exception("Unhandled error analyzing %s", item.get("name", uid))
+                self.log(f"[Error] {item.get('name', uid)}: {exc}")
+                if uid:
+                    self.update_row_status(uid, "Error")
+                self.increment_progress(total_videos)
+
+        try:
+            with ThreadPoolExecutor(max_workers=eff_workers) as executor:
+                list(executor.map(process_single_video, video_data))
+        except Exception as exc:
+            logger.exception("Parallel execution failed")
+            self.log(f"[Execution Error] {exc}")
+        finally:
+            if prev_cv_threads is not None:
+                try:
+                    cv2.setNumThreads(prev_cv_threads)
+                except (cv2.error, AttributeError) as e:
+                    logger.debug("OpenCV thread count restore skipped: %s", e)
+
+        if not self.is_running:
+            self.pending_results.clear()
+            self._pending_overhead_results.clear()
+            try:
+                self.root.after(0, self.reset_ui)
+            except (RuntimeError, tk.TclError):
+                pass
+            return
+
+        run_flags = getattr(self, "_run_flags", {}) or {}
+        if run_flags.get("hotpad_mode", False):
+            try:
+                if self.is_running and self.pending_results and run_flags.get("enable_review", True):
+                    self.root.after(0, self.open_hotpad_review_window)
+                elif self.is_running and self.pending_results:
+                    self.root.after(0, self.finalize_and_export_all)
+                else:
+                    self.root.after(0, self.reset_ui)
+            except (RuntimeError, tk.TclError):
+                if self.is_running and self.pending_results:
+                    self.finalize_and_export_all()
+            return
+
+        static_ladder_results = [
+            r for r in self.pending_results
+            if not r.get("moving_camera") and r.get("mode") != "hotpad"
+        ]
+        if static_ladder_results:
+            if run_flags.get("dlc_superanimal", False):
+                self.dlc_addon.classify_dips_with_superanimal(static_ladder_results)
+            if run_flags.get("dlc_export_train", False):
+                self.dlc_addon.export_training_dataset(
+                    static_ladder_results, os.path.join(self.output_base_dir, "DLC_Tanitokepek_Export")
+                )
+
+        total_dips_found = sum(len(r["dips"]) for res in self.pending_results for r in res["runs"])
+        has_any_export = bool(self.pending_results or self._pending_overhead_results)
+        try:
+            if self.is_running and run_flags.get("enable_review", True) and total_dips_found > 0:
+                self.root.after(0, self.open_review_window)
+            elif self.is_running and has_any_export:
+                self.root.after(0, self.finalize_and_export_all)
+            else:
+                self.root.after(0, self.reset_ui)
+        except (RuntimeError, tk.TclError):
+            if self.is_running and has_any_export:
+                self.finalize_and_export_all()
+
+    def _process_single_video_impl(
+        self, item, lock, total_videos, roi_data, roi_cfg, target_runs,
+        rx, ry, rw, rh, left_gate_x, right_gate_x, dark_t, diff_t,
+        ladder_t, fault_pct, z_active, kin_active, dip_cooldown_sec,
+        dip_min_dist_px, _gate_dist_cm, px_per_cm, frame_stride,
+        use_gpu, use_kalman, bidirectional, lock_lr, use_yolo_fusion,
+        moving_camera_mode, hotpad_mode, hotpad_cutoff, hotpad_use_dlc,
+        video_data, ov_pair_id,
+    ):
+            if not self.is_running:
+                return
+
+            uid = item["uid"]
+            self.hybrid_locator.reset_stream(uid)
+            video_path = item["path"]
+            video_name = item["name"]
+            animal_id = item["id"]
+
+            if hotpad_mode:
+                if hpe is None:
+                    self.log("[Hotpad Error] hotpad_engine module is missing.")
+                    self.update_row_status(uid, "Error (Module)")
+                    self.increment_progress(total_videos)
+                    return
+                res_hp = hpe.analyze_hotpad_video(
+                    video_path=video_path,
+                    animal_id=animal_id,
+                    output_dir=self.output_base_dir,
+                    cutoff_sec=hotpad_cutoff,
+                    use_dlc=hotpad_use_dlc,
+                    stride=frame_stride,
+                    latency_mode=str((getattr(self, "_run_flags", {}) or {}).get("hotpad_latency_mode", "removal")),
+                    uid=uid,
+                    log_cb=self.log,
+                    status_cb=lambda st, u=uid: self.update_row_status(u, st),
+                    stop_check=lambda: not self.is_running,
+                )
+                if not self.is_running:
+                    return
+                if res_hp is None:
+                    self.update_row_status(uid, "Error (Open)")
+                    self.increment_progress(total_videos)
+                    return
+                with lock:
+                    if not self.is_running:
+                        return
+                    self.pending_results.append(res_hp)
+                n_ev = res_hp.get("summary", {}).get("total_events", 0)
+                self.update_row_status(uid, f"Done ({n_ev} events)")
+                self.increment_progress(total_videos)
+                return
+
+            if moving_camera_mode:
+                if mce is None:
+                    self.log("[Moving Camera Error] moving_camera_engine module is missing.")
+                    self.update_row_status(uid, "Error (Module)")
+                    self.increment_progress(total_videos)
+                    return
+                if _is_overhead_video_name(video_name):
+                    ov_sid = ov_pair_id.get(uid, animal_id)
+                    ov_analyzer = mce.OverheadCorridorAnalyzer(
+                        corridor_length_cm=float(_gate_dist_cm), corridor_width_cm=5.0
+                    )
+                    ov_res = ov_analyzer.analyze_overhead_video(
+                        video_path=video_path,
+                        subject_id=ov_sid,
+                        stride=frame_stride,
+                        audit_dir=os.path.join(self.output_base_dir, "_audit"),
+                    )
+                    if not self.is_running:
+                        return
+                    with lock:
+                        if not self.is_running:
+                            return
+                        self._pending_overhead_results.append(ov_res)
+                    self.log(f"[Overhead] #{ov_sid} ({video_name}): {len(ov_res.get('runs', []))} runs")
+                    self.update_row_status(uid, f"Done ({len(ov_res.get('runs', []))} drift runs)")
+                    self.increment_progress(total_videos)
+                    return
+
+                safe_id = "".join(c for c in animal_id if c.isalnum() or c in ("-", "_")) or "1"
+                output_dir = os.path.join(self.output_base_dir, f"Egyed_{safe_id}_eredmenyek")
+                res_mc = mce.analyze_moving_camera_video(
+                    video_path=video_path,
+                    animal_id=animal_id,
+                    output_dir=output_dir,
+                    roi_cfg=roi_cfg,
+                    yolo_engine=self.hybrid_locator,
+                    ladder_model_path=self._run_flags.get("ladder_model_path"),
+                    uid=uid,
+                    log_cb=self.log,
+                    status_cb=lambda st, u=uid: self.update_row_status(u, st),
+                    stop_check=lambda: not self.is_running,
+                    skin_fn=self._compute_skin_chromaticity,
+                    classify_fn=DLCAddonManager.classify_dip_with_anatomy,
+                    encode_fn=encode_frame_compressed,
+                )
+                if not self.is_running:
+                    return
+                if res_mc is None:
+                    self.update_row_status(uid, "Error (Open)")
+                    self.increment_progress(total_videos)
+                    return
+                with lock:
+                    if not self.is_running:
+                        return
+                    self.pending_results.append(res_mc)
+                self.update_row_status(uid, f"Done ({len(res_mc.get('runs', []))} runs)")
+                self.increment_progress(total_videos)
+                return
+
+            self.update_row_status(uid, "Init Background...")
+
+            safe_id = "".join(c for c in animal_id if c.isalnum() or c in ("-", "_")) or "1"
+            output_dir = os.path.join(self.output_base_dir, f"Egyed_{safe_id}_eredmenyek")
+
+            cap = open_video_accelerated(video_path, use_hw=use_gpu)
+            if not cap.isOpened():
+                self.update_row_status(uid, "Error (Open)")
+                self.increment_progress(total_videos)
+                return
+
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            if not fps or fps <= 0:
+                fps = 30.0
+
+            ret, first_frame = cap.read()
+            if not ret or first_frame is None:
+                cap.release()
+                self.update_row_status(uid, "Error (Empty)")
+                self.increment_progress(total_videos)
+                return
+
+            fh, fw = first_frame.shape[:2]
+            (cur_rx, cur_ry, cur_rw, cur_rh,
+             cur_left_gate_x, cur_right_gate_x,
+             cur_dark_t, cur_diff_t,
+             cur_ladder_t, cur_fault_pct,
+             _za, _ka, _cd, _md, _gd, cur_px_per_cm) = roi_data[:16]
+            base_gray = None
+            cur_curve_3pt = None
+
+            is_first_video = bool(video_data and uid == video_data[0].get("uid"))
+            auto_calib_flag = bool((getattr(self, "_run_flags", {}) or {}).get("auto_calib", False))
+            custom_cal = item.get("custom_calib")
+
+            if isinstance(custom_cal, dict):
+                cur_rx = custom_cal.get("rx", cur_rx)
+                cur_ry = custom_cal.get("ry", cur_ry)
+                cur_rw = custom_cal.get("rw", cur_rw)
+                cur_rh = custom_cal.get("rh", cur_rh)
+                cur_left_gate_x = custom_cal.get("left_gate_x", cur_left_gate_x)
+                cur_right_gate_x = custom_cal.get("right_gate_x", cur_right_gate_x)
+                cur_dark_t = custom_cal.get("dark_t", cur_dark_t)
+                cur_diff_t = custom_cal.get("diff_t", cur_diff_t)
+                cur_ladder_t = custom_cal.get("ladder_t", cur_ladder_t)
+                cur_fault_pct = custom_cal.get("fault_pct", cur_fault_pct)
+                cur_curve_3pt = custom_cal.get("fault_curve_3pt")
+                cur_px_per_cm = max(1, cur_right_gate_x - cur_left_gate_x) / max(0.1, float(_gate_dist_cm))
+                base_gray = custom_cal.get("base_gray")
+            elif not is_first_video and auto_calib_flag:
+                try:
+                    v_cal = self.auto_engine.auto_calibrate_from_video(cap, num_bg_samples=28)
+                    cur_rx, cur_ry, cur_rw, cur_rh = v_cal["rx"], v_cal["ry"], v_cal["rw"], v_cal["rh"]
+                    cur_left_gate_x, cur_right_gate_x = v_cal["left_gate_x"], v_cal["right_gate_x"]
+                    cur_dark_t = v_cal["calib_dark_thresh"]
+                    cur_diff_t = v_cal["calib_diff_thresh"]
+                    cur_ladder_t = v_cal["calib_ladder_thresh"]
+                    cur_fault_pct = v_cal["calib_fault_Ratio"]
+                    cur_curve_3pt = v_cal.get("fault_curve_3pt")
+                    cur_px_per_cm = max(1, cur_right_gate_x - cur_left_gate_x) / max(0.1, float(_gate_dist_cm))
+                    base_gray = v_cal.get("roi_bg")
+                except Exception as e:
+                    logger.debug("Per-video auto-calib fallback for %s: %s", video_name, e)
+            elif is_first_video and isinstance(getattr(self, "saved_geometry", None), dict):
+                cur_curve_3pt = self.saved_geometry.get("fault_curve_3pt")
+
+            v_rx = min(max(0, cur_rx), fw - 10)
+            v_ry = min(max(0, cur_ry), fh - 10)
+            v_rw = min(cur_rw, fw - v_rx)
+            v_rh = min(cur_rh, fh - v_ry)
+
+            if base_gray is None and is_first_video:
+                cached_bg = getattr(self, "_cached_first_video_bg", None)
+                if (
+                    cached_bg is not None
+                    and cached_bg[0] == video_path
+                    and cached_bg[1] == (v_rx, v_ry, v_rw, v_rh)
+                    and cached_bg[2] is not None
+                ):
+                    base_gray = cached_bg[2]
+
+            faded_bg_template = cv2.addWeighted(first_frame, 0.22, np.full_like(first_frame, 255), 0.78, 0)
+            if base_gray is None or base_gray.shape[:2] != (v_rh, v_rw):
+                base_gray = self._compute_clean_background(cap, v_rx, v_ry, v_rw, v_rh, num_samples=28)
+            if base_gray is None:
+                cap.release()
+                self.update_row_status(uid, "Error (BG)")
+                self.increment_progress(total_videos)
+                return
+
+            gate_min_x = v_rx + 10
+            gate_max_x = max(gate_min_x + 41, v_rx + v_rw - 10)
+            left_gate_x = min(max(gate_min_x, int(cur_left_gate_x)), gate_max_x - 41)
+            right_gate_x = min(max(left_gate_x + 41, int(cur_right_gate_x)), gate_max_x)
+            if right_gate_x <= left_gate_x + 40:
+                left_gate_x = gate_min_x
+                right_gate_x = max(left_gate_x + 41, gate_max_x)
+            cur_px_per_cm = max(1, right_gate_x - left_gate_x) / max(0.1, float(_gate_dist_cm))
+            dark_t, diff_t = cur_dark_t, cur_diff_t
+            ladder_t, fault_pct = cur_ladder_t, cur_fault_pct
+            px_per_cm = cur_px_per_cm
+
+            fault_y_local = int(v_rh * (fault_pct / 100.0))
+            zone_width = (right_gate_x - left_gate_x) / 3.0
+            z1_boundary = left_gate_x + zone_width
+            z2_boundary = left_gate_x + 2.0 * zone_width
+            v_roi_data = (
+                v_rx, v_ry, v_rw, v_rh,
+                left_gate_x, right_gate_x,
+                dark_t, diff_t,
+                ladder_t, fault_pct,
+                z_active, kin_active,
+                dip_cooldown_sec, dip_min_dist_px,
+                _gate_dist_cm, px_per_cm,
+                *roi_data[16:],
+            )
+
+            rung_pts = self.auto_engine.extract_rung_keypoints(base_gray, max(10, fault_y_local - 12), ladder_t)
+            if cur_curve_3pt is None:
+                cur_curve_3pt = self.auto_engine.fit_static_fault_curve_3pt(
+                    base_gray, max(10, fault_y_local - 15), ladder_t, rung_pts=rung_pts
+                )
+            base_fault_curve_1d = build_curved_fault_from_3pt(v_rw, v_rh, fault_y_local, cur_curve_3pt)
+            ladder_mask = self._create_ladder_mask(base_gray, ladder_t, fault_y_local=base_fault_curve_1d)
+            inv_ladder_mask = cv2.bitwise_not(ladder_mask)
+            base_smooth_static = cv2.GaussianBlur(base_gray, (3, 3), 0)
+            bg_grad_static = cv2.morphologyEx(base_smooth_static, cv2.MORPH_GRADIENT, self.kernel_grad_3)
+            static_blemish_base = cv2.dilate(
+                (((base_smooth_static <= min(215, dark_t + 8)) | (bg_grad_static >= 16)).astype(np.uint8) * 255),
+                self.kernel_small,
+                iterations=1,
+            ) > 0
+
+            kalman = MouseKalmanTracker() if use_kalman else None
+            elastic_tracker = ElasticLadderTracker(base_gray, inv_ladder_mask, rung_pts, base_fault_curve_1d) if use_kalman else None
+            last_bbox_local = None
+            bbox_miss_count = 0
+
+            stride_pad = 35 * (frame_stride - 1)
+            left_gate_min_loc = max(0, (left_gate_x - 60) - v_rx)
+            left_gate_max_loc = min(v_rw, (left_gate_x + 220 + stride_pad) - v_rx)
+            right_gate_min_loc = max(0, (right_gate_x - 220 - stride_pad) - v_rx)
+            right_gate_max_loc = min(v_rw, (right_gate_x + 60) - v_rx)
+
+            master_roi_canvas = np.full((v_rh, v_rw, 3), 255, dtype=np.uint8)
+            current_run_roi = np.full((v_rh, v_rw, 3), 255, dtype=np.uint8)
+
+            state = None
+
+            def set_state(new_state, sec_val=0.0, detail=""):
+                nonlocal state
+                if state != new_state:
+                    state = new_state
+                    extra = f" — {detail}" if detail else ""
+                    self.log(f"   [{video_name} | #{animal_id}] STATE -> {new_state} ({sec_val:.2f}s){extra}")
+                    self.update_row_status(uid, f"{new_state} ({sec_val:.1f}s)")
+
+            # Initialize 3-Run Protocol Lifecycle
+            set_state("WAIT_FOR_RUN_1", 0.0, "Waiting for Run #1 at Left Gate...")
+
+            run_count = 0
+            start_time = 0.0
+            last_seen_time = 0.0
+            last_run_end_sec = -999.0
+            run_direction = 1.0  # In L->R protocol, direction is strictly Forward (+1.0)
+
+            dip_events = []
+            in_any_dip_event = False
+            last_any_dip_sec = -999.0
+
+            freeze_events = []
+            micro_hesitation_events = []
+            current_still_sec = 0.0
+            in_freeze_event = False
+            current_freeze_start_sec = 0.0
+            current_freeze_x = 0
+            current_freeze_y_top = 0
+            prev_mouse_x = None
+
+            trajectory = []
+            session_trajectory = []
+            zone_moving_times = [0.0, 0.0, 0.0]
+            video_runs_list = []
+
+            # Memory-safe reader buffer (always reset VideoCapture to frame 0 before starting reader)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            reader = AsyncVideoReader(cap, v_rx, v_ry, v_rw, v_rh, stride=frame_stride, queue_size=16)
+
+            try:
+                while self.is_running:
+                    item_pack = reader.read()
+                    if item_pack is None:
+                        break
+
+                    frame_idx, frame, crop = item_pack
+                    current_sec = frame_idx / fps
+
+                    # 1. Kapu elő-ellenőrzés (Bal kapu VAGY Kétirányú módban Jobb kapu is)
+                    if state.startswith("WAIT_FOR_RUN_"):
+                        if elastic_tracker is not None and (frame_idx % 8 == 0):
+                            crop_gray_pre = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                            elastic_tracker.update(crop_gray_pre, mouse_bbox_local=None, force_update=True)
+                        ref_bg_gate = elastic_tracker.cached_warped_bg if elastic_tracker is not None else base_gray
+                        ref_inv_gate = elastic_tracker.cached_warped_inv_ladder if elastic_tracker is not None else inv_ladder_mask
+
+                        start_gate_bonus = 110 if (run_count == 0 and current_sec <= 2.5 and not video_runs_list) else 0
+                        eff_left_max_loc = min(v_rw, left_gate_max_loc + start_gate_bonus)
+                        left_has_motion = self._quick_check_start_gate(
+                            crop, ref_bg_gate, ref_inv_gate, left_gate_min_loc, eff_left_max_loc, dark_t, diff_t
+                        )
+                        right_has_motion = False
+                        if bidirectional and not lock_lr:
+                            right_has_motion = self._quick_check_start_gate(
+                                crop, ref_bg_gate, ref_inv_gate, right_gate_min_loc, right_gate_max_loc, dark_t, diff_t
+                            )
+                        if not (left_has_motion or right_has_motion):
+                            continue
+
+                    # Elastic rung tracking update
+                    crop_gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+                    if elastic_tracker is not None:
+                        active_base_gray, active_inv_ladder, active_fault_target = elastic_tracker.update(
+                            crop_gray, mouse_bbox_local=(last_bbox_local if state.startswith("RUNNING_") else None)
+                        )
+                        active_base_smooth = (
+                            base_smooth_static if active_base_gray is base_gray
+                            else cv2.GaussianBlur(active_base_gray, (3, 3), 0)
+                        )
+                        active_fault_scalar = int(np.median(active_fault_target))
+                    else:
+                        active_base_gray = base_gray
+                        active_inv_ladder = inv_ladder_mask
+                        active_fault_target = base_fault_curve_1d
+                        active_base_smooth = base_smooth_static
+                        active_fault_scalar = int(np.median(base_fault_curve_1d))
+
+                    # Global experimenter occlusion filter (rejects frames where human torso/arms block the camera)
+                    torso_top_chk = max(12, min(v_rh, int(active_fault_scalar) - 6))
+                    upper_diff_chk = cv2.subtract(active_base_gray[:torso_top_chk, :], crop_gray[:torso_top_chk, :])
+                    upper_fg_pixels = int(np.count_nonzero(
+                        (upper_diff_chk > max(24, diff_t)) & (crop_gray[:torso_top_chk, :] < min(145, dark_t + 15))
+                    ))
+                    human_occluded = upper_fg_pixels > max(58000, int(v_rw * torso_top_chk * 0.18))
+
+                    # Stationary & Kalman-velocity-predicted rescue bbox (only during active run)
+                    previous_bbox_local = last_bbox_local if state.startswith("RUNNING_") else None
+                    if (
+                        previous_bbox_local is not None
+                        and kalman is not None
+                        and kalman.initialized
+                        and state.startswith("RUNNING_")
+                    ):
+                        pred_pos = kalman.predict_next(dt_frames=frame_stride * max(1, bbox_miss_count + 1))
+                        if pred_pos is not None:
+                            lbx, lby, lbw, lbh = previous_bbox_local
+                            pred_loc_cx = pred_pos[0] - v_rx
+                            cur_loc_cx = lbx + lbw // 2
+                            shift_x = int(np.clip(pred_loc_cx - cur_loc_cx, -45, 45))
+                            new_bx = int(np.clip(lbx + shift_x, 0, max(0, v_rw - lbw)))
+                            previous_bbox_local = (new_bx, lby, lbw, lbh)
+                    active_static_blemish = static_blemish_base if active_base_gray is base_gray else None
+
+                    ai_max_age_frames = max(12, frame_stride * 12)
+                    if human_occluded:
+                        mouse_detected, final_mouse_mask, bbox, skin_idx_map = False, None, None, None
+                    else:
+                        mouse_detected, final_mouse_mask, bbox, skin_idx_map = self._detect_mouse_on_crop(
+                            crop, active_base_gray, active_inv_ladder, v_rw, v_rh, dark_t, diff_t,
+                            fault_y_local=active_fault_target, stream_id=uid, frame_idx=frame_idx,
+                            ai_max_age=ai_max_age_frames, previous_bbox=previous_bbox_local,
+                            base_smooth_cached=active_base_smooth, return_skin=True, use_yolo=use_yolo_fusion,
+                            gray_raw_cached=crop_gray, static_blemish_cached=active_static_blemish
+                        )
+
+                    mask_area = cv2.countNonZero(final_mouse_mask) if (mouse_detected and final_mouse_mask is not None) else 0
+                    if bbox is not None and (mask_area > 54000 or bbox[2] > max(640, int(v_rw * 0.45))):
+                        mouse_detected, final_mouse_mask, bbox, mask_area = False, None, None, 0
+                    eff_kalman_dt = frame_stride * max(1, bbox_miss_count + 1)
+
+                    mouse_x_global = None
+                    mouse_y_center_global = None
+                    mouse_y_top_global = v_ry
+
+                    if mouse_detected and bbox is not None and mask_area >= 1200:
+                        x_c, y_c, w_c, h_c = bbox
+                        torso_top_lim = max(12, min(v_rh, int(active_fault_scalar) - 6))
+                        upper_slice = final_mouse_mask[:torso_top_lim, x_c:min(v_rw, x_c + w_c)]
+                        col_h = np.sum(upper_slice > 0, axis=0)
+                        max_h_c = int(np.max(col_h)) if col_h.size > 0 else 0
+                        thick_c = np.where(col_h >= max(8, int(max_h_c * 0.34)))[0]
+                        if len(thick_c) >= 8:
+                            t_c0, t_c1 = int(thick_c[0]), int(thick_c[-1]) + 1
+                            ys_t, xs_t = np.where(upper_slice[:, t_c0:t_c1] > 0)
+                            if len(xs_t) > 0:
+                                raw_gx = int(round(v_rx + x_c + t_c0 + float(np.mean(xs_t))))
+                                raw_gy = int(round(v_ry + float(np.mean(ys_t))))
+                            else:
+                                raw_gx = v_rx + x_c + (t_c0 + t_c1) // 2
+                                raw_gy = v_ry + y_c + (h_c // 2)
+                        else:
+                            raw_gx = v_rx + x_c + (w_c // 2)
+                            raw_gy = v_ry + y_c + (h_c // 2)
+
+                        # Single-frame teleportation jump guard during active runs
+                        dt_jump = max(0.016, current_sec - last_seen_time)
+                        if (
+                            state.startswith("RUNNING_")
+                            and prev_mouse_x is not None
+                            and dt_jump < 1.5
+                            and abs(raw_gx - prev_mouse_x) > max(360, int(750 * dt_jump))
+                        ):
+                            mouse_detected = False
+                            mask_area = 0
+                            bbox_miss_count += 1
+                            if bbox_miss_count > max(4, frame_stride * 4):
+                                last_bbox_local = None
+                        else:
+                            last_bbox_local = bbox
+                            bbox_miss_count = 0
+                            if kalman is not None and state.startswith("RUNNING_"):
+                                mouse_x_global, mouse_y_center_global = kalman.update(raw_gx, raw_gy, dt_frames=eff_kalman_dt)
+                            else:
+                                mouse_x_global, mouse_y_center_global = raw_gx, raw_gy
+                            mouse_y_top_global = v_ry + y_c
+                            session_trajectory.append((mouse_x_global, mouse_y_center_global, current_sec))
+                    else:
+                        bbox_miss_count += 1
+                        if bbox_miss_count > max(4, frame_stride * 4):
+                            last_bbox_local = None
+
+                    # ──────────────────────────────────────────────────────────
+                    # RUN LIFECYCLE (SUPPORTS BOTH L->R AND BIDIRECTIONAL R->L)
+                    # ──────────────────────────────────────────────────────────
+                    if state.startswith("WAIT_FOR_RUN_"):
+                        target_run_num = int(state.split("_")[-1])
+                        if (current_sec - last_run_end_sec >= 1.5) and mouse_detected and mouse_x_global is not None and mask_area >= 2000:
+                            start_bonus_px = 110 if (target_run_num == 1 and current_sec <= 2.5 and not video_runs_list) else 0
+                            at_left_start = (left_gate_x <= mouse_x_global <= left_gate_x + 220 + stride_pad + start_bonus_px)
+                            at_right_start = (
+                                bidirectional and not lock_lr
+                                and (right_gate_x - 220 - stride_pad <= mouse_x_global <= right_gate_x)
+                            )
+                            if at_left_start or at_right_start:
+                                run_count = target_run_num
+                                run_direction = 1.0 if at_left_start else -1.0
+                                dir_tag = "L->R" if run_direction > 0 else "R->L"
+                                if kalman is not None:
+                                    kalman.reset(mouse_x_global, mouse_y_center_global)
+                                set_state(f"RUNNING_{run_count}", current_sec, f"Run #{run_count} ({dir_tag}) started...")
+                                start_time = current_sec
+                                last_seen_time = current_sec
+                                current_run_roi.fill(255)
+
+                                dip_events = []
+                                in_any_dip_event = False
+                                last_any_dip_sec = -999.0
+
+                                freeze_events = []
+                                micro_hesitation_events = []
+                                current_still_sec = 0.0
+                                in_freeze_event = False
+                                current_freeze_start_sec = current_sec
+                                current_freeze_x = mouse_x_global
+                                current_freeze_y_top = mouse_y_top_global
+                                prev_mouse_x = mouse_x_global
+
+                                trajectory = [(mouse_x_global, mouse_y_center_global, current_sec)]
+                                zone_moving_times = [0.0, 0.0, 0.0]
+
+                    elif state.startswith("RUNNING_"):
+                        if mouse_detected and mouse_x_global is not None and mask_area >= 1800:
+                            step_dt = max(0.0, current_sec - last_seen_time)
+                            last_seen_time = current_sec
+
+                            trajectory.append((mouse_x_global, mouse_y_center_global, current_sec))
+                            if step_dt < 0.5:
+                                if mouse_x_global < z1_boundary:
+                                    zone_moving_times[0] += step_dt
+                                elif mouse_x_global < z2_boundary:
+                                    zone_moving_times[1] += step_dt
+                                else:
+                                    zone_moving_times[2] += step_dt
+
+                            paint_mask = cv2.morphologyEx(final_mouse_mask, cv2.MORPH_CLOSE, self.kernel_fill)
+                            cv2.copyTo(cv2.min(current_run_roi, crop), paint_mask, current_run_roi)
+
+                            valid_ladder_bounds = (
+                                max(0, left_gate_x - v_rx),
+                                min(v_rw, right_gate_x - v_rx),
+                            )
+                            gray_eff_track = (
+                                np.clip(crop_gray.astype(np.float32) - 1.8 * skin_idx_map, 0, 255).astype(np.uint8)
+                                if skin_idx_map is not None else crop_gray
+                            )
+                            # Átadjuk a tényleges run_direction-t (+1.0 vagy -1.0)
+                            is_dip, dip_x_loc, dip_y_loc, dip_aspect, dip_depth, dip_meta = self._check_real_dip_below_line(
+                                final_mouse_mask, active_fault_target, crop=crop, bbox=bbox,
+                                previous_bbox=previous_bbox_local, inv_ladder_mask=active_inv_ladder,
+                                move_dir=run_direction, return_meta=True, skin_map=skin_idx_map,
+                                valid_x_bounds=valid_ladder_bounds, base_gray=active_base_gray,
+                                gray=crop_gray, gray_eff=gray_eff_track, stream_id=uid,
+                                frame_idx=frame_idx, ai_max_age=ai_max_age_frames
+                            )
+
+                            if is_dip:
+                                dip_code = dip_meta.get("dlc_code", "PAW")
+                                dip_part = dip_meta.get("dlc_part", "MELLSŐ LÁB (Lábhiba)")
+                                dip_x_glob = v_rx + dip_x_loc
+                                dip_y_glob = v_ry + dip_y_loc
+
+                                body_left_glob = v_rx + bbox[0]
+                                body_width_px = max(25, bbox[2])
+                                torso_left_glob = v_rx + dip_meta.get("torso_left_x", bbox[0])
+                                torso_width_px = max(22, dip_meta.get("torso_width", bbox[2]))
+
+                                eff_cooldown = max(0.32, float(dip_cooldown_sec))
+                                eff_min_dist = max(18, int(dip_min_dist_px))
+                                peak_score = (
+                                    (60.0 if dip_code == "PAW" else (10.0 if dip_code == "NOSE" else 0.0))
+                                    + float(dip_depth)
+                                    + 0.15 * float(dip_meta.get("paw_skin_score", 0.0))
+                                )
+
+                                dip_fc_arr = (
+                                    active_fault_target if isinstance(active_fault_target, np.ndarray)
+                                    else np.full(v_rw, active_fault_scalar, dtype=np.int32)
+                                )
+                                fault_y_here = float(v_ry + dip_fc_arr[int(np.clip(dip_x_loc, 0, len(dip_fc_arr) - 1))])
+                                candidate_event = {
+                                    "x": dip_x_glob,
+                                    "y": dip_y_glob,
+                                    "sec": current_sec,
+                                    "dip_aspect": dip_aspect,
+                                    "dip_depth": dip_depth,
+                                    "dip_depth_mm": dip_depth_mm(dip_depth, cur_px_per_cm),
+                                    "px_per_cm": float(cur_px_per_cm),
+                                    "body_left_x": body_left_glob,
+                                    "body_width": body_width_px,
+                                    "torso_left_x": torso_left_glob,
+                                    "torso_width": torso_width_px,
+                                    "rel_pos_norm": dip_meta.get("rel_pos_norm", 0.5),
+                                    "paw_skin_score": dip_meta.get("paw_skin_score", 0.0),
+                                    "head_pitch_down": dip_meta.get("head_pitch_down", False),
+                                    "move_dir": run_direction,
+                                    "anatomy": dip_meta.get("anatomy"),
+                                    "roi_offset": (v_rx, v_ry),
+                                    "fault_y_at_dip": fault_y_here,
+                                    "fault_curve_poly": fit_poly_from_fault_curve(dip_fc_arr, v_rx, v_ry, fw),
+                                    "frame_buf": None,
+                                    "valid": True,
+                                    "save_crop": True,
+                                    "dlc_part": dip_part,
+                                    "dlc_code": dip_code,
+                                    "dlc_subcode": dip_meta.get(
+                                        "dlc_subcode",
+                                        DLCAddonManager.resolve_limb_subtype(dip_code, dip_part)
+                                    ),
+                                    "_peak_score": peak_score,
+                                }
+
+                                merge_into_prev = False
+                                if dip_events:
+                                    prev_ev = dip_events[-1]
+                                    dt_prev = current_sec - prev_ev["sec"]
+                                    dt_active = current_sec - last_any_dip_sec
+                                    dx_prev = abs(dip_x_glob - prev_ev["x"])
+                                    if (
+                                        in_any_dip_event
+                                        or (dt_active < eff_cooldown)
+                                        or (dx_prev < max(50, int(eff_min_dist * 1.5)) and dt_prev < max(2.5, eff_cooldown * 4.0))
+                                    ):
+                                        merge_into_prev = True
+
+                                if merge_into_prev:
+                                    in_any_dip_event = True
+                                    last_any_dip_sec = current_sec
+                                    if peak_score > dip_events[-1].get("_peak_score", -999.0):
+                                        candidate_event["frame_buf"] = encode_frame_compressed(frame)
+                                        dip_events[-1] = candidate_event
+                                else:
+                                    in_any_dip_event = True
+                                    last_any_dip_sec = current_sec
+                                    candidate_event["frame_buf"] = encode_frame_compressed(frame)
+                                    dip_events.append(candidate_event)
+                            else:
+                                in_any_dip_event = False
+
+                            # Stillness & micro-hesitation detector
+                            if prev_mouse_x is not None:
+                                if abs(mouse_x_global - prev_mouse_x) < (2.5 * frame_stride):
+                                    if current_still_sec == 0.0:
+                                        current_freeze_start_sec = current_sec
+                                        current_freeze_x = mouse_x_global
+                                        current_freeze_y_top = mouse_y_top_global
+                                    current_still_sec += step_dt
+
+                                    if current_still_sec >= 0.30 and not in_freeze_event:
+                                        in_freeze_event = True
+                                else:
+                                    if in_freeze_event:
+                                        f_dur = current_sec - current_freeze_start_sec
+                                        freeze_events.append((
+                                            current_freeze_start_sec, current_sec, f_dur,
+                                            current_freeze_x, current_freeze_y_top
+                                        ))
+                                    elif 0.08 <= current_still_sec < 0.30:
+                                        micro_hesitation_events.append((
+                                            current_freeze_start_sec, current_sec, current_still_sec,
+                                            current_freeze_x, current_freeze_y_top
+                                        ))
+                                    current_still_sec = 0.0
+                                    in_freeze_event = False
+                            prev_mouse_x = mouse_x_global
+
+                            gate_span_x = max(80, right_gate_x - left_gate_x)
+                            if run_direction >= 0:
+                                max_prog = max(pt[0] for pt in trajectory) - left_gate_x
+                                backed_out = (mouse_x_global < left_gate_x - 30) and (max_prog < 0.35 * gate_span_x)
+                            else:
+                                max_prog = right_gate_x - min(pt[0] for pt in trajectory)
+                                backed_out = (mouse_x_global > right_gate_x + 30) and (max_prog < 0.35 * gate_span_x)
+                            if backed_out:
+                                set_state(
+                                    f"WAIT_FOR_RUN_{run_count}",
+                                    current_sec,
+                                    f"Mouse backed out before crossing (prog={int(max_prog)}px). Waiting for Run #{run_count}..."
+                                )
+                                continue
+
+                            # Célba érés ellenőrzése iránytól függően:
+                            if run_direction >= 0:
+                                mouse_front_edge_x = v_rx + bbox[0] + bbox[2]
+                                reached_goal = (mouse_x_global >= right_gate_x - 25) or (
+                                    mouse_front_edge_x >= right_gate_x and mouse_x_global >= right_gate_x - 130
+                                )
+                            else:
+                                mouse_front_edge_x = v_rx + bbox[0]
+                                reached_goal = (mouse_x_global <= left_gate_x + 25) or (
+                                    mouse_front_edge_x <= left_gate_x and mouse_x_global <= left_gate_x + 130
+                                )
+
+                            if reached_goal:
+                                if in_freeze_event:
+                                    f_dur = current_sec - current_freeze_start_sec
+                                    freeze_events.append((
+                                        current_freeze_start_sec, current_sec, f_dur,
+                                        current_freeze_x, current_freeze_y_top
+                                    ))
+                                    in_freeze_event = False
+                                    current_still_sec = 0.0
+                                end_time = current_sec
+                                transit_time = end_time - start_time
+
+                                traj_xs_chk = [pt[0] for pt in trajectory]
+                                traj_span_x = (max(traj_xs_chk) - min(traj_xs_chk)) if traj_xs_chk else 0
+                                gate_span_x = max(80, right_gate_x - left_gate_x)
+                                mid_x_lo = left_gate_x + 0.25 * gate_span_x
+                                mid_x_hi = right_gate_x - 0.25 * gate_span_x
+                                mid_pts_cnt = sum(1 for x_p in traj_xs_chk if mid_x_lo <= x_p <= mid_x_hi)
+                                valid_crossing = (
+                                    transit_time > 0.4
+                                    and len(trajectory) >= 4
+                                    and traj_span_x >= 0.40 * gate_span_x
+                                    and mid_pts_cnt >= 2
+                                )
+
+                                if valid_crossing:
+                                    np.minimum(master_roi_canvas, current_run_roi, out=master_roi_canvas)
+
+                                    # --- GAUSS-SIMÍTOTT TRAJEKTÓRIA A KINEMATIKÁHOZ ÉS JERK-HÖZ ---
+                                    n_pts = len(trajectory)
+                                    raw_xs = np.array([pt[0] for pt in trajectory], dtype=np.float64)
+                                    raw_ys = np.array([pt[1] for pt in trajectory], dtype=np.float64)
+                                    raw_ts = np.array([pt[2] for pt in trajectory], dtype=np.float64)
+
+                                    if n_pts >= 5:
+                                        g_kernel = np.array([0.06, 0.24, 0.40, 0.24, 0.06], dtype=np.float64)
+                                        sm_xs = np.convolve(np.pad(raw_xs, (2, 2), mode="edge"), g_kernel, mode="valid")
+                                        sm_ys = np.convolve(np.pad(raw_ys, (2, 2), mode="edge"), g_kernel, mode="valid")
+                                    else:
+                                        sm_xs, sm_ys = raw_xs, raw_ys
+
+                                    path_len_px = 0.0
+                                    max_speed_px_s = 0.0
+                                    step_speeds_cm_s = []
+                                    step_dts = []
+
+                                    for i in range(1, n_pts):
+                                        step_d = float(np.hypot(sm_xs[i] - sm_xs[i - 1], sm_ys[i] - sm_ys[i - 1]))
+                                        step_t = float(raw_ts[i] - raw_ts[i - 1])
+                                        path_len_px += step_d
+                                        if step_t > 0.001:
+                                            spd = step_d / step_t
+                                            if spd > max_speed_px_s:
+                                                max_speed_px_s = spd
+                                            step_speeds_cm_s.append(spd / max(0.01, px_per_cm))
+                                            step_dts.append(step_t)
+
+                                    # A sebességgörbén még egy 3-pontos simítást végzünk a 2. és 3. derivált (Jerk) előtt
+                                    if len(step_speeds_cm_s) >= 5:
+                                        vel_arr = np.convolve(
+                                            np.pad(step_speeds_cm_s, (1, 1), mode="edge"),
+                                            np.array([0.25, 0.50, 0.25]), mode="valid"
+                                        )
+                                    else:
+                                        vel_arr = np.array(step_speeds_cm_s, dtype=np.float64)
+
+                                    avg_speed_px_s = (path_len_px / transit_time) if transit_time > 0 else 0.0
+                                    path_len_cm = path_len_px / max(0.01, px_per_cm)
+                                    avg_speed_cm_s = avg_speed_px_s / max(0.01, px_per_cm)
+                                    max_speed_cm_s = max_speed_px_s / max(0.01, px_per_cm)
+
+                                    if len(vel_arr) >= 4:
+                                        vel_mean = float(np.mean(vel_arr))
+                                        vel_std = float(np.std(vel_arr))
+                                        vel_cv = float(vel_std / max(1e-4, vel_mean))
+                                    else:
+                                        vel_cv = 0.0
+
+                                    if len(vel_arr) >= 6:
+                                        accels = []
+                                        for k in range(1, len(vel_arr)):
+                                            dt_a = 0.5 * (step_dts[k - 1] + step_dts[k])
+                                            if dt_a > 1e-4:
+                                                accels.append(((vel_arr[k] - vel_arr[k - 1]) / dt_a, dt_a))
+                                        jerks = []
+                                        for k in range(1, len(accels)):
+                                            accel_curr, dt_curr = accels[k]
+                                            accel_prev, dt_prev = accels[k - 1]
+                                            dt_j = 0.5 * (dt_curr + dt_prev)
+                                            if dt_j > 1e-4:
+                                                jerks.append(abs(accel_curr - accel_prev) / dt_j)
+                                        ref_jerk = max(100.0, float(np.mean(vel_arr) * 80.0))
+                                        mean_jerk = float(np.median(jerks)) if jerks else 0.0
+                                        jerk_score = float(np.clip((mean_jerk / ref_jerk) * 35.0, 0.0, 100.0))
+                                    else:
+                                        jerk_score = 0.0
+
+                                    if len(trajectory) >= 5:
+                                        ys_traj = np.array([pt[1] for pt in trajectory], dtype=np.float32)
+                                        half_w = min(3, (len(ys_traj) - 1) // 2)
+                                        win_k = 2 * half_w + 1
+                                        ys_pad = np.pad(ys_traj, (half_w, half_w), mode="edge")
+                                        smooth_y = np.convolve(ys_pad, np.ones(win_k, dtype=np.float32) / win_k, mode="valid")
+                                        postural_sway_px = float(np.std(ys_traj - smooth_y[:len(ys_traj)]))
+                                    else:
+                                        postural_sway_px = 0.0
+
+                                    full_clean_canvas = np.full_like(first_frame, 255)
+                                    full_clean_canvas[v_ry:v_ry + v_rh, v_rx:v_rx + v_rw] = current_run_roi
+
+                                    video_runs_list.append({
+                                        "run_num": run_count,
+                                        "direction": "FORWARD" if run_direction >= 0 else "REVERSE",
+                                        "start_time": start_time,
+                                        "end_time": end_time,
+                                        "transit_time": transit_time,
+                                        "clean_canvas_buf": encode_frame_compressed(full_clean_canvas),
+                                        "dips": list(dip_events),
+                                        "freezes": list(freeze_events),
+                                        "micro_hesitations": list(micro_hesitation_events),
+                                        "vel_cv": vel_cv,
+                                        "jerk_score": jerk_score,
+                                        "postural_sway_px": postural_sway_px,
+                                        "trajectory": list(trajectory),
+                                        "zone_times": list(zone_moving_times),
+                                        "path_len_px": path_len_px,
+                                        "avg_speed_px_s": avg_speed_px_s,
+                                        "max_speed_px_s": max_speed_px_s,
+                                        "path_len_cm": path_len_cm,
+                                        "avg_speed_cm_s": avg_speed_cm_s,
+                                        "max_speed_cm_s": max_speed_cm_s
+                                    })
+
+                                    paw_cnt_live = sum(1 for d_ev in dip_events if d_ev.get("dlc_code") == "PAW")
+                                    nose_cnt_live = sum(1 for d_ev in dip_events if d_ev.get("dlc_code") == "NOSE")
+                                    self.log(
+                                        f"   ✔ [#{animal_id}] Run #{run_count} ({'L->R' if run_direction >= 0 else 'R->L'}) DONE: "
+                                        f"Time={transit_time:.2f}s | PawFaults={paw_cnt_live} | Explorations={nose_cnt_live} | "
+                                        f"Speed={avg_speed_cm_s:.1f} cm/s"
+                                    )
+
+                                    last_run_end_sec = current_sec
+                                    if run_count >= target_runs:
+                                        set_state("SESSION_COMPLETED", current_sec, f"All {target_runs} protocol runs reached!")
+                                        break
+                                    else:
+                                        next_target = run_count + 1
+                                        set_state(f"WAIT_FOR_RUN_{next_target}", current_sec, f"Run #{run_count} completed. Waiting for Run #{next_target}{' (any gate)' if (bidirectional and not lock_lr) else ' at Left Gate'}...")
+                                else:
+                                    set_state(
+                                        f"WAIT_FOR_RUN_{run_count}",
+                                        current_sec,
+                                        f"Ignored false/aborted trigger ({transit_time:.2f}s, span={traj_span_x}px). Waiting for Run #{run_count}..."
+                                    )
+                        else:
+                            # If a false start occurred at the gate and no mouse is seen for > 4.0s without advancing onto the ladder, reset to WAIT_FOR_RUN_{run_count}
+                            if (current_sec - last_seen_time) > 4.0:
+                                traj_xs_chk = [pt[0] for pt in trajectory]
+                                traj_span_x = (max(traj_xs_chk) - min(traj_xs_chk)) if traj_xs_chk else 0
+                                if len(trajectory) < 12 or traj_span_x < 0.25 * max(80, right_gate_x - left_gate_x):
+                                    set_state(
+                                        f"WAIT_FOR_RUN_{run_count}",
+                                        current_sec,
+                                        f"Aborted start reset after {current_sec - last_seen_time:.1f}s inactivity. Waiting for Run #{run_count}..."
+                                    )
+
+            finally:
+                reader.stop()
+                cap.release()
+                self.hybrid_locator.reset_stream(uid)
+
+            if state and state.startswith("RUNNING_"):
+                self.log(
+                    f"   ⚠ [{video_name} | #{animal_id}] Video ended while Run #{run_count} was still in progress "
+                    f"(started at {start_time:.2f}s, last seen at {last_seen_time:.2f}s; incomplete run discarded)."
+                )
+
+            if not self.is_running:
+                return
+
+            master_white_canvas = np.full_like(first_frame, 255)
+            master_white_canvas[v_ry:v_ry + v_rh, v_rx:v_rx + v_rw] = master_roi_canvas
+
+            with lock:
+                if not self.is_running:
+                    return
+                self.pending_results.append({
+                    "uid": uid,
+                    "video_name": video_name,
+                    "animal_id": animal_id,
+                    "safe_id": safe_id,
+                    "output_dir": output_dir,
+                    "first_frame_buf": encode_frame_compressed(first_frame),
+                    "faded_bg_buf": encode_frame_compressed(faded_bg_template),
+                    "master_white_buf": encode_frame_compressed(master_white_canvas),
+                    "roi_data": v_roi_data,
+                    "runs": video_runs_list,
+                    "session_trajectory": session_trajectory
+                })
+
+            self.update_row_status(uid, f"Done ({len(video_runs_list)} runs)")
+            self.increment_progress(total_videos)
+
+    # ==========================================================================
+    # INTERACTIVE DIP & POSE INSPECTOR (MODERN SCIENTIFIC THEME)
+    # ==========================================================================
+    def open_review_window(self):
+        P = self.PALETTE
+        rev_win = tk.Toplevel(self.root)
+        rev_win.title(f"{APP_NAME} — {self.tr('review_title')}")
+        try:
+            sw = rev_win.winfo_screenwidth()
+            sh = rev_win.winfo_screenheight()
+            rw_init = min(1240, max(740, sw - 60))
+            rh_init = min(820, max(580, sh - 80))
+            rev_win.geometry(f"{rw_init}x{rh_init}")
+        except tk.TclError:
+            rev_win.geometry("1240x820")
+        rev_win.minsize(680, 520)
+        rev_win.configure(bg=P["bg_main"])
+        rev_win.transient(self.root)
+        rev_win.grab_set()
+        rev_win.lift()
+        rev_win.focus_force()
+
+        top_banner = tk.Frame(rev_win, bg=P["bg_card"], padx=18, pady=8, highlightthickness=1, highlightbackground=P["border"])
+        top_banner.pack(side="top", fill="x")
+        lbl_rev_help = tk.Label(
+            top_banner,
+            text=self.tr("review_banner_help"),
+            bg=P["bg_card"], fg=P["text_muted"], font=(self.ui_font, 9),
+            anchor="w", justify="left"
+        )
+        lbl_rev_help.pack(anchor="w", fill="x")
+
+        # Pack bottom_bar at side="bottom" FIRST so Export button is never clipped!
+        bottom_bar = tk.Frame(rev_win, bg=P["bg_main"], padx=16, pady=8)
+        bottom_bar.pack(side="bottom", fill="x")
+
+        body = tk.Frame(rev_win, bg=P["bg_main"], padx=16, pady=10)
+        body.pack(side="top", fill="both", expand=True)
+
+        left_outer, left_panel, _, _ = self._create_section_card(
+            body, self.tr("events_table_title"), P["blue"], self.tr("badge_events")
+        )
+        left_outer.pack_propagate(False)
+
+        cols = ("ego", "run", "sec", "part", "valid", "save")
+        dip_tree = ttk.Treeview(left_panel, columns=cols, show="headings", height=10, selectmode="browse")
+        dip_tree.heading("ego", text=self.tr("col_rev_id"))
+        dip_tree.heading("run", text=self.tr("col_rev_run"))
+        dip_tree.heading("sec", text=self.tr("col_rev_sec"))
+        dip_tree.heading("part", text=self.tr("col_rev_part"))
+        dip_tree.heading("valid", text=self.tr("col_rev_valid"))
+        dip_tree.heading("save", text=self.tr("col_rev_save"))
+
+        dip_tree.column("ego", width=60, minwidth=45, anchor="center")
+        dip_tree.column("run", width=55, minwidth=40, anchor="center")
+        dip_tree.column("sec", width=65, minwidth=50, anchor="center")
+        dip_tree.column("part", width=155, minwidth=95, anchor="center")
+        dip_tree.column("valid", width=85, minwidth=60, anchor="center")
+        dip_tree.column("save", width=65, minwidth=45, anchor="center")
+        dip_tree.pack(side="left", fill="both", expand=True)
+
+        sb = ttk.Scrollbar(left_panel, orient="vertical", command=dip_tree.yview)
+        sb.pack(side="right", fill="y")
+        dip_tree.configure(yscrollcommand=sb.set)
+
+        last_dip_tree_w = [0]
+
+        def _on_dip_tree_configure(event=None):
+            tw = dip_tree.winfo_width()
+            if tw <= 60 or abs(tw - last_dip_tree_w[0]) < 4:
+                return
+            last_dip_tree_w[0] = tw
+            avail = max(300, tw - 4)
+            w_ego = max(48, int(avail * 0.12))
+            w_run = max(44, int(avail * 0.11))
+            w_sec = max(54, int(avail * 0.13))
+            w_val = max(64, int(avail * 0.17))
+            w_sav = max(48, int(avail * 0.12))
+            w_prt = max(95, avail - w_ego - w_run - w_sec - w_val - w_sav)
+            dip_tree.column("ego", width=w_ego)
+            dip_tree.column("run", width=w_run)
+            dip_tree.column("sec", width=w_sec)
+            dip_tree.column("part", width=w_prt)
+            dip_tree.column("valid", width=w_val)
+            dip_tree.column("save", width=w_sav)
+
+        dip_tree.bind("<Configure>", _on_dip_tree_configure)
+
+        right_outer, right_panel, _, _ = self._create_section_card(
+            body, self.tr("inspector_canvas_title"), P["teal"], self.tr("badge_inspector")
+        )
+        right_outer.pack_propagate(False)
+
+        # Pack ctrl_box at side="bottom" FIRST so inspector buttons are never pushed off by canvas!
+        ctrl_box = tk.Frame(right_panel, bg=P["bg_card"])
+        ctrl_box.pack(side="bottom", fill="x")
+
+        canvas_view = tk.Canvas(right_panel, bg=P["bg_main"], highlightthickness=0, cursor="crosshair")
+        canvas_view.pack(side="top", fill="both", expand=True, pady=(0, 8))
+
+        dip_lookup = {}
+        ordered_iids = []
+        item_counter = 0
+        for res in self.pending_results:
+            for r in res["runs"]:
+                for d in r["dips"]:
+                    iid = f"dip_{item_counter}"
+                    item_counter += 1
+                    ordered_iids.append(iid)
+                    dip_lookup[iid] = (res, r, d)
+                    val_str = self.tr("val_valid") if d["valid"] else self.tr("val_ignored")
+                    save_str = self.tr("val_yes") if d["save_crop"] else self.tr("val_no")
+                    dip_tree.insert(
+                        "", "end", iid=iid,
+                        values=(
+                            f"#{res['animal_id']}",
+                            f"#{r['run_num']}",
+                            f"{d['sec']:.2f}s",
+                            d.get("dlc_part", "MANCS (Lábhiba)"),
+                            val_str,
+                            save_str
+                        )
+                    )
+
+        current_iid = [None]
+        photo_ref = [None]
+
+        view_state = {
+            "zoom": 1.0,
+            "cx": 0.5,
+            "cy": 0.5,
+            "drag_start": None
+        }
+
+        def render_preview(iid=None):
+            if not rev_win.winfo_exists():
+                return
+            if iid is None:
+                iid = current_iid[0]
+            if not iid or iid not in dip_lookup:
+                return
+            res, _, d = dip_lookup[iid]
+            rx, ry, rw, rh, _, _, _, _, _, fault_pct, *_ = res["roi_data"]
+            fault_y_glob = ry + int(rh * (fault_pct / 100.0))
+
+            raw_frame = decode_frame_compressed(d["frame_buf"])
+            if raw_frame is None:
+                return
+            disp = raw_frame.copy()
+            fh, fw = disp.shape[:2]
+
+            if d.get("fault_curve_poly") is not None:
+                f_curve = eval_fault_curve_poly_local(d["fault_curve_poly"], fw, fh)
+                xs_c = np.linspace(0, fw - 1, 72, dtype=np.int32)
+                pts_c = np.array([[int(x), int(f_curve[int(x)])] for x in xs_c], dtype=np.int32)
+                cv2.polylines(disp, [pts_c.reshape(-1, 1, 2)], False, (0, 0, 255), 2, cv2.LINE_AA)
+            elif "fault_y_at_dip" in d:
+                fy_d = int(round(d["fault_y_at_dip"]))
+                cv2.line(disp, (rx, fy_d), (rx + rw, fy_d), (0, 0, 255), 2)
+            else:
+                cv2.line(disp, (rx, fault_y_glob), (rx + rw, fault_y_glob), (0, 0, 255), 2)
+
+            anat = d.get("anatomy")
+            ox, oy = d.get("roi_offset", (rx, ry))
+            if anat is not None:
+                self._draw_rodent_skeleton(disp, anat, offset_x=ox, offset_y=oy)
+
+            part_str = d.get("dlc_part", "MANCS (Lábhiba)")
+            dx, dy = int(d["x"]), int(d["y"])
+
+            if d["valid"]:
+                cv2.circle(disp, (dx, dy), 18, (0, 0, 255), 3)
+                status_str = f"VALID ({d['sec']:.2f}s) -> [{part_str}]"
+                if d["save_crop"]:
+                    status_str += " [SNAPSHOT]"
+                cv2.putText(disp, status_str, (25, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+            else:
+                cv2.circle(disp, (dx, dy), 18, (128, 128, 128), 2)
+                cv2.putText(
+                    disp, f"IGNORED ({d['sec']:.2f}s) [{part_str}]",
+                    (25, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (160, 160, 160), 2
+                )
+
+            z = view_state["zoom"]
+            if z > 1.01:
+                vw = max(40.0, fw / z)
+                vh = max(30.0, fh / z)
+                cx_px = view_state["cx"] * fw
+                cy_px = view_state["cy"] * fh
+                x1 = int(np.clip(cx_px - vw / 2.0, 0, max(0, fw - vw)))
+                y1 = int(np.clip(cy_px - vh / 2.0, 0, max(0, fh - vh)))
+                view_state["cx"] = (x1 + vw / 2.0) / float(fw)
+                view_state["cy"] = (y1 + vh / 2.0) / float(fh)
+                disp = disp[y1:y1 + int(vh), x1:x1 + int(vw)]
+
+            cw = max(120, canvas_view.winfo_width())
+            ch = max(100, canvas_view.winfo_height())
+            scale = min(cw / float(disp.shape[1]), ch / float(disp.shape[0]))
+            tw = max(10, int(disp.shape[1] * scale))
+            th = max(10, int(disp.shape[0] * scale))
+
+            resized = cv2.resize(disp, (tw, th), interpolation=cv2.INTER_LINEAR)
+            if tw >= 250 and th >= 45:
+                cv2.rectangle(resized, (8, th - 32), (240, th - 8), (18, 22, 28), -1)
+                cv2.putText(resized, f"Zoom: {z:.2f}x (Wheel / Drag)", (15, th - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (16, 185, 129), 1)
+
+            ok, buf = cv2.imencode(".ppm", resized)
+            if ok:
+                photo = tk.PhotoImage(data=buf.tobytes())
+                photo_ref[0] = photo
+                canvas_view.delete("all")
+                canvas_view.create_image(cw // 2, ch // 2, image=photo, anchor="center")
+
+        def on_canvas_wheel(event):
+            if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+                factor = 1.25
+            else:
+                factor = 1.0 / 1.25
+
+            old_z = view_state["zoom"]
+            new_z = float(np.clip(old_z * factor, 1.0, 8.0))
+            if abs(new_z - old_z) > 1e-3:
+                cw = max(1, canvas_view.winfo_width())
+                ch = max(1, canvas_view.winfo_height())
+                rel_x = (event.x / float(cw)) - 0.5
+                rel_y = (event.y / float(ch)) - 0.5
+                view_state["cx"] = float(np.clip(view_state["cx"] + rel_x * (1.0 / old_z - 1.0 / new_z), 0.05, 0.95))
+                view_state["cy"] = float(np.clip(view_state["cy"] + rel_y * (1.0 / old_z - 1.0 / new_z), 0.05, 0.95))
+                view_state["zoom"] = new_z
+                render_preview()
+
+        def on_canvas_drag_start(event):
+            view_state["drag_start"] = (event.x, event.y, view_state["cx"], view_state["cy"])
+
+        def on_canvas_drag_move(event):
+            if view_state["drag_start"] is None or view_state["zoom"] <= 1.01:
+                return
+            sx, sy, scx, scy = view_state["drag_start"]
+            cw = max(1, canvas_view.winfo_width())
+            ch = max(1, canvas_view.winfo_height())
+            dx_norm = (event.x - sx) / float(cw * view_state["zoom"])
+            dy_norm = (event.y - sy) / float(ch * view_state["zoom"])
+            view_state["cx"] = float(np.clip(scx - dx_norm, 0.05, 0.95))
+            view_state["cy"] = float(np.clip(scy - dy_norm, 0.05, 0.95))
+            render_preview()
+
+        def reset_zoom(event=None):
+            iid = current_iid[0]
+            if iid and iid in dip_lookup:
+                _, _, d = dip_lookup[iid]
+                raw = decode_frame_compressed(d["frame_buf"])
+                if raw is not None:
+                    fh, fw = raw.shape[:2]
+                    view_state["cx"] = d["x"] / float(fw)
+                    view_state["cy"] = d["y"] / float(fh)
+            else:
+                view_state["cx"], view_state["cy"] = 0.5, 0.5
+            view_state["zoom"] = 1.0
+            render_preview()
+            return "break"
+
+        def zoom_to_dip(factor=2.4):
+            iid = current_iid[0]
+            if iid and iid in dip_lookup:
+                _, _, d = dip_lookup[iid]
+                raw = decode_frame_compressed(d["frame_buf"])
+                if raw is not None:
+                    fh, fw = raw.shape[:2]
+                    view_state["cx"] = d["x"] / float(fw)
+                    view_state["cy"] = d["y"] / float(fh)
+            view_state["zoom"] = factor if view_state["zoom"] < 1.5 else 1.0
+            render_preview()
+            return "break"
+
+        rev_canvas_cfg = {"w": 0, "h": 0, "after_id": None}
+
+        def _on_rev_canvas_configure(event):
+            if abs(event.width - rev_canvas_cfg["w"]) < 2 and abs(event.height - rev_canvas_cfg["h"]) < 2:
+                return
+            rev_canvas_cfg["w"] = event.width
+            rev_canvas_cfg["h"] = event.height
+            if rev_canvas_cfg["after_id"] is not None:
+                try:
+                    rev_win.after_cancel(rev_canvas_cfg["after_id"])
+                except tk.TclError:
+                    pass
+            rev_canvas_cfg["after_id"] = rev_win.after(16, render_preview)
+
+        canvas_view.bind("<MouseWheel>", on_canvas_wheel)
+        canvas_view.bind("<Button-4>", on_canvas_wheel)
+        canvas_view.bind("<Button-5>", on_canvas_wheel)
+        canvas_view.bind("<ButtonPress-1>", on_canvas_drag_start)
+        canvas_view.bind("<B1-Motion>", on_canvas_drag_move)
+        canvas_view.bind("<ButtonPress-3>", on_canvas_drag_start)
+        canvas_view.bind("<B3-Motion>", on_canvas_drag_move)
+        canvas_view.bind("<Configure>", _on_rev_canvas_configure)
+
+        def update_tree_row(iid):
+            res, r, d = dip_lookup[iid]
+            val_str = self.tr("val_valid") if d["valid"] else self.tr("val_ignored")
+            save_str = self.tr("val_yes") if d["save_crop"] else self.tr("val_no")
+            dip_tree.item(
+                iid,
+                values=(
+                    f"#{res['animal_id']}",
+                    f"#{r['run_num']}",
+                    f"{d['sec']:.2f}s",
+                    d.get("dlc_part", "MANCS (Lábhiba)"),
+                    val_str,
+                    save_str
+                )
+            )
+
+        def on_select(event=None):
+            sel = dip_tree.selection()
+            if not sel:
+                return
+            iid = sel[0]
+            current_iid[0] = iid
+            _, _, d = dip_lookup[iid]
+            raw = decode_frame_compressed(d["frame_buf"])
+            if raw is not None:
+                fh, fw = raw.shape[:2]
+                view_state["cx"] = d["x"] / float(fw)
+                view_state["cy"] = d["y"] / float(fh)
+            render_preview(iid)
+
+        def step_selection(delta):
+            if not ordered_iids:
+                return
+            curr = current_iid[0]
+            if curr in ordered_iids:
+                idx = ordered_iids.index(curr)
+                new_idx = max(0, min(len(ordered_iids) - 1, idx + delta))
+            else:
+                new_idx = 0
+            target = ordered_iids[new_idx]
+            dip_tree.selection_set(target)
+            dip_tree.focus(target)
+            dip_tree.see(target)
+            on_select()
+
+        def hotkey_toggle_valid(event=None):
+            iid = current_iid[0]
+            if not iid:
+                return
+            _, _, d = dip_lookup[iid]
+            d["valid"] = not d["valid"]
+            if not d["valid"]:
+                d["save_crop"] = False
+            update_tree_row(iid)
+            render_preview(iid)
+            return "break"
+
+        def hotkey_cycle_part(event=None):
+            iid = current_iid[0]
+            if not iid:
+                return
+            _, _, d = dip_lookup[iid]
+            subcode = DLCAddonManager.resolve_limb_subtype(
+                d.get("dlc_code", "PAW"),
+                d.get("dlc_part", "MELLSŐ LÁB (Lábhiba)"),
+                d.get("dlc_subcode"),
+            )
+            if subcode == "FOREPAW":
+                d["dlc_code"] = "PAW"
+                d["dlc_subcode"] = "HINDPAW"
+                d["dlc_part"] = "HÁTSÓ LÁB (Lábhiba)"
+            elif subcode == "HINDPAW":
+                d["dlc_code"] = "NOSE"
+                d["dlc_subcode"] = "NOSE"
+                d["dlc_part"] = "ORR (Exploráció)"
+            elif subcode == "NOSE":
+                d["dlc_code"] = "HIND_TAIL"
+                d["dlc_subcode"] = "HIND_TAIL"
+                d["dlc_part"] = "FAROK (Billenés)"
+            else:
+                d["dlc_code"] = "PAW"
+                d["dlc_subcode"] = "FOREPAW"
+                d["dlc_part"] = "MELLSŐ LÁB (Lábhiba)"
+            update_tree_row(iid)
+            render_preview(iid)
+            return "break"
+
+        def set_part_forepaw(event=None):
+            iid = current_iid[0]
+            if not iid:
+                return "break"
+            _, _, d = dip_lookup[iid]
+            d["dlc_code"] = "PAW"
+            d["dlc_subcode"] = "FOREPAW"
+            d["dlc_part"] = "MELLSŐ LÁB (Lábhiba)"
+            d["valid"] = True
+            update_tree_row(iid)
+            render_preview(iid)
+            return "break"
+
+        def set_part_hindpaw(event=None):
+            iid = current_iid[0]
+            if not iid:
+                return "break"
+            _, _, d = dip_lookup[iid]
+            d["dlc_code"] = "PAW"
+            d["dlc_subcode"] = "HINDPAW"
+            d["dlc_part"] = "HÁTSÓ LÁB (Lábhiba)"
+            d["valid"] = True
+            update_tree_row(iid)
+            render_preview(iid)
+            return "break"
+
+        def set_part_nose(event=None):
+            iid = current_iid[0]
+            if not iid:
+                return "break"
+            _, _, d = dip_lookup[iid]
+            d["dlc_code"] = "NOSE"
+            d["dlc_subcode"] = "NOSE"
+            d["dlc_part"] = "ORR (Exploráció)"
+            d["valid"] = True
+            update_tree_row(iid)
+            render_preview(iid)
+            return "break"
+
+        def set_part_tail(event=None):
+            iid = current_iid[0]
+            if not iid:
+                return "break"
+            _, _, d = dip_lookup[iid]
+            d["dlc_code"] = "HIND_TAIL"
+            d["dlc_subcode"] = "HIND_TAIL"
+            d["dlc_part"] = "FAROK (Billenés)"
+            d["valid"] = True
+            update_tree_row(iid)
+            render_preview(iid)
+            return "break"
+
+        def on_canvas_shift_click(event):
+            iid = current_iid[0]
+            if not iid or iid not in dip_lookup:
+                return
+            _, _, d = dip_lookup[iid]
+            raw_frame = decode_frame_compressed(d["frame_buf"])
+            if raw_frame is None:
+                return
+            fh, fw = raw_frame.shape[:2]
+
+            cw = max(120, canvas_view.winfo_width())
+            ch = max(100, canvas_view.winfo_height())
+            z = view_state["zoom"]
+            if z > 1.01:
+                vw = max(40.0, fw / z)
+                vh = max(30.0, fh / z)
+                cx_px = view_state["cx"] * fw
+                cy_px = view_state["cy"] * fh
+                x1 = int(np.clip(cx_px - vw / 2.0, 0, max(0, fw - vw)))
+                y1 = int(np.clip(cy_px - vh / 2.0, 0, max(0, fh - vh)))
+                disp_w, disp_h = int(vw), int(vh)
+            else:
+                x1, y1 = 0, 0
+                disp_w, disp_h = fw, fh
+
+            scale = min(cw / float(disp_w), ch / float(disp_h))
+            tw = max(10, int(disp_w * scale))
+            th = max(10, int(disp_h * scale))
+            img_left = (cw - tw) / 2.0
+            img_top = (ch - th) / 2.0
+
+            rx = event.x - img_left
+            ry = event.y - img_top
+            if 0 <= rx < tw and 0 <= ry < th:
+                orig_x = int(np.clip(x1 + rx / scale, 0, fw - 1))
+                orig_y = int(np.clip(y1 + ry / scale, 0, fh - 1))
+                d["x"] = orig_x
+                d["y"] = orig_y
+                d["manual_relocated"] = True
+                d["valid"] = True
+                update_tree_row(iid)
+                render_preview(iid)
+
+        def hotkey_toggle_save(event=None):
+            iid = current_iid[0]
+            if not iid:
+                return
+            _, _, d = dip_lookup[iid]
+            d["save_crop"] = not d["save_crop"]
+            if d["save_crop"]:
+                d["valid"] = True
+            update_tree_row(iid)
+            render_preview(iid)
+            return "break"
+
+        quick_btn_row = tk.Frame(ctrl_box, bg=P["bg_panel"], pady=5, padx=6)
+        quick_btn_row.pack(fill="x")
+
+        btn_r_prev = ttk.Button(quick_btn_row, text=self.tr("btn_prev"), command=lambda: step_selection(-1), style="Ghost.TButton")
+        ToolTip(btn_r_prev, lambda: self.tr("tt_rev_prev"))
+
+        btn_r_next = ttk.Button(quick_btn_row, text=self.tr("btn_next"), command=lambda: step_selection(1), style="Ghost.TButton")
+        ToolTip(btn_r_next, lambda: self.tr("tt_rev_next"))
+
+        btn_r_valid = ttk.Button(quick_btn_row, text=self.tr("btn_toggle_valid"), command=hotkey_toggle_valid, style="SoftRed.TButton")
+        ToolTip(btn_r_valid, lambda: self.tr("tt_rev_valid"))
+
+        btn_r_part = ttk.Button(quick_btn_row, text=self.tr("btn_cycle_part"), command=hotkey_cycle_part, style="Teal.TButton")
+        ToolTip(btn_r_part, lambda: self.tr("tt_rev_part"))
+
+        btn_r_zoom = ttk.Button(quick_btn_row, text="2.5× [Z]", command=lambda: zoom_to_dip(2.5), style="Ghost.TButton")
+        ToolTip(btn_r_zoom, lambda: self.tr("tt_rev_zoom"))
+
+        btn_r_reset = ttk.Button(quick_btn_row, text="1.0× [R]", command=reset_zoom, style="Ghost.TButton")
+        ToolTip(btn_r_reset, lambda: self.tr("tt_rev_reset"))
+
+        btn_r_crop = ttk.Button(quick_btn_row, text=self.tr("btn_toggle_crop"), command=hotkey_toggle_save, style="Primary.TButton")
+        ToolTip(btn_r_crop, lambda: self.tr("tt_rev_crop"))
+
+        rev_qbtn_mode = [None]
+
+        def _apply_rev_qbtn_layout(mode):
+            if rev_qbtn_mode[0] == mode:
+                return
+            rev_qbtn_mode[0] = mode
+            all_qbtns = (btn_r_prev, btn_r_next, btn_r_valid, btn_r_part, btn_r_zoom, btn_r_reset, btn_r_crop)
+            for b in all_qbtns:
+                b.grid_forget()
+            if mode == "1row":
+                for c in range(7):
+                    quick_btn_row.grid_columnconfigure(c, weight=1)
+                for idx, b in enumerate(all_qbtns):
+                    b.grid(row=0, column=idx, sticky="ew", padx=2, pady=0)
+            else:
+                for c in range(4):
+                    quick_btn_row.grid_columnconfigure(c, weight=1)
+                for c in range(4, 7):
+                    quick_btn_row.grid_columnconfigure(c, weight=0)
+                btn_r_prev.grid(row=0, column=0, sticky="ew", padx=2, pady=(0, 3))
+                btn_r_next.grid(row=0, column=1, sticky="ew", padx=2, pady=(0, 3))
+                btn_r_valid.grid(row=0, column=2, sticky="ew", padx=2, pady=(0, 3))
+                btn_r_part.grid(row=0, column=3, sticky="ew", padx=2, pady=(0, 3))
+                btn_r_zoom.grid(row=1, column=0, sticky="ew", padx=2)
+                btn_r_reset.grid(row=1, column=1, sticky="ew", padx=2)
+                btn_r_crop.grid(row=1, column=2, columnspan=2, sticky="ew", padx=2)
+
+        _apply_rev_qbtn_layout("2row")
+
+        direct_part_row = tk.Frame(ctrl_box, bg=P["bg_panel"], pady=4, padx=6)
+        direct_part_row.pack(fill="x", pady=(2, 0))
+
+        part_btns_line = tk.Frame(direct_part_row, bg=P["bg_panel"])
+        part_btns_line.pack(fill="x")
+
+        tk.Label(
+            part_btns_line, text=self.tr("rev_quick_part_lbl"),
+            bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")
+        ).pack(side="left", padx=(0, 6))
+
+        btn_dp_fore = ttk.Button(part_btns_line, text=self.tr("rev_fore_btn"), command=set_part_forepaw, style="Ghost.TButton")
+        btn_dp_fore.pack(side="left", fill="x", expand=True, padx=2)
+        ToolTip(btn_dp_fore, lambda: self.tr("tt_rev_fore"))
+
+        btn_dp_hind = ttk.Button(part_btns_line, text=self.tr("rev_hind_btn"), command=set_part_hindpaw, style="Ghost.TButton")
+        btn_dp_hind.pack(side="left", fill="x", expand=True, padx=2)
+        ToolTip(btn_dp_hind, lambda: self.tr("tt_rev_hind"))
+
+        btn_dp_nose = ttk.Button(part_btns_line, text=self.tr("rev_nose_btn"), command=set_part_nose, style="Ghost.TButton")
+        btn_dp_nose.pack(side="left", fill="x", expand=True, padx=2)
+        ToolTip(btn_dp_nose, lambda: self.tr("tt_rev_nose"))
+
+        btn_dp_tail = ttk.Button(part_btns_line, text=self.tr("rev_tail_btn"), command=set_part_tail, style="Ghost.TButton")
+        btn_dp_tail.pack(side="left", fill="x", expand=True, padx=2)
+        ToolTip(btn_dp_tail, lambda: self.tr("tt_rev_tail"))
+
+        tk.Label(
+            direct_part_row, text=self.tr("rev_shift_hint"),
+            bg=P["bg_panel"], fg=P["cyan"], font=(self.ui_font, 8), anchor="w"
+        ).pack(fill="x", pady=(3, 0))
+
+        rev_layout_state = {"mode": None, "last_w": 0}
+
+        def _apply_rev_body_layout(mode, win_w):
+            left_w = min(530, max(350, int(win_w * 0.42)))
+            if rev_layout_state["mode"] != mode:
+                rev_layout_state["mode"] = mode
+                left_outer.grid_forget()
+                right_outer.grid_forget()
+                if mode == "split":
+                    body.grid_rowconfigure(0, weight=1, minsize=260)
+                    body.grid_rowconfigure(1, weight=0, minsize=0)
+                    body.grid_columnconfigure(0, weight=0, minsize=left_w)
+                    body.grid_columnconfigure(1, weight=1, minsize=340)
+                    left_outer.config(width=left_w)
+                    left_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 10), pady=0)
+                    right_outer.grid(row=0, column=1, sticky="nsew", padx=0, pady=0)
+                else:
+                    body.grid_rowconfigure(0, weight=2, minsize=175)
+                    body.grid_rowconfigure(1, weight=3, minsize=250)
+                    body.grid_columnconfigure(0, weight=1, minsize=280)
+                    body.grid_columnconfigure(1, weight=0, minsize=0)
+                    left_outer.config(width=max(280, win_w - 32))
+                    left_outer.grid(row=0, column=0, sticky="nsew", padx=0, pady=(0, 8))
+                    right_outer.grid(row=1, column=0, sticky="nsew", padx=0, pady=0)
+            elif mode == "split":
+                cur_min = body.grid_columnconfigure(0).get("minsize", 0)
+                if abs(left_w - cur_min) >= 6:
+                    body.grid_columnconfigure(0, weight=0, minsize=left_w)
+                    left_outer.config(width=left_w)
+
+        _apply_rev_body_layout("split", 1240)
+
+        def _on_rev_win_configure(event=None):
+            if event is not None and event.widget is not rev_win:
+                return
+            w = rev_win.winfo_width()
+            if w <= 100 or abs(w - rev_layout_state["last_w"]) < 4:
+                return
+            rev_layout_state["last_w"] = w
+            lbl_rev_help.config(wraplength=max(260, w - 40))
+
+            target_mode = rev_layout_state["mode"] or "split"
+            if target_mode == "split" and w < 860:
+                target_mode = "stacked"
+            elif target_mode == "stacked" and w >= 890:
+                target_mode = "split"
+            _apply_rev_body_layout(target_mode, w)
+
+            right_avail_w = (w - 32) if target_mode == "stacked" else (w - min(530, max(350, int(w * 0.42))) - 44)
+            if rev_qbtn_mode[0] == "1row" and right_avail_w < 760:
+                _apply_rev_qbtn_layout("2row")
+            elif rev_qbtn_mode[0] == "2row" and right_avail_w >= 790:
+                _apply_rev_qbtn_layout("1row")
+
+        rev_win.bind("<Configure>", _on_rev_win_configure)
+
+        canvas_view.bind("<Shift-Button-1>", on_canvas_shift_click)
+
+        dip_tree.bind("<<TreeviewSelect>>", on_select)
+        if ordered_iids:
+            dip_tree.selection_set(ordered_iids[0])
+            dip_tree.focus(ordered_iids[0])
+            rev_win.after(80, on_select)
+
+        def save_to_training_db():
+            target_dir = os.path.join(self.output_base_dir, "DLC_Tanitokepek_Export")
+            n_exp = self.dlc_addon.export_training_dataset(self.pending_results, target_dir)
+            messagebox.showinfo(
+                APP_NAME,
+                self.tr("msg_rev_exported", n=n_exp, path=target_dir),
+                parent=rev_win
+            )
+
+        btn_r_train = ttk.Button(
+            bottom_bar, text=self.tr("rev_save_train_btn"),
+            command=save_to_training_db, style="Teal.TButton"
+        )
+        btn_r_train.pack(side="left")
+        ToolTip(btn_r_train, lambda: self.tr("rev_save_train_tt"))
+
+        def confirm_and_close(event=None):
+            try:
+                rev_win.grab_release()
+            except (tk.TclError, RuntimeError) as e:
+                logger.debug("Review window grab release skipped: %s", e)
+            rev_win.destroy()
+            self.finalize_and_export_all()
+
+        for k in ("<Up>", "<Left>"):
+            rev_win.bind(k, lambda e: (step_selection(-1), "break")[1])
+        for k in ("<Down>", "<Right>"):
+            rev_win.bind(k, lambda e: (step_selection(1), "break")[1])
+        for k in ("<a>", "<A>"):
+            rev_win.bind(k, lambda e: step_selection(-1))
+        for k in ("<d>", "<D>"):
+            rev_win.bind(k, lambda e: step_selection(1))
+        for k in ("<space>", "<Delete>", "<BackSpace>", "<x>", "<X>"):
+            rev_win.bind(k, hotkey_toggle_valid)
+        for k in ("<t>", "<T>"):
+            rev_win.bind(k, hotkey_cycle_part)
+        for k in ("1", "<m>", "<M>"):
+            rev_win.bind(k, set_part_forepaw)
+        for k in ("2", "<h>", "<H>"):
+            rev_win.bind(k, set_part_hindpaw)
+        for k in ("3", "<o>", "<O>"):
+            rev_win.bind(k, set_part_nose)
+        for k in ("4", "<f>", "<F>"):
+            rev_win.bind(k, set_part_tail)
+        for k in ("<s>", "<S>"):
+            rev_win.bind(k, hotkey_toggle_save)
+        for k in ("<z>", "<Z>"):
+            rev_win.bind(k, lambda e: zoom_to_dip(2.5))
+        for k in ("<r>", "<R>"):
+            rev_win.bind(k, reset_zoom)
+        rev_win.bind("<Return>", confirm_and_close)
+
+        btn_r_export = ttk.Button(
+            bottom_bar, text=self.tr("btn_confirm_export"),
+            command=confirm_and_close, style="Emerald.TButton"
+        )
+        btn_r_export.pack(side="right")
+        ToolTip(btn_r_export, lambda: self.tr("tt_rev_export"))
+
+        rev_win.protocol("WM_DELETE_WINDOW", confirm_and_close)
+
+    def open_hotpad_review_window(self):
+        if hpe is None:
+            self.finalize_and_export_all()
+            return
+        P = self.PALETTE
+        rev_win = tk.Toplevel(self.root)
+        rev_win.title(f"{APP_NAME} — {self.tr('hp_review_title')}")
+        try:
+            sw = rev_win.winfo_screenwidth()
+            sh = rev_win.winfo_screenheight()
+            rev_win.geometry(f"{min(1240, max(760, sw - 60))}x{min(820, max(580, sh - 80))}")
+        except tk.TclError:
+            rev_win.geometry("1240x820")
+        rev_win.minsize(700, 520)
+        rev_win.configure(bg=P["bg_main"])
+        rev_win.transient(self.root)
+        rev_win.grab_set()
+        rev_win.lift()
+        rev_win.focus_force()
+
+        top_banner = tk.Frame(rev_win, bg=P["bg_card"], padx=18, pady=8, highlightthickness=1, highlightbackground=P["border"])
+        top_banner.pack(side="top", fill="x")
+        tk.Label(
+            top_banner, text=self.tr("hp_review_banner"),
+            bg=P["bg_card"], fg=P["text_muted"], font=(self.ui_font, 9), anchor="w", justify="left"
+        ).pack(anchor="w", fill="x")
+
+        bottom_bar = tk.Frame(rev_win, bg=P["bg_main"], padx=16, pady=8)
+        bottom_bar.pack(side="bottom", fill="x")
+
+        body = tk.Frame(rev_win, bg=P["bg_main"], padx=16, pady=10)
+        body.pack(side="top", fill="both", expand=True)
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=5)
+        body.grid_columnconfigure(1, weight=7)
+
+        left_outer, left_panel, _, _ = self._create_section_card(
+            body, self.tr("events_table_title"), P["blue"], self.tr("badge_events")
+        )
+        left_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+
+        # Per-subject t0 control bar
+        t0_bar = tk.Frame(left_panel, bg=P["bg_panel"], padx=8, pady=6, highlightthickness=1, highlightbackground=P["border"])
+        t0_bar.pack(side="top", fill="x", pady=(0, 8))
+
+        hotpad_results = [r for r in self.pending_results if r.get("mode") == "hotpad"]
+        if not hotpad_results:
+            rev_win.destroy()
+            self.finalize_and_export_all()
+            return
+
+        subj_names = [f"#{r['animal_id']} ({r['video_name']})" for r in hotpad_results]
+        var_subj = tk.StringVar(value=subj_names[0])
+        var_t0_info = tk.StringVar(value="")
+
+        tk.Label(t0_bar, text=self.tr("hp_t0_label"), bg=P["bg_panel"], fg=P["text_muted"], font=(self.ui_font, 8, "bold")).pack(side="left", padx=(0, 6))
+        combo_subj = ttk.Combobox(t0_bar, textvariable=var_subj, values=subj_names, state="readonly", width=22)
+        combo_subj.pack(side="left", padx=(0, 6))
+        lbl_t0_val = tk.Label(t0_bar, textvariable=var_t0_info, bg=P["bg_panel"], fg=P["emerald"], font=(self.mono_font, 9, "bold"))
+        lbl_t0_val.pack(side="left", padx=(0, 6))
+
+        cols = ("ego", "type", "start", "end", "dur", "valid")
+        ev_tree = ttk.Treeview(left_panel, columns=cols, show="headings", height=12, selectmode="browse")
+        for col_k, tr_k, w_c in [
+            ("ego", "hp_col_id", 75),
+            ("type", "hp_col_type", 130),
+            ("start", "hp_col_start", 75),
+            ("end", "hp_col_end", 75),
+            ("dur", "hp_col_dur", 65),
+            ("valid", "hp_col_valid", 80),
+        ]:
+            ev_tree.heading(col_k, text=self.tr(tr_k))
+            ev_tree.column(col_k, width=w_c, minwidth=50, anchor="center")
+        ev_tree.pack(side="left", fill="both", expand=True)
+
+        sb = ttk.Scrollbar(left_panel, orient="vertical", command=ev_tree.yview)
+        sb.pack(side="right", fill="y")
+        ev_tree.configure(yscrollcommand=sb.set)
+
+        right_outer, right_panel, _, _ = self._create_section_card(
+            body, self.tr("inspector_canvas_title"), P["teal"], self.tr("badge_inspector")
+        )
+        right_outer.grid(row=0, column=1, sticky="nsew")
+
+        ctrl_box = tk.Frame(right_panel, bg=P["bg_card"])
+        ctrl_box.pack(side="bottom", fill="x")
+        canvas_view = tk.Canvas(right_panel, bg=P["bg_main"], highlightthickness=0, cursor="crosshair")
+        canvas_view.pack(side="top", fill="both", expand=True, pady=(0, 8))
+
+        ev_lookup = {}
+        ordered_iids = []
+        current_iid = [None]
+        showing_t0_frame = [False]
+        photo_ref = [None]
+
+        def active_subject_res():
+            idx = subj_names.index(var_subj.get()) if var_subj.get() in subj_names else 0
+            return hotpad_results[idx]
+
+        def refresh_t0_label():
+            r_cur = active_subject_res()
+            sm_cur = r_cur.get("summary") or {}
+            at_txt = ""
+            if sm_cur.get("animal_time_s") is not None:
+                at_txt = f" | Állat ideje: {sm_cur['animal_time_s']:.2f}s ({sm_cur.get('animal_time_source', '')})"
+            var_t0_info.set(f"t0={r_cur['t0_sec']:.2f}s | {r_cur['measured_duration_s']:.2f}s{at_txt}")
+
+        def rebuild_tree(select_iid=None):
+            ev_tree.delete(*ev_tree.get_children())
+            ev_lookup.clear()
+            ordered_iids.clear()
+            cnt = 0
+            for res in hotpad_results:
+                for ev in res.get("events", []):
+                    iid = f"hp_{cnt}"
+                    cnt += 1
+                    ordered_iids.append(iid)
+                    ev_lookup[iid] = (res, ev)
+                    lbl_t = ev["type_label_hu"] if self.lang == "hu" else ev["type_label_en"]
+                    val_str = self.tr("val_valid") if ev.get("valid", True) else self.tr("val_ignored")
+                    ev_tree.insert(
+                        "", "end", iid=iid,
+                        values=(f"#{res['animal_id']}", lbl_t, f"{ev['start_rel_s']:.2f}s", f"{ev['end_rel_s']:.2f}s", f"{ev['duration_s']:.2f}s", val_str)
+                    )
+            if select_iid and select_iid in ev_lookup:
+                ev_tree.selection_set(select_iid)
+                ev_tree.focus(select_iid)
+                ev_tree.see(select_iid)
+                current_iid[0] = select_iid
+            elif ordered_iids:
+                ev_tree.selection_set(ordered_iids[0])
+                ev_tree.focus(ordered_iids[0])
+                current_iid[0] = ordered_iids[0]
+            else:
+                current_iid[0] = None
+                showing_t0_frame[0] = True
+            refresh_t0_label()
+
+        def render_preview():
+            if not rev_win.winfo_exists():
+                return
+            if showing_t0_frame[0] or not current_iid[0] or current_iid[0] not in ev_lookup:
+                res = active_subject_res()
+                raw = hpe.decode_frame_jpg(res.get("t0_frame_buf"))
+                if raw is None:
+                    return
+                disp = raw.copy()
+                hpe.draw_topview_skeleton(disp, res.get("t0_keypoints"))
+                bx, by, bw, bh = res.get("plate_bbox", (0, 0, disp.shape[1], disp.shape[0]))
+                cv2.rectangle(disp, (bx, by), (bx + bw, by + bh), (16, 185, 129), 2)
+                cv2.putText(
+                    disp, f"ID #{res['animal_id']} | t0 START = {res['t0_sec']:.2f}s (Timer 0.00s)",
+                    (24, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (16, 255, 160), 2
+                )
+            else:
+                res, ev = ev_lookup[current_iid[0]]
+                raw = hpe.decode_frame_jpg(ev.get("frame_buf"))
+                if raw is None:
+                    return
+                disp = raw.copy()
+                hpe.draw_topview_skeleton(disp, ev.get("keypoints"))
+                col = hpe.EVENT_COLORS_BGR.get(ev["type_code"], (0, 200, 255)) if ev.get("valid", True) else (150, 150, 150)
+                st_tag = "VALID" if ev.get("valid", True) else "IGNORED"
+                lbl_t = ev["type_label_en"] if self.lang == "en" else ev["type_code"]
+                cv2.putText(
+                    disp,
+                    f"ID #{res['animal_id']} | {st_tag} | {lbl_t} ({ev['start_rel_s']:.2f}s - {ev['end_rel_s']:.2f}s)",
+                    (24, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.78, col, 2
+                )
+
+            cw = max(120, canvas_view.winfo_width())
+            ch = max(100, canvas_view.winfo_height())
+            scale = min(cw / float(disp.shape[1]), ch / float(disp.shape[0]))
+            tw = max(10, int(disp.shape[1] * scale))
+            th = max(10, int(disp.shape[0] * scale))
+            resized = cv2.resize(disp, (tw, th), interpolation=cv2.INTER_LINEAR)
+            ok, buf = cv2.imencode(".ppm", resized)
+            if ok:
+                photo = tk.PhotoImage(data=buf.tobytes())
+                photo_ref[0] = photo
+                canvas_view.delete("all")
+                canvas_view.create_image(cw // 2, ch // 2, image=photo, anchor="center")
+
+        def on_select(_event=None):
+            sel = ev_tree.selection()
+            if not sel:
+                return
+            current_iid[0] = sel[0]
+            showing_t0_frame[0] = False
+            res, _ev = ev_lookup[sel[0]]
+            idx = hotpad_results.index(res)
+            var_subj.set(subj_names[idx])
+            refresh_t0_label()
+            render_preview()
+
+        def step_selection(delta):
+            if not ordered_iids:
+                return
+            curr = current_iid[0]
+            idx = ordered_iids.index(curr) if curr in ordered_iids else 0
+            nxt = ordered_iids[max(0, min(len(ordered_iids) - 1, idx + delta))]
+            ev_tree.selection_set(nxt)
+            ev_tree.focus(nxt)
+            ev_tree.see(nxt)
+            on_select()
+
+        def nudge_t0(delta_s):
+            res = active_subject_res()
+            hpe.recompute_hotpad_timings(res, new_t0_sec=res["t0_sec"] + delta_s)
+            rebuild_tree(select_iid=current_iid[0])
+            render_preview()
+
+        def toggle_valid(_event=None):
+            iid = current_iid[0]
+            if not iid or iid not in ev_lookup:
+                return "break"
+            res, ev = ev_lookup[iid]
+            ev["valid"] = not ev.get("valid", True)
+            hpe.recompute_hotpad_timings(res)
+            rebuild_tree(select_iid=iid)
+            render_preview()
+            return "break"
+
+        def set_event_type(code):
+            iid = current_iid[0]
+            if not iid or iid not in ev_lookup:
+                return "break"
+            res, ev = ev_lookup[iid]
+            ev["type_code"] = code
+            ev["valid"] = True
+            hpe.recompute_hotpad_timings(res)
+            rebuild_tree(select_iid=iid)
+            render_preview()
+            return "break"
+
+        def show_t0_preview():
+            showing_t0_frame[0] = True
+            render_preview()
+
+        ttk.Button(t0_bar, text="-0.1s", width=6, command=lambda: nudge_t0(-0.1), style="Ghost.TButton").pack(side="left", padx=2)
+        ttk.Button(t0_bar, text="+0.1s", width=6, command=lambda: nudge_t0(0.1), style="Ghost.TButton").pack(side="left", padx=2)
+        ttk.Button(t0_bar, text=self.tr("hp_btn_t0_view"), command=show_t0_preview, style="Primary.TButton").pack(side="right")
+
+        btn_row = tk.Frame(ctrl_box, bg=P["bg_card"])
+        btn_row.pack(fill="x", pady=(4, 0))
+        ttk.Button(btn_row, text=self.tr("btn_prev"), command=lambda: step_selection(-1), style="Ghost.TButton").pack(side="left", padx=(0, 4))
+        ttk.Button(btn_row, text=self.tr("btn_next"), command=lambda: step_selection(1), style="Ghost.TButton").pack(side="left", padx=(0, 8))
+        ttk.Button(btn_row, text=self.tr("btn_toggle_valid"), command=toggle_valid, style="SoftRed.TButton").pack(side="left", padx=(0, 8))
+        ttk.Button(btn_row, text=self.tr("hp_btn_rear"), command=lambda: set_event_type(hpe.EVENT_REARING), style="Ghost.TButton").pack(side="left", padx=2)
+        ttk.Button(btn_row, text=self.tr("hp_btn_lick"), command=lambda: set_event_type(hpe.EVENT_PAW_LICKING), style="Ghost.TButton").pack(side="left", padx=2)
+        ttk.Button(btn_row, text=self.tr("hp_btn_jump"), command=lambda: set_event_type(hpe.EVENT_JUMP_FLINCH), style="Ghost.TButton").pack(side="left", padx=2)
+
+        def confirm_and_close(_event=None):
+            try:
+                rev_win.grab_release()
+            except (tk.TclError, RuntimeError):
+                pass
+            rev_win.destroy()
+            self.finalize_and_export_all()
+
+        ttk.Button(bottom_bar, text=self.tr("btn_confirm_export"), command=confirm_and_close, style="Emerald.TButton").pack(side="right")
+
+        combo_subj.bind("<<ComboboxSelected>>", lambda _e: (refresh_t0_label(), show_t0_preview()))
+        ev_tree.bind("<<TreeviewSelect>>", on_select)
+        canvas_view.bind("<Configure>", lambda _e: render_preview())
+        for k in ("<Up>", "<Left>"):
+            rev_win.bind(k, lambda _e: (step_selection(-1), "break")[1])
+        for k in ("<Down>", "<Right>"):
+            rev_win.bind(k, lambda _e: (step_selection(1), "break")[1])
+        rev_win.bind("<a>", lambda _e: step_selection(-1))
+        rev_win.bind("<d>", lambda _e: step_selection(1))
+        rev_win.bind("<space>", toggle_valid)
+        rev_win.bind("1", lambda _e: set_event_type(hpe.EVENT_REARING))
+        rev_win.bind("2", lambda _e: set_event_type(hpe.EVENT_PAW_LICKING))
+        rev_win.bind("3", lambda _e: set_event_type(hpe.EVENT_JUMP_FLINCH))
+        rev_win.bind("<Return>", confirm_and_close)
+        rev_win.protocol("WM_DELETE_WINDOW", confirm_and_close)
+
+        rebuild_tree()
+        rev_win.after(80, render_preview)
+
+    # ==========================================================================
+    # CSV, HEATMAP & KINEMATICS EXPORT
+    # ==========================================================================
+    def finalize_and_export_all(self):
+        if not self.pending_results and not getattr(self, "_pending_overhead_results", []):
+            self.reset_ui()
+            return
+        if threading.current_thread() is threading.main_thread():
+            try:
+                if not hasattr(self, "_run_flags") or not isinstance(self._run_flags, dict):
+                    self._run_flags = {}
+                self._run_flags["use_comma"] = bool(self.var_decimal.get().startswith(","))
+            except (AttributeError, RuntimeError, tk.TclError):
+                pass
+        self.log("\n💾 [Export] Finalizing kinematic metrics, velocity heatmaps & CSV tables in background...")
+        threading.Thread(target=self._export_worker, daemon=True).start()
+
+    @staticmethod
+    def _sanitize_csv_cell(val):
+        """Prevents CSV formula injection (DDE / spreadsheet macro execution) on user-supplied text."""
+        if not isinstance(val, str) or not val:
+            return val
+        if val[0] in ("=", "+", "-", "@", "\t", "\r", "\n") or val.lstrip().startswith(("=", "+", "-", "@")):
+            # Allow strictly finite plain decimal negative numbers like "-12" or "-3.5", escape everything else
+            if val[0] == "-":
+                body = val[1:].replace(",", ".", 1)
+                if body and body.replace(".", "", 1).isdigit():
+                    return val
+            return f"'{val}"
+        return val
+
+    def _fmt_num(self, val, fmt_str="{:.2f}", use_comma=None):
+        s = fmt_str.format(val)
+        if use_comma is None:
+            run_flags = getattr(self, "_run_flags", None)
+            if isinstance(run_flags, dict) and "use_comma" in run_flags:
+                use_comma = bool(run_flags["use_comma"])
+            elif threading.current_thread() is threading.main_thread():
+                try:
+                    use_comma = self.var_decimal.get().startswith(",")
+                except (AttributeError, RuntimeError, tk.TclError):
+                    use_comma = True
+            else:
+                use_comma = True
+        if use_comma:
+            return s.replace(".", ",")
+        return s
+
+    def _export_worker(self):
+        try:
+            os.makedirs(self.output_base_dir, exist_ok=True)
+            results_snapshot = list(self.pending_results)
+            hotpad_results = [r for r in results_snapshot if r.get("mode") == "hotpad"]
+            ladder_results = [r for r in results_snapshot if r.get("mode") != "hotpad"]
+
+            if hotpad_results:
+                if hpe is None:
+                    self.log("❌ [Hotpad Export] hotpad_engine module missing.")
+                else:
+                    run_flags = getattr(self, "_run_flags", {}) or {}
+                    use_comma = bool(run_flags.get("use_comma", False))
+                    save_audit = bool(run_flags.get("hotpad_audit_video", True))
+                    sum_csv, ev_csv = hpe.export_hotpad_results(
+                        hotpad_results,
+                        self.output_base_dir,
+                        use_comma=use_comma,
+                        save_audit_video=save_audit,
+                        log_cb=self.log,
+                    )
+                    for r in hotpad_results:
+                        if r.get("uid"):
+                            self.update_row_status(r["uid"], f"Saved ({r.get('summary', {}).get('total_events', 0)} events)")
+                    self.log(f"✔ Hotpad Summary CSV: {os.path.abspath(sum_csv)}")
+                    self.log(f"✔ Hotpad Events CSV:  {os.path.abspath(ev_csv)}")
+                if not ladder_results:
+                    self.pending_results.clear()
+                    return
+
+            master_csv = os.path.join(self.output_base_dir, "Minden_Egyed_Meresi_Adatai.csv")
+
+            csv_headers = [
+                'Egyed_ID', 'Video_Fajl', 'Futas_Sorszam', 'Irany',
+                'Belepesi_Ido_mp', 'Kilepesi_Ido_mp',
+                'Teljes_Athaladasi_Ido_mp', 'Netto_Mozgasi_Ido_mp',
+                'Melynyulasok_Szama', 'Mancs_Labhiba_Db',
+                'Mellso_Labhiba_Db', 'Hatso_Labhiba_Db',
+                'Enyhe_Megcsuszas_Db', 'Mely_Leleses_Db',
+                'Orr_Lenezes_Db', 'Hatso_Farok_Db',
+                'Melynyulasok_Idopontjai_mp',
+                'Megallasok_Szama', 'Megallasok_OsszIdeje_mp', 'Megallasok_Intervallumai_Tol_Ig',
+                'Mikro_Megtorpanas_Db', 'Mikro_Megtorpanas_Ido_mp',
+                'Sebesseg_Ingadozas_CV', 'Mozgas_Darabossag_Jerk', 'Testtartas_Imbolygas_px', 'Mozgasi_Rendezetlenseg_Index',
+                'Skala_px_per_cm',
+                'Megtett_Ut_cm', 'Atlagsebesseg_cm_mp', 'Max_Sebesseg_cm_mp',
+                'Megtett_Ut_px', 'Atlagsebesseg_px_mp', 'Max_Sebesseg_px_mp',
+                'Start_Zona_Ido_mp', 'Start_Lenyulas_Db', 'Start_Megallas_Db',
+                'Kozep_Zona_Ido_mp', 'Kozep_Lenyulas_Db', 'Kozep_Megallas_Db',
+                'Cel_Zona_Ido_mp', 'Cel_Lenyulas_Db', 'Cel_Megallas_Db'
+            ]
+
+            write_new_master = not os.path.exists(master_csv)
+            if not write_new_master:
+                try:
+                    with open(master_csv, mode='r', encoding='utf-8-sig') as f_chk:
+                        first_line = f_chk.readline().strip()
+                    # renamed from Bizonytalansagi_Index_Pct: it is a movement-irregularity heuristic, not a statistical uncertainty
+                    if "Mozgasi_Rendezetlenseg_Index" not in first_line and "Bizonytalansagi_Index_Pct" not in first_line:
+                        write_new_master = True
+                except (OSError, UnicodeDecodeError):
+                    write_new_master = True
+
+            if write_new_master:
+                with open(master_csv, mode='w', newline='', encoding='utf-8-sig') as f:
+                    writer = csv.writer(f, delimiter=';')
+                    writer.writerow(csv_headers)
+
+            results_to_export = ladder_results
+            for res in results_to_export:
+                uid = res["uid"]
+                video_name = res["video_name"]
+                animal_id = res["animal_id"]
+                safe_id = res["safe_id"]
+                output_dir = res["output_dir"]
+                first_frame = decode_frame_compressed(res["first_frame_buf"])
+                faded_bg_template = decode_frame_compressed(res["faded_bg_buf"])
+                master_white_canvas = decode_frame_compressed(res["master_white_buf"])
+                roi_data = res["roi_data"]
+                runs = res["runs"]
+                session_traj = res.get("session_trajectory", [])
+
+                (rx, ry, rw, rh, left_gate_x, right_gate_x, _, _,
+                 _, fault_pct, z_active, kin_active, _, _, _gate_dist_cm, px_per_cm, *_) = roi_data
+
+                os.makedirs(output_dir, exist_ok=True)
+                csv_filename = os.path.join(output_dir, f"egyed_{safe_id}_meresi_adatok.csv")
+
+                all_video_trajectories = []
+                all_video_valid_dips = []
+                video_csv_rows = []
+
+                for r in runs:
+                    run_count = r["run_num"]
+                    direction = r.get("direction", "FORWARD")
+                    start_time = r["start_time"]
+                    end_time = r["end_time"]
+                    transit_time = r["transit_time"]
+                    clean_canvas = decode_frame_compressed(r["clean_canvas_buf"])
+                    freeze_events = r["freezes"]
+                    trajectory = r["trajectory"]
+                    zone_times = r["zone_times"]
+
+                    valid_dips = [d for d in r["dips"] if d["valid"]]
+                    dip_count = len(valid_dips)
+                    paw_faults = sum(1 for d in valid_dips if d.get("dlc_code") == "PAW")
+                    fore_paw_faults = sum(
+                        1 for d in valid_dips
+                        if d.get("dlc_code") == "PAW"
+                        and DLCAddonManager.resolve_limb_subtype(
+                            d.get("dlc_code"), d.get("dlc_part"), d.get("dlc_subcode")
+                        ) == "FOREPAW"
+                    )
+                    hind_paw_faults = sum(
+                        1 for d in valid_dips
+                        if d.get("dlc_code") == "PAW"
+                        and DLCAddonManager.resolve_limb_subtype(
+                            d.get("dlc_code"), d.get("dlc_part"), d.get("dlc_subcode")
+                        ) == "HINDPAW"
+                    )
+                    if fore_paw_faults + hind_paw_faults < paw_faults:
+                        fore_paw_faults += (paw_faults - (fore_paw_faults + hind_paw_faults))
+
+                    def _depth_mm(d, ppc=px_per_cm):
+                        return float(d["dip_depth_mm"]) if d.get("dip_depth_mm") is not None \
+                            else dip_depth_mm(d.get("dip_depth", 0.0), ppc)
+
+                    minor_slips_cnt = sum(1 for d in valid_dips if d.get("dlc_code") == "PAW" and _depth_mm(d) < 20.0)
+                    deep_falls_cnt = sum(1 for d in valid_dips if d.get("dlc_code") == "PAW" and _depth_mm(d) >= 20.0)
+                    nose_peeks = sum(1 for d in valid_dips if d.get("dlc_code") == "NOSE")
+                    hind_tails = sum(1 for d in valid_dips if d.get("dlc_code") == "HIND_TAIL")
+
+                    all_video_trajectories.append(trajectory)
+                    all_video_valid_dips.extend(valid_dips)
+
+                    freeze_count = len(freeze_events)
+                    freeze_sec_total = sum(ev[2] for ev in freeze_events)
+                    net_moving_time = max(0.0, transit_time - freeze_sec_total)
+
+                    micro_hes_events = r.get("micro_hesitations", [])
+                    micro_hes_cnt = len(micro_hes_events)
+                    micro_hes_sec = sum(ev[2] for ev in micro_hes_events)
+
+                    vel_cv = float(r.get("vel_cv", 0.0))
+                    jerk_score = float(r.get("jerk_score", 0.0))
+                    postural_sway_px = float(r.get("postural_sway_px", 0.0))
+                    raw_uncertainty = (
+                        14.0 * min(1.5, vel_cv)
+                        + 3.5 * micro_hes_cnt
+                        + 8.0 * freeze_count
+                        + 2.5 * nose_peeks
+                        + 2.0 * max(0.0, postural_sway_px - 1.2)
+                        + 0.45 * jerk_score
+                        + 12.0 * minor_slips_cnt
+                        + 22.0 * deep_falls_cnt
+                    )
+                    uncertainty_pct = float(np.clip(100.0 * np.tanh(raw_uncertainty / 85.0), 0.0, 99.5))
+
+                    r_roi = r.get("roi_data", roi_data)
+                    r_rx, r_ry, r_rw, r_rh = r_roi[0], r_roi[1], r_roi[2], r_roi[3]
+                    r_lg, r_rg = r_roi[4], r_roi[5]
+                    r_fault_pct = r_roi[9]
+                    r_fault_y_local = int(r_rh * (r_fault_pct / 100.0))
+                    r_zw = (r_rg - r_lg) / 3.0
+                    r_z1 = r_lg + r_zw
+                    r_z2 = r_lg + 2.0 * r_zw
+                    r_first = decode_frame_compressed(r["first_frame_buf"]) if r.get("first_frame_buf") is not None else first_frame
+                    r_faded = decode_frame_compressed(r["faded_bg_buf"]) if r.get("faded_bg_buf") is not None else faded_bg_template
+
+                    for idx_pt, d in enumerate(valid_dips, start=1):
+                        if d["save_crop"]:
+                            snap = decode_frame_compressed(d["frame_buf"])
+                            if snap is not None:
+                                ox, oy = d.get("roi_offset", (r_rx, r_ry))
+                                if d.get("fault_curve_poly") is not None:
+                                    sh_snap, sw_snap = snap.shape[:2]
+                                    f_curve = eval_fault_curve_poly_local(d["fault_curve_poly"], sw_snap, sh_snap)
+                                    xs_c = np.linspace(0, sw_snap - 1, 72, dtype=np.int32)
+                                    pts_c = np.array([[int(x), int(f_curve[int(x)])] for x in xs_c], dtype=np.int32)
+                                    cv2.polylines(snap, [pts_c.reshape(-1, 1, 2)], False, (0, 0, 255), 2, cv2.LINE_AA)
+                                elif "rail_slope" in d and "rail_intercept" in d:
+                                    sw_snap = snap.shape[1]
+                                    fy0 = int(round(d["rail_intercept"] + 14.0))
+                                    fy1 = int(round(d["rail_slope"] * (sw_snap - 1) + d["rail_intercept"] + 14.0))
+                                    cv2.line(snap, (0, fy0), (sw_snap - 1, fy1), (0, 0, 255), 1)
+                                elif "fault_y_at_dip" in d:
+                                    fy_d = int(round(d["fault_y_at_dip"]))
+                                    cv2.line(snap, (ox, fy_d), (ox + r_rw, fy_d), (0, 0, 255), 1)
+                                else:
+                                    cv2.line(snap, (ox, oy + r_fault_y_local), (ox + r_rw, oy + r_fault_y_local), (0, 0, 255), 1)
+                                anat = d.get("anatomy")
+                                if anat is not None:
+                                    self._draw_rodent_skeleton(snap, anat, offset_x=ox, offset_y=oy)
+                                cv2.circle(snap, (d["x"], d["y"]), 16, (0, 0, 255), 3)
+                                part_lbl = d.get("dlc_part", "")
+                                cv2.putText(
+                                    snap,
+                                    f"ID #{animal_id} | Run #{run_count} | Dip #{idx_pt} ({d['sec']:.2f}s) [{part_lbl}]",
+                                    (25, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2
+                                )
+                                snap_path = os.path.join(output_dir, f"egyed_{safe_id}_futas_{run_count}_lenyulas_{idx_pt}.jpg")
+                                save_image_unicode(snap_path, snap)
+
+                    zone_dips = [0, 0, 0]
+                    zone_freezes = [0, 0, 0]
+                    for d in valid_dips:
+                        zx_d = d.get("zone_x", d["x"])
+                        if zx_d < r_z1:
+                            zone_dips[0] += 1
+                        elif zx_d < r_z2:
+                            zone_dips[1] += 1
+                        else:
+                            zone_dips[2] += 1
+
+                    for _, _, _, fx, _ in freeze_events:
+                        if fx < r_z1:
+                            zone_freezes[0] += 1
+                        elif fx < r_z2:
+                            zone_freezes[1] += 1
+                        else:
+                            zone_freezes[2] += 1
+
+                    freeze_intervals_str = (
+                        " | ".join(f"{fs:.2f}s-{fe:.2f}s ({fd:.2f}s)" for fs, fe, fd, _, _ in freeze_events)
+                        if freeze_events else "None"
+                    )
+                    dip_times_str = (
+                        ", ".join(f"{d['sec']:.2f}s[{d.get('dlc_code', 'PAW')}]" for d in valid_dips)
+                        if valid_dips else "None"
+                    )
+
+                    if r_faded is not None and clean_canvas is not None:
+                        if clean_canvas.shape[:2] != r_faded.shape[:2]:
+                            clean_canvas = cv2.resize(clean_canvas, (r_faded.shape[1], r_faded.shape[0]))
+                        run_with_faded_ladder = np.minimum(r_faded, clean_canvas)
+                    elif r_faded is not None:
+                        run_with_faded_ladder = r_faded.copy()
+                    elif clean_canvas is not None:
+                        run_with_faded_ladder = clean_canvas.copy()
+                    else:
+                        run_with_faded_ladder = np.full((max(64, int(r_rh)), max(64, int(r_rw)), 3), 255, dtype=np.uint8)
+
+                    if z_active:
+                        cv2.line(run_with_faded_ladder, (int(r_z1), r_ry), (int(r_z1), r_ry + r_rh), (150, 150, 150), 1, cv2.LINE_AA)
+                        cv2.line(run_with_faded_ladder, (int(r_z2), r_ry), (int(r_z2), r_ry + r_rh), (150, 150, 150), 1, cv2.LINE_AA)
+
+                    faded_base_for_hm = run_with_faded_ladder.copy()
+
+                    for idx_pt, d in enumerate(valid_dips, start=1):
+                        dx, dy, d_sec = int(d.get("zone_x", d["x"])), int(d.get("summary_y", d["y"])), d["sec"]
+                        short_code = d.get("dlc_code", "PAW")
+                        cv2.circle(run_with_faded_ladder, (dx, dy), 12, (0, 0, 255), 2)
+                        cv2.putText(
+                            run_with_faded_ladder, f"#{idx_pt}[{short_code}] ({d_sec:.2f}s)", (dx - 30, dy + 26),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 2
+                        )
+
+                    info_line1 = (
+                        f"ID #{animal_id} | Run #{run_count} ({direction}) | "
+                        f"Total: {transit_time:.2f}s | Net: {net_moving_time:.2f}s | "
+                        f"Vel: {r['avg_speed_cm_s']:.1f} cm/s"
+                    )
+                    info_line2 = (
+                        f"Dips: {dip_count} (Paw:{paw_faults}[F:{fore_paw_faults}/H:{hind_paw_faults}], Nose:{nose_peeks}) | "
+                        f"Freezes: {freeze_count} | Hesit: {micro_hes_cnt} | Irregularity index: {uncertainty_pct:.1f}"
+                    )
+
+                    cv2.rectangle(run_with_faded_ladder, (18, 16), (int(run_with_faded_ladder.shape[1] * 0.96), 72), (255, 255, 255), -1)
+                    cv2.rectangle(run_with_faded_ladder, (18, 16), (int(run_with_faded_ladder.shape[1] * 0.96), 72), (0, 0, 0), 1)
+                    cv2.putText(run_with_faded_ladder, info_line1, (28, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (20, 20, 20), 1)
+                    cv2.putText(run_with_faded_ladder, info_line2, (28, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (180, 0, 0), 1)
+
+                    run_img_name = f"egyed_{safe_id}_futas_{run_count}_osszefoglalo.jpg"
+                    save_image_unicode(os.path.join(output_dir, run_img_name), run_with_faded_ladder)
+
+                    if kin_active:
+                        hm_title = f"ID #{animal_id} Run #{run_count} Heatmap & Speed Profile"
+                        run_hm = self._generate_heatmap_image(
+                            r_first, [trajectory], valid_dips, hm_title, blend_alpha=0.48, draw_dip_circles_red=False
+                        )
+                        save_image_unicode(os.path.join(output_dir, f"egyed_{safe_id}_futas_{run_count}_heatmap.jpg"), run_hm)
+
+                        run_faded_hm = self._generate_heatmap_image(
+                            faded_base_for_hm, [trajectory], valid_dips, hm_title, blend_alpha=0.42, draw_dip_circles_red=True
+                        )
+                        save_image_unicode(os.path.join(output_dir, f"egyed_{safe_id}_futas_{run_count}_halvany_heatmap.jpg"), run_faded_hm)
+
+                    fn = self._fmt_num
+                    run_video_name = r.get("video_name", video_name)
+                    row_data = [
+                        self._sanitize_csv_cell(str(animal_id)),
+                        self._sanitize_csv_cell(str(run_video_name)),
+                        run_count,
+                        self._sanitize_csv_cell(str(direction)),
+                        fn(start_time), fn(end_time),
+                        fn(transit_time), fn(net_moving_time),
+                        dip_count, paw_faults,
+                        fore_paw_faults, hind_paw_faults,
+                        minor_slips_cnt, deep_falls_cnt,
+                        nose_peeks, hind_tails,
+                        self._sanitize_csv_cell(str(dip_times_str)),
+                        freeze_count, fn(freeze_sec_total),
+                        self._sanitize_csv_cell(str(freeze_intervals_str)),
+                        micro_hes_cnt, fn(micro_hes_sec),
+                        fn(vel_cv, "{:.3f}"), fn(jerk_score, "{:.1f}"), fn(postural_sway_px, "{:.2f}"), fn(uncertainty_pct, "{:.1f}"),
+                        fn(px_per_cm),
+                        fn(r['path_len_cm']),
+                        fn(r['avg_speed_cm_s']),
+                        fn(r['max_speed_cm_s']),
+                        fn(r['path_len_px'], "{:.1f}"),
+                        fn(r['avg_speed_px_s'], "{:.1f}"),
+                        fn(r['max_speed_px_s'], "{:.1f}"),
+                        fn(zone_times[0]), zone_dips[0], zone_freezes[0],
+                        fn(zone_times[1]), zone_dips[1], zone_freezes[1],
+                        fn(zone_times[2]), zone_dips[2], zone_freezes[2]
+                    ]
+                    video_csv_rows.append(row_data)
+
+                with open(csv_filename, mode='w', newline='', encoding='utf-8-sig') as f_vid:
+                    writer_vid = csv.writer(f_vid, delimiter=';')
+                    writer_vid.writerow(csv_headers)
+                    writer_vid.writerows(video_csv_rows)
+
+                if video_csv_rows:
+                    with open(master_csv, mode='a', newline='', encoding='utf-8-sig') as f_master:
+                        writer_master = csv.writer(f_master, delimiter=';')
+                        writer_master.writerows(video_csv_rows)
+
+                saved_runs_for_video = len(runs)
+                if saved_runs_for_video > 0:
+                    if faded_bg_template is not None and master_white_canvas is not None:
+                        if master_white_canvas.shape[:2] != faded_bg_template.shape[:2]:
+                            master_white_canvas = cv2.resize(master_white_canvas, (faded_bg_template.shape[1], faded_bg_template.shape[0]))
+                        master_faded_clean = np.minimum(faded_bg_template, master_white_canvas)
+                    elif faded_bg_template is not None:
+                        master_faded_clean = faded_bg_template.copy()
+                    else:
+                        master_faded_clean = master_white_canvas.copy() if master_white_canvas is not None else first_frame.copy()
+                    master_faded = master_faded_clean.copy()
+                    summary_title = f"ID #{animal_id} Summary ({saved_runs_for_video} runs) - {video_name}"
+                    cv2.putText(master_faded, summary_title, (25, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 0, 0), 2)
+                    save_image_unicode(
+                        os.path.join(output_dir, f"egyed_{safe_id}_OSSZESITETT_{saved_runs_for_video}_futas.jpg"),
+                        master_faded
+                    )
+
+                    if kin_active:
+                        master_hm_title = f"ID #{animal_id} COMBINED Heatmap & Velocity ({saved_runs_for_video} runs)"
+                        master_hm = self._generate_heatmap_image(
+                            first_frame, all_video_trajectories, all_video_valid_dips, master_hm_title,
+                            blend_alpha=0.48, draw_dip_circles_red=False
+                        )
+                        save_image_unicode(os.path.join(output_dir, f"egyed_{safe_id}_OSSZESITETT_heatmap.jpg"), master_hm)
+
+                        master_faded_hm = self._generate_heatmap_image(
+                            master_faded_clean, all_video_trajectories, all_video_valid_dips, master_hm_title,
+                            blend_alpha=0.42, draw_dip_circles_red=True
+                        )
+                        save_image_unicode(os.path.join(output_dir, f"egyed_{safe_id}_OSSZESITETT_halvany_heatmap.jpg"), master_faded_hm)
+
+                # Export continuous 100% whole-session trajectory if session trajectory was tracked
+                if session_traj and kin_active:
+                    session_hm = self._generate_heatmap_image(
+                        first_frame, [session_traj], all_video_valid_dips,
+                        f"ID #{animal_id} FULL SESSION Continuous Trajectory (100% Movement)",
+                        blend_alpha=0.45, draw_dip_circles_red=True
+                    )
+                    save_image_unicode(os.path.join(output_dir, f"egyed_{safe_id}_TELJES_SESSION_heatmap.jpg"), session_hm)
+
+                self.update_row_status(uid, f"Saved ({saved_runs_for_video} runs)")
+                self.log(f"✔ Saved: {video_name} -> ID #{animal_id} ({saved_runs_for_video} runs)")
+
+            # Export paired overhead lateral drift & cross-camera summary CSVs if moving-camera overhead recordings were analyzed
+            overhead_snap = list(getattr(self, "_pending_overhead_results", []) or [])
+            if overhead_snap:
+                ov_csv = os.path.join(self.output_base_dir, "felulrol_drift_adatok.csv")
+                ov_headers = [
+                    "Egyed_ID", "Felulrol_Video", "Futas_Sorszam", "Irany",
+                    "Belepesi_Ido_mp", "Kilepesi_Ido_mp", "Athaladasi_Ido_mp",
+                    "Megtett_Ut_cm", "Atlagsebesseg_cm_mp", "Max_Sebesseg_cm_mp",
+                    "Lateral_Drift_Mean_Abs_cm", "Lateral_Drift_SD_cm", "Lateral_Drift_Max_cm",
+                    "Lateral_Bias_cm", "Lateral_Total_Travel_cm", "Straightness_Index",
+                ]
+                with open(ov_csv, "w", newline="", encoding="utf-8-sig") as f_ov:
+                    w_ov = csv.writer(f_ov, delimiter=";")
+                    w_ov.writerow(ov_headers)
+                    for ov_res in overhead_snap:
+                        for r_ov in ov_res.get("runs", []):
+                            w_ov.writerow([
+                                self._sanitize_csv_cell(str(ov_res["subject_id"])),
+                                self._sanitize_csv_cell(str(ov_res["video_name"])),
+                                r_ov["run_num"],
+                                self._sanitize_csv_cell(str(r_ov["direction"])),
+                                f"{r_ov['start_time_s']:.3f}",
+                                f"{r_ov['end_time_s']:.3f}",
+                                f"{r_ov['transit_time_s']:.3f}",
+                                f"{r_ov['path_len_cm']:.2f}",
+                                f"{r_ov['avg_speed_cm_s']:.2f}",
+                                f"{r_ov['max_speed_cm_s']:.2f}",
+                                f"{r_ov['lateral_drift_mean_abs_cm']:.3f}",
+                                f"{r_ov['lateral_drift_sd_cm']:.3f}",
+                                f"{r_ov['lateral_drift_max_cm']:.3f}",
+                                f"{r_ov['lateral_bias_cm']:+.3f}",
+                                f"{r_ov['lateral_total_travel_cm']:.2f}",
+                                f"{r_ov['straightness_index']:.4f}",
+                            ])
+                self.log(f"Overhead Drift CSV: {os.path.abspath(ov_csv)}")
+
+                if results_to_export:
+                    ov_by_id = {str(ov_r["subject_id"]): ov_r for ov_r in overhead_snap}
+                    paired_csv = os.path.join(self.output_base_dir, "parositott_osszesito.csv")
+                    paired_headers = [
+                        "Egyed_ID", "MTS_Video", "MTS_Runs",
+                        "MTS_Mean_Transit_s", "MTS_Mean_Speed_cm_s", "MTS_Total_Paw_Faults",
+                        "MTS_Forepaw_Faults", "MTS_Hindpaw_Faults", "MTS_Nose_Dips", "MTS_Scale_px_per_cm",
+                        "Felulrol_Video", "Felulrol_Runs",
+                        "Felulrol_Mean_Transit_s", "Felulrol_Mean_Speed_cm_s",
+                        "Felulrol_Mean_Drift_SD_cm", "Felulrol_Max_Drift_cm", "Felulrol_Mean_Bias_cm",
+                        "Speed_Diff_Pct",
+                    ]
+                    with open(paired_csv, "w", newline="", encoding="utf-8-sig") as f_pr:
+                        w_pr = csv.writer(f_pr, delimiter=";")
+                        w_pr.writerow(paired_headers)
+                        for res in results_to_export:
+                            sid = str(res["animal_id"])
+                            r_list = res.get("runs", [])
+                            px_cm = res["roi_data"][15] if len(res.get("roi_data", ())) > 15 else 0.0
+                            mts_t = float(np.mean([rx["transit_time"] for rx in r_list])) if r_list else 0.0
+                            mts_v = float(np.mean([rx["avg_speed_cm_s"] for rx in r_list])) if r_list else 0.0
+                            paws = fore = hind = nose = 0
+                            for rx in r_list:
+                                for d in rx.get("dips", []):
+                                    if not d.get("valid", True):
+                                        continue
+                                    code = d.get("dlc_code")
+                                    sub = d.get("dlc_subcode")
+                                    if code == "PAW":
+                                        paws += 1
+                                        if sub == "HINDPAW":
+                                            hind += 1
+                                        else:
+                                            fore += 1
+                                    elif code == "NOSE":
+                                        nose += 1
+                            ov = ov_by_id.get(sid)
+                            ov_runs = ov.get("runs", []) if ov else []
+                            ov_name = ov["video_name"] if ov else ""
+                            ov_t = float(np.mean([rx["transit_time_s"] for rx in ov_runs])) if ov_runs else 0.0
+                            ov_v = float(np.mean([rx["avg_speed_cm_s"] for rx in ov_runs])) if ov_runs else 0.0
+                            ov_sd = float(np.mean([rx["lateral_drift_sd_cm"] for rx in ov_runs])) if ov_runs else 0.0
+                            ov_mx = float(np.max([rx["lateral_drift_max_cm"] for rx in ov_runs])) if ov_runs else 0.0
+                            ov_bias = float(np.mean([rx["lateral_bias_cm"] for rx in ov_runs])) if ov_runs else 0.0
+                            spd_diff_pct = ((mts_v - ov_v) / max(0.1, ov_v) * 100.0) if (mts_v > 0 and ov_v > 0) else 0.0
+                            w_pr.writerow([
+                                self._sanitize_csv_cell(sid), self._sanitize_csv_cell(str(res["video_name"])), len(r_list),
+                                f"{mts_t:.2f}", f"{mts_v:.2f}", paws, fore, hind, nose, f"{px_cm:.2f}",
+                                self._sanitize_csv_cell(str(ov_name)), len(ov_runs),
+                                f"{ov_t:.2f}" if ov_runs else "",
+                                f"{ov_v:.2f}" if ov_runs else "",
+                                f"{ov_sd:.3f}" if ov_runs else "",
+                                f"{ov_mx:.3f}" if ov_runs else "",
+                                f"{ov_bias:+.3f}" if ov_runs else "",
+                                f"{spd_diff_pct:+.1f}%" if (mts_v > 0 and ov_v > 0) else "",
+                            ])
+                    self.log(f"Paired Summary CSV: {os.path.abspath(paired_csv)}")
+
+            self.pending_results.clear()
+            self._pending_overhead_results.clear()
+            self.log("\n==========================================")
+            self.log("ALL EXPORTS COMPLETED SUCCESSFULLY!")
+            self.log(f"Master CSV: {os.path.abspath(master_csv)}")
+            self.log("==========================================")
+        except Exception as e:
+            self.log(f"❌ Export error: {e}")
+        finally:
+            try:
+                self.root.after(0, self.reset_ui)
+            except (RuntimeError, tk.TclError) as e:
+                logger.debug("Final UI reset dispatch skipped: %s", e)
+
+    def stop_analysis(self):
+        self.is_running = False
+        self.pending_results.clear()
+        self.log("Stopping... closing worker threads cleanly...")
+
+    def reset_ui(self):
+        self.is_running = False
+        self.btn_start.config(state="normal")
+        self.btn_quick_start.config(state="normal")
+        self.btn_stop.config(state="disabled")
+        self._set_queue_controls_state("normal")
+        self._refresh_kpi_cards()
+
+
+def main():
+    import multiprocessing
+    multiprocessing.freeze_support()
+
+    configure_native_os_identity()
+    _mt.SAFE_BASE_DIR = setup_safe_working_directory()
+    root = tk.Tk()
+    _app = PerVideoIDTrackerApp(root)
+
+    root.lift()
+    root.attributes("-topmost", True)
+    root.after(250, lambda: root.attributes("-topmost", False))
+    root.focus_force()
+
+    try:
+        root.mainloop()
+    except KeyboardInterrupt:
+        close_opencv_windows()
+
+
+if __name__ == "__main__":
+    main()

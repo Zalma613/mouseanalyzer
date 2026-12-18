@@ -85,7 +85,7 @@ A futás hosszú: AI-ügynökként háttérfeladatként indítsd, és várd meg 
    - ha a startnál megindult egér 4 s-ig nem látszik és alig haladt, visszaáll várakozásra.
 
 Ellenőrzés: `python3 -m unittest discover -s tests` és
-`ruff check --select E9,F,B MouseTracker.py tests/test_mousetracker.py scripts/`.
+`ruff check --select E9,F,B MouseTracker.py mouseanalyzer_app.py tests/test_mousetracker.py scripts/`.
 
 ## 5. Automatikus képminőség-szűrés (a szkriptben, export előtt)
 

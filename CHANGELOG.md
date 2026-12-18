@@ -2,6 +2,10 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.14
+- The analysis engine (`MouseTracker.py`) no longer needs Tkinter: the desktop window code moved to `mouseanalyzer_app.py` (start the app with `python mouseanalyzer_app.py`; `MouseTracker.PerVideoIDTrackerApp` still works and loads the window module on first use)
+- The physical (mm) dip depth thresholds and the statistics engine changes used by MouseKinetics Studio are now part of this repository, so the Studio copy is the same code
+
 ## v1.6.13
 - Ladder faults carry a confidence (`Megbizhatosag`, 0–1) in `egyed_<id>_letra_hibak.csv` (moving-camera and calibrated static ladder): how clearly the fault meets its detection criteria (dip depth, paw-colour score, position along the body). It is a ranking for the review, not a calibrated probability
 - The ladder pose model (`assets/mouse_pose_ai.pt`) no longer carries a local folder path in its metadata; weights and predictions are unchanged
