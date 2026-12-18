@@ -2,6 +2,9 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.20
+- Statistics: the primary ladder measure is now the fault rate: faulty steps per step (`Hibas_Lepes_Db` with the step count `Lepesek_Db` as exposure, negative-binomial mixed model), listed first and marked `primary`. Runs without a step count are left out of that rate model and the method text counts them. It is used when the results carry the step columns written by the pose-track analysis; otherwise the earlier foot-fault count is the only fault measure
+
 ## v1.6.19
 - Statistics: ladder counts (foot faults, nose dips) are modelled with a negative-binomial mixed model (random animal intercept, log link) instead of a square-root-transformed linear model. When the step count is available it is the exposure (`offset = log(steps)`), so the result is about the fault rate per step, not the count per run; without it the count per run is modelled and the method text says so. Poisson and logit-binomial families are available for other count metrics
 - Every count comparison reports an effect size with a 95% confidence interval (ratio of the rate ratios, last vs first time point) next to p and q; an optional `bootstrap` setting in a comparison replaces the asymptotic p by a parametric-bootstrap p for small groups
