@@ -157,6 +157,21 @@ class TestCountGlmm(unittest.TestCase):
         self.assertIn("p_boot", g)
         self.assertLess(g["p_boot"], 0.1)
 
+    def test_runs_without_steps_are_left_out_of_the_rate_model(self) -> None:
+        d = _count_data(np.random.default_rng(11), rr=2.5, n_per=14)
+        d.loc[d.index[::25], "Lepesek_Db"] = 0
+        g = se.glmm_interaction_test(d, self.metric, False)
+        self.assertTrue(g["offset"])
+        self.assertIn("lépésszám nélkül kihagyva", g["modszer_resz"])
+        self.assertLess(g["p"], 0.01)
+
+    def test_fault_rate_is_the_primary_ladder_metric(self) -> None:
+        first = se.LADDER_METRICS[0]
+        self.assertEqual(first["col"], "Hibas_Lepes_Db")
+        self.assertTrue(first.get("primary"))
+        self.assertEqual((first["family"], first["offset_col"]), ("nb", "Lepesek_Db"))
+        self.assertEqual([m["col"] for m in se.LADDER_METRICS if m.get("primary")], ["Hibas_Lepes_Db"])
+
     def test_ladder_comparison_uses_glmm_for_counts(self) -> None:
         d = _count_data(np.random.default_rng(11), rr=2.5, n_per=14).rename(columns={"ti": "_ti"})
         d["Ido"] = d["_ti"].map({0: "t0", 1: "t1"})

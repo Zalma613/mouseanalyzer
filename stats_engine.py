@@ -37,6 +37,8 @@ from scipy import stats
 STATS_ENGINE_VERSION = "1.1"
 
 LADDER_METRICS: list[dict[str, Any]] = [
+    # primary ladder measure: faulty steps per step (the studio's pose track writes both counts); a run's exposure is its step count
+    {"col": "Hibas_Lepes_Db", "label": "Hibaarány: hibás lépések / lépés", "transform": "sqrt", "family": "nb", "offset_col": "Lepesek_Db", "primary": True},
     {"col": "Teljes_Athaladasi_Ido_mp", "label": "Teljes áthaladási idő (s)", "transform": "log"},
     {"col": "Netto_Mozgasi_Ido_mp", "label": "Nettó mozgási idő (s)", "transform": "log"},
     {"col": "Megallasok_OsszIdeje_mp", "label": "Megállások össz. ideje (s)", "transform": "log1p"},
@@ -557,7 +559,15 @@ def glmm_interaction_test(d: pd.DataFrame, metric: dict[str, Any], numeric_facto
     fam = metric.get("family", "nb")
     y = pd.to_numeric(d[metric["col"]], errors="coerce")
     off_col = metric.get("offset_col")
-    use_offset = bool(off_col and off_col in d.columns and pd.to_numeric(d[off_col], errors="coerce").gt(0).all())
+    use_offset = False
+    n_no_steps = 0
+    if off_col and off_col in d.columns:
+        pos = pd.to_numeric(d[off_col], errors="coerce").gt(0)
+        if pos.mean() >= 0.8:  # runs without a step count carry no exposure: left out of the rate model, and counted
+            n_no_steps = int((~pos).sum())
+            d = d[pos]
+            y = y[pos]
+            use_offset = True
     trials = None
     offset = None
     if fam == "binomial":
@@ -586,6 +596,8 @@ def glmm_interaction_test(d: pd.DataFrame, metric: dict[str, Any], numeric_facto
                            "offset": use_offset, "family": fam}
     method = {"nb": "negatív binomiális", "poisson": "Poisson", "binomial": "logit-binomiális"}[fam]
     out["modszer_resz"] = f"{method} GLMM" + (", offset: log(lépésszám)" if use_offset else ("" if fam == "binomial" else ", lépésszám nélkül (db/futás)"))
+    if n_no_steps:
+        out["modszer_resz"] += f", {n_no_steps} futás lépésszám nélkül kihagyva"
     if n_boot and n_boot > 0:
         rng = np.random.default_rng(seed)
         ge, done = 0, 0
