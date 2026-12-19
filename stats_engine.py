@@ -35,7 +35,7 @@ import pandas as pd
 from scipy import stats
 
 STATS_ENGINE_VERSION = "1.2"
-SMALL_SAMPLE_ANIMALS = 30  # below this many animals the likelihood-ratio chi-square is replaced by a parametric bootstrap
+SMALL_SAMPLE_ANIMALS = 60  # below this many animals the likelihood-ratio chi-square is replaced by a parametric bootstrap
 SMALL_SAMPLE_BOOT = 199
 
 LADDER_METRICS: list[dict[str, Any]] = [
@@ -364,7 +364,7 @@ def ladder_comparison(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str
             if not g["converged"]:
                 raise RuntimeError("az illesztés nem konvergált")
             res["p"] = g["p_boot"] if g.get("p_boot") is not None else g["p"]
-            boot = f", parametrikus bootstrap p ({g['n_boot']} minta)" if g.get("p_boot") is not None else ""
+            boot = f", a közölt p: parametrikus bootstrap ({g['n_boot']} minta)" if g.get("p_boot") is not None else ", a közölt p: kis mintás F-korrigált LRT"
             res["modszer"] = f"{g['modszer_resz']}, idő×{factor} (LRT, kis mintás F-korrekcióval, df={g['df']}{boot})"
             for k in ("hatasmeret_tipus", "hatasmeret", "ci95_also", "ci95_felso", "hatasmeret_szoveg"):
                 res[k] = g[k]
