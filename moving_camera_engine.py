@@ -2281,15 +2281,25 @@ def _draw_run_summary_canvas(
     return canvas
 
 
+# Same numbers as MouseTracker.SAME_LIMB_MERGE_S / SAME_DIP_DX_REF_PX (this module does not import MouseTracker).
+SAME_LIMB_MERGE_S = 0.30
+SAME_DIP_DX_REF_PX = 30.0
+SAME_DIP_FRAME_GAP_S = 0.12  # per-frame dip records this close to each other are one continuous lowering
+
+
 def _merge_dips_in_run(
     dip_records: list[dict],
     dip_cooldown_sec: float = 0.50,
     dip_min_dist_px: int = 30,
     px_per_cm: Optional[float] = None,
 ) -> list[dict]:
-    """Merges consecutive per-frame dip detections into peak events with cooldown & spatial gating.
+    """Merges consecutive per-frame dip detections into peak events.
 
-    The distance limits are physical sizes: they are given for 20 px/cm and follow ``px_per_cm`` (factor 0.25 - 4)."""
+    Detections of one continuous lowering (frame after frame, within ``SAME_DIP_DX_REF_PX`` of each other) are one event
+    whatever limb label each frame got: the event gets the majority label. A later dip of the same limb continues an
+    event only when the paw was away for less than ``SAME_LIMB_MERGE_S`` (0.3 s, never longer than the cooldown); a paw
+    that came up and went down again is a new fault. The distance limit is a physical size: it is given for 20 px/cm and
+    follows ``px_per_cm`` (factor 0.25 - 4)."""
     if not dip_records:
         return []
     merged = []
@@ -2302,6 +2312,11 @@ def _merge_dips_in_run(
     eff_cd = max(0.32, float(dip_cooldown_sec))
     eff_md = max(int(round(18 * k_len)), int(round(int(dip_min_dist_px) * k_len)))
     last_sec_by_limb: dict[str, float] = {}
+    cont_idx: Optional[int] = None
+    cont_x = 0.0
+    last_rec_sec = -999.0
+    votes_by_event: dict[int, dict[str, int]] = {}
+    first_by_event: dict[int, str] = {}
 
     for cand in dip_records:
         cur_sec = float(cand["sec"])
@@ -2315,6 +2330,23 @@ def _merge_dips_in_run(
 
         # Only dips of the same limb merge: a fore and a hind paw at one rung are two faults
         limb = str(cand.get("dlc_subcode") or cand.get("dlc_code") or "")
+        if (cont_idx is not None and cur_sec - last_rec_sec <= SAME_DIP_FRAME_GAP_S
+                and abs(wx - cont_x) / k_len <= SAME_DIP_DX_REF_PX):
+            # one lowering, whatever the label of this frame: vote for the event's label
+            ev = merged[cont_idx]
+            votes = votes_by_event.setdefault(cont_idx, {str(ev.get("dlc_subcode") or ev.get("dlc_code") or ""): 1})
+            first = first_by_event.setdefault(cont_idx, str(ev.get("dlc_subcode") or ev.get("dlc_code") or ""))
+            votes[limb] = votes.get(limb, 0) + 1
+            best = max(votes.values())
+            winner = first if votes.get(first, 0) == best else next(k for k, v in votes.items() if v == best)
+            if peak_score > ev.get("_peak_score", -999.0):
+                merged[cont_idx] = ev = cand
+            if str(ev.get("dlc_subcode") or ev.get("dlc_code") or "") != winner:
+                ev["dlc_subcode"] = winner
+            last_sec_by_limb[winner] = cur_sec
+            last_sec_by_limb[limb] = cur_sec
+            cont_x, last_rec_sec = wx, cur_sec
+            continue
         prev_idx = next((i for i in range(len(merged) - 1, -1, -1)
                          if str(merged[i].get("dlc_subcode") or merged[i].get("dlc_code") or "") == limb), None)
         if prev_idx is not None:
@@ -2322,14 +2354,16 @@ def _merge_dips_in_run(
             dt_prev = cur_sec - float(prev["sec"])
             dt_active = cur_sec - last_sec_by_limb.get(limb, -999.0)
             dx_prev = abs(wx - float(prev.get("world_x", prev["x"])))
-            if (dt_active < eff_cd) or (dx_prev < max(int(round(50 * k_len)), int(eff_md * 1.5)) and dt_prev < max(2.5, eff_cd * 4.0)):
+            if dt_active < min(eff_cd, SAME_LIMB_MERGE_S):
                 last_sec_by_limb[limb] = cur_sec
                 if peak_score > prev.get("_peak_score", -999.0):
                     merged[prev_idx] = cand
+                cont_idx, cont_x, last_rec_sec = prev_idx, wx, cur_sec
                 continue
 
         last_sec_by_limb[limb] = cur_sec
         merged.append(cand)
+        cont_idx, cont_x, last_rec_sec = len(merged) - 1, wx, cur_sec
 
     return merged
 

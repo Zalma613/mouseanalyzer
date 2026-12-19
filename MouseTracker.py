@@ -102,16 +102,36 @@ def dip_limb_key(ev: dict) -> str:
     return str(ev.get("dlc_subcode") or ev.get("dlc_code") or "")
 
 
+# A second dip of the same limb continues the first one only when it follows within this many seconds, i.e. the paw did
+# not come up above the rung line in between. The same value is used by moving_camera_engine (tests keep them equal).
+SAME_LIMB_MERGE_S = 0.30
+# Consecutive dip detections closer than this (reference pixels, about 1.5 cm) are one lowering of one paw, whatever label
+# each frame got: the fore/hind label is an anatomical heuristic that can flip within one lowering. Two paws that dip at
+# the same time are further apart than this.
+SAME_DIP_DX_REF_PX = 30.0
+
+
 def dip_merges_into_previous(dt_active: float, dt_prev: float, dx_prev: float, in_event: bool,
-                             eff_cooldown: float, eff_min_dist: int) -> bool:
+                             eff_cooldown: float, eff_min_dist: int, merge_s: float = SAME_LIMB_MERGE_S) -> bool:
     """Whether a dip detection continues the previous dip *of the same limb* (the caller picks that previous dip).
 
-    A fore paw and a hind paw that dip at the same rung 0.6 s apart are two faults, not one."""
-    return bool(
-        in_event
-        or dt_active < eff_cooldown
-        or (dx_prev < max(50, int(eff_min_dist * 1.5)) and dt_prev < max(2.5, eff_cooldown * 4.0))
-    )
+    It does when the dip is still going on, or when the paw was away for less than ``merge_s`` (0.3 s, never longer than
+    the user's cooldown). A paw that came up and went down again later is a new fault even at the same rung: two real
+    faults (slip, put back, slip again) are two events. A fore paw and a hind paw at one rung are always two faults."""
+    return bool(in_event or dt_active < min(float(eff_cooldown), float(merge_s)))
+
+
+limb_of = dip_limb_key  # short name for the event label used in the per-frame loop
+
+
+def dip_label_vote(votes: dict[str, int], limb: str, first: str) -> str:
+    """Adds one vote for ``limb`` and returns the limb label of one continuous lowering: the majority of its frames
+    (a tie keeps the label the lowering started with), so a flipping per-frame label does not change the count."""
+    votes[limb] = votes.get(limb, 0) + 1
+    best = max(votes.values())
+    if votes.get(first, 0) == best:
+        return first
+    return next(k for k, v in votes.items() if v == best)
 
 
 # Configure standard application logger without clobbering existing test/host handlers
@@ -6405,6 +6425,8 @@ class PerVideoIDTrackerApp:
             dip_events = []
             in_dip_by_limb: dict[str, bool] = {}  # per limb: the dip is still going on
             last_dip_sec_by_limb: dict[str, float] = {}
+            cont_dip_idx: Optional[int] = None  # the event the previous frame's dip went into (one lowering = one event)
+            cont_dip_x = 0.0
 
             freeze_events = []
             micro_hesitation_events = []
@@ -6592,6 +6614,7 @@ class PerVideoIDTrackerApp:
                                 dip_events = []
                                 in_dip_by_limb.clear()
                                 last_dip_sec_by_limb.clear()
+                                cont_dip_idx = None
 
                                 freeze_events = []
                                 micro_hesitation_events = []
@@ -6702,7 +6725,10 @@ class PerVideoIDTrackerApp:
                                     (i for i in range(len(dip_events) - 1, -1, -1) if dip_limb_key(dip_events[i]) == limb), None
                                 )
                                 merge_into_prev = False
-                                if prev_idx is not None:
+                                if (cont_dip_idx is not None and cont_dip_idx < len(dip_events)
+                                        and abs(dip_x_glob - cont_dip_x) / k_len <= SAME_DIP_DX_REF_PX):
+                                    prev_idx, merge_into_prev = cont_dip_idx, True  # the same lowering, whatever the label
+                                elif prev_idx is not None:
                                     prev_ev = dip_events[prev_idx]
                                     merge_into_prev = dip_merges_into_previous(
                                         dt_active=current_sec - last_dip_sec_by_limb.get(limb, -999.0),
@@ -6716,14 +6742,30 @@ class PerVideoIDTrackerApp:
                                 in_dip_by_limb[limb] = True
                                 last_dip_sec_by_limb[limb] = current_sec
                                 if merge_into_prev:
-                                    if peak_score > dip_events[prev_idx].get("_peak_score", -999.0):
+                                    prev_ev = dip_events[prev_idx]
+                                    votes = prev_ev.setdefault("_limb_votes", {limb_of(prev_ev): 1})
+                                    parts = prev_ev.setdefault("_limb_parts", {limb_of(prev_ev): prev_ev.get("dlc_part")})
+                                    parts.setdefault(limb, candidate_event.get("dlc_part"))
+                                    first = prev_ev.setdefault("_limb_first", limb_of(prev_ev))
+                                    winner = dip_label_vote(votes, limb, first)
+                                    if peak_score > prev_ev.get("_peak_score", -999.0):
                                         candidate_event["frame_buf"] = encode_frame_compressed(frame)
+                                        candidate_event.update({"_limb_votes": votes, "_limb_parts": parts, "_limb_first": first})
                                         dip_events[prev_idx] = candidate_event
+                                        prev_ev = candidate_event
+                                    if winner != limb_of(prev_ev):  # the label is the majority of the lowering, not of its deepest frame
+                                        prev_ev["dlc_subcode"] = winner
+                                        prev_ev["dlc_part"] = parts.get(winner) or prev_ev.get("dlc_part")
+                                    last_dip_sec_by_limb[limb_of(prev_ev)] = current_sec
+                                    cont_dip_idx = prev_idx
                                 else:
                                     candidate_event["frame_buf"] = encode_frame_compressed(frame)
                                     dip_events.append(candidate_event)
+                                    cont_dip_idx = len(dip_events) - 1
+                                cont_dip_x = dip_x_glob
                             else:
                                 in_dip_by_limb.clear()
+                                cont_dip_idx = None
 
                             # Stillness & micro-hesitation detector
                             if prev_mouse_x is not None:
