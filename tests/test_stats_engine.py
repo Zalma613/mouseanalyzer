@@ -49,6 +49,44 @@ class TestIds(unittest.TestCase):
         self.assertEqual({d["dontes"] for d in dec}, {"összevonva", "kihagyva"})
 
 
+class TestHotpadCensoring(unittest.TestCase):
+    def test_one_rule_for_source_and_cap(self) -> None:
+        self.assertTrue(se.hotpad_censored("Max (20 s)", 5.0, 20.0))
+        self.assertTrue(se.hotpad_censored("Videó vége (≥, nincs kivétel)", 7.0, 20.0))
+        self.assertTrue(se.hotpad_censored("HANG_CSIPPANAS", 30.0, 30.0))
+        self.assertFalse(se.hotpad_censored("HANG_CSIPPANAS", 20.0, 30.0))  # 20 s is no cap when the row was scored to 30 s
+        self.assertFalse(se.hotpad_censored(float("nan"), 3.0, 20.0))
+        self.assertEqual(se.hotpad_cap("30"), 30.0)
+        self.assertEqual(se.hotpad_cap(float("nan")), se.HOTPAD_CAP_S)
+        self.assertEqual(se.hotpad_cap(""), se.HOTPAD_CAP_S)
+
+    def _cfg(self, root: Path, include: bool) -> "se.RoundConfig":
+        pd.DataFrame({"Egyed_ID": ["1", "2", "3"], "Allat_Ideje_mp": [4.0, 9.0, 6.0],
+                      "Allat_Ideje_Forras": ["ATNEZES_VEGPONT", "Kivétel (reakció nem detektálva)", "Videó vége (≥, nincs kivétel)"],
+                      "Pontozasi_Plafon_mp": [30, 30, 30]}).to_csv(root / "h.csv", sep=";", index=False, encoding="utf-8-sig")
+        return se.RoundConfig(name="t", root=root, times=["a"], hotpad_sources=[{"time": "a", "csv": "h.csv"}], include_undecided_hotpad=include)
+
+    def test_undecided_trial_is_left_out_unless_asked_for(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            hp, dec = se.load_hotpad(self._cfg(Path(d), False))
+            self.assertEqual(sorted(hp["Egyed_ID"]), ["1", "3"])
+            self.assertEqual(list(hp.set_index("Egyed_ID")["Esemeny"]), [1, 0])
+            self.assertEqual([x["dontes"] for x in dec if x["nyers_id"] == "2"], ["kihagyva"])
+            hp, dec = se.load_hotpad(self._cfg(Path(d), True))
+            self.assertEqual(sorted(hp["Egyed_ID"]), ["1", "2", "3"])
+            self.assertEqual(hp.set_index("Egyed_ID").loc["2", "Esemeny"], 1)
+            self.assertEqual([x["dontes"] for x in dec if x["nyers_id"] == "2"], ["bent hagyva"])
+
+    def test_a_manual_endpoint_brings_the_trial_back(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            cfg = self._cfg(Path(d), False)
+            df = pd.read_csv(Path(d) / "h.csv", sep=";", encoding="utf-8-sig", dtype={"Egyed_ID": str})
+            df.loc[df["Egyed_ID"] == "2", "Allat_Ideje_Forras"] = "ATNEZES_VEGPONT"
+            df.to_csv(Path(d) / "h.csv", sep=";", index=False, encoding="utf-8-sig")
+            hp, _ = se.load_hotpad(cfg)
+            self.assertEqual(sorted(hp["Egyed_ID"]), ["1", "2", "3"])
+
+
 class TestStats(unittest.TestCase):
     def test_bh_fdr(self) -> None:
         q = se.bh_fdr([0.01, 0.04, 0.03, 0.2, float("nan")])

@@ -2,6 +2,9 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.29
+- Hot plate statistics: one censoring rule (`hotpad_censored`, with `hotpad_cap`) that every analysis can call: a latency is censored when its source is a maximum or "video ended", or when it reaches the row's own score cap. A trial where no reaction was detected and nobody chose an endpoint ("reakció nem detektálva") is now left out of the statistics by default, counted in the report and listed in the decisions file; `RoundConfig.include_undecided_hotpad` keeps such trials as events (explicit setting). A manual endpoint brings the trial back as usual
+
 ## v1.6.28
 - Thresholds that follow the recording: the moving-camera dip merge distances are physical sizes (given for 20 px/cm, following the video's px/cm), and the quality filter's grey-level limits (blur, bright background, static rung tip, hand in the top strip) are brought to a reference exposure first, so a darker or brighter video is not judged by another standard (unchanged within +-15 % of the reference brightness; the reference value is provisional until it is checked on real recordings). A test shows the same number of merged dips at half and double scale
 
