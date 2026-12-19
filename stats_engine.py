@@ -365,13 +365,17 @@ def ladder_comparison(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str
                 raise RuntimeError("az illesztés nem konvergált")
             res["p"] = g["p_boot"] if g.get("p_boot") is not None else g["p"]
             boot = f", parametrikus bootstrap p ({g['n_boot']} minta)" if g.get("p_boot") is not None else ""
-            res["modszer"] = f"{g['modszer_resz']}, idő×{factor} (LRT, df={g['df']}{boot})"
+            res["modszer"] = f"{g['modszer_resz']}, idő×{factor} (LRT, kis mintás F-korrekcióval, df={g['df']}{boot})"
             for k in ("hatasmeret_tipus", "hatasmeret", "ci95_also", "ci95_felso", "hatasmeret_szoveg"):
                 res[k] = g[k]
-            res["p_lrt_chi2"] = g["p"]
+            res["p_lrt_chi2"] = g["p_chi2"]
             return res
         except Exception as exc:  # noqa: BLE001 - fall back to the linear model on the transformed counts, visibly
             res["modell_megjegyzes"] = f"GLMM nem futott ({type(exc).__name__}: {str(exc)[:80]}), gyök-transzformált LMM"
+            # a count model that did not converge (or failed) is never presented as a normal result: the row is marked as a
+            # fallback, so the method text says so and it is not listed among the significant findings
+            res["visszaeses"] = True
+            res["visszaeses_ok"] = f"a GLMM nem konvergált vagy nem futott ({str(exc)[:60]})"
     try:
         import warnings  # noqa: PLC0415
 
@@ -384,6 +388,8 @@ def ladder_comparison(runs: pd.DataFrame, metric: dict[str, Any], comp: dict[str
         res["p"] = lm["p"] if lm.get("p_boot") is None else lm["p_boot"]
         boot = f", parametrikus bootstrap p ({lm['n_boot']} minta)" if lm.get("p_boot") is not None else ""
         res["modszer"] = f"{lm['modszer_resz']}, idő×{factor} (LRT, df={lm['df']}{boot})"
+        if res.get("visszaeses"):
+            res["modszer"] = f"VISSZAESÉS ({res['visszaeses_ok']}; helyette): " + res["modszer"]
         res["p_lrt_chi2"] = lm["p"]
         for k in ("hatasmeret_tipus", "hatasmeret", "ci95_also", "ci95_felso", "hatasmeret_szoveg"):
             if k in lm:
@@ -574,15 +580,50 @@ def _log_pmf(family: str, y: np.ndarray, eta: np.ndarray, alpha: float, trials: 
     return gammaln(yy + r) - gammaln(r) - gammaln(yy + 1) + r * (np.log(r) - log_r_mu) + yy * (log_mu - log_r_mu)
 
 
+def _eta_derivs(family: str, y: np.ndarray, eta: np.ndarray, alpha: float, trials: Optional[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """First and second derivative of log P(y | eta) with respect to the linear predictor (the second is always negative)."""
+    if family == "binomial":
+        pi = 1.0 / (1.0 + np.exp(-np.clip(eta, -30.0, 30.0)))
+        return y - trials * pi, -trials * np.maximum(pi * (1.0 - pi), 1e-12)
+    mu = np.exp(np.clip(eta, -30.0, 30.0))
+    if family == "poisson":
+        return y - mu, -mu
+    return (y - mu) / (1.0 + alpha * mu), -mu * (1.0 + alpha * y) / (1.0 + alpha * mu) ** 2
+
+
+def _group_modes(family: str, y: np.ndarray, eta0: np.ndarray, starts: np.ndarray, gidx: np.ndarray, sigma: float, alpha: float,
+                 trials: Optional[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Posterior mode of every animal's random intercept and the SD of its Laplace approximation (Newton, concave)."""
+    u = np.zeros(len(starts))
+    prec0 = 1.0 / (sigma * sigma)
+    for _ in range(40):
+        d1, d2 = _eta_derivs(family, y, eta0 + u[gidx], alpha, trials)
+        grad = np.add.reduceat(d1, starts) - u * prec0
+        hess = np.add.reduceat(d2, starts) - prec0
+        step = np.clip(grad / hess, -3.0, 3.0)
+        u = u - step
+        if float(np.max(np.abs(step))) < 1e-9:
+            break
+    d1, d2 = _eta_derivs(family, y, eta0 + u[gidx], alpha, trials)
+    hess = np.add.reduceat(d2, starts) - prec0
+    return u, 1.0 / np.sqrt(-hess)
+
+
 def _glmm_negll(theta: np.ndarray, family: str, y: np.ndarray, X: np.ndarray, starts: np.ndarray, offset: np.ndarray,
                 trials: Optional[np.ndarray]) -> float:
+    """Marginal log-likelihood with *adaptive* Gauss-Hermite quadrature: the nodes are centred on each animal's posterior
+    mode and scaled by its curvature, so a large animal SD or many observations per animal stay accurate."""
     p = X.shape[1]
     beta, sigma = theta[:p], float(np.exp(theta[p]))
     alpha = float(np.exp(theta[p + 1])) if family == "nb" else 0.0
-    eta = (X @ beta + offset)[:, None] + sigma * np.sqrt(2.0) * _GH_NODES[None, :]
-    lp = _log_pmf(family, y, eta, alpha, trials)
-    per_group = np.add.reduceat(lp, starts, axis=0)  # rows are sorted by animal
-    m = per_group + np.log(_GH_WEIGHTS / np.sqrt(np.pi))[None, :]
+    eta0 = X @ beta + offset
+    gidx = np.repeat(np.arange(len(starts)), np.diff(np.r_[starts, len(y)]))
+    mode, sd = _group_modes(family, y, eta0, starts, gidx, sigma, alpha, trials)
+    u = mode[:, None] + np.sqrt(2.0) * sd[:, None] * _GH_NODES[None, :]  # (animals, nodes)
+    lp = _log_pmf(family, y, eta0[:, None] + u[gidx], alpha, trials)
+    per_group = np.add.reduceat(lp, starts, axis=0)
+    log_prior = -0.5 * (u / sigma) ** 2 - np.log(sigma * np.sqrt(2.0 * np.pi))
+    m = per_group + log_prior + np.log(_GH_WEIGHTS)[None, :] + (_GH_NODES ** 2)[None, :] + np.log(np.sqrt(2.0) * sd)[:, None]
     mx = m.max(axis=1)
     ll = float(np.sum(mx + np.log(np.exp(m - mx[:, None]).sum(axis=1))))
     return -ll if np.isfinite(ll) else 1e12
@@ -590,7 +631,7 @@ def _glmm_negll(theta: np.ndarray, family: str, y: np.ndarray, X: np.ndarray, st
 
 def fit_glmm(y: np.ndarray, X: np.ndarray, groups: np.ndarray, family: str = "nb", offset: Optional[np.ndarray] = None,
              trials: Optional[np.ndarray] = None, start: Optional[np.ndarray] = None) -> dict[str, Any]:
-    """Random-intercept GLMM by maximum likelihood (adaptive-free Gauss-Hermite, 15 nodes).
+    """Random-intercept GLMM by maximum likelihood (adaptive Gauss-Hermite quadrature, 15 nodes per animal).
 
     ``family``: ``poisson``, ``nb`` (negative binomial with log link) or ``binomial`` (logit link, ``trials`` needed).
     ``offset`` is added to the linear predictor (log exposure). Returns the fixed effects with their covariance,
@@ -750,6 +791,25 @@ def glmm_interaction_test(d: pd.DataFrame, metric: dict[str, Any], numeric_facto
         trials = trials[ok]
     if offset is not None:
         offset = offset[ok]
+    # The runs of one animal at one time point are not independent of each other (the animal changes from time point to
+    # time point), and a random intercept per animal does not capture that. Summing the runs of every animal x time point
+    # into one row (counts, steps / trials) removes this pseudo-replication; the model keeps the animal intercept and the
+    # offset (log of the summed steps, or of the number of runs when there is no step count).
+    n_runs_in = len(d)
+    cell = pd.DataFrame({"Egyed_ID": d["Egyed_ID"].to_numpy(), "ti": d["ti"].to_numpy(), "f": d["f"].to_numpy(), "y": y,
+                         "exposure": np.exp(offset) if offset is not None else np.ones(len(d))})
+    if trials is not None:
+        cell["trials"] = trials
+    agg = cell.groupby(["Egyed_ID", "ti"], as_index=False, sort=True).agg(
+        f=("f", "first"), y=("y", "sum"), exposure=("exposure", "sum"), n_runs=("y", "size"),
+        **({"trials": ("trials", "sum")} if trials is not None else {}))
+    d = agg
+    y = agg["y"].to_numpy(float)
+    if trials is not None:
+        trials = agg["trials"].to_numpy(float)
+        offset = None
+    else:
+        offset = np.log(agg["exposure"].to_numpy(float))
     Xf, names = _glmm_design(d, numeric_factor, True)
     Xr, _ = _glmm_design(d, numeric_factor, False)
     g = d["Egyed_ID"].to_numpy()
@@ -757,10 +817,19 @@ def glmm_interaction_test(d: pd.DataFrame, metric: dict[str, Any], numeric_facto
     red = fit_glmm(y, Xr, g, fam, offset, trials)
     dfd = Xf.shape[1] - Xr.shape[1]
     lr = max(2.0 * (full["llf"] - red["llf"]), 0.0)
-    out: dict[str, Any] = {"lr": lr, "df": dfd, "p": float(stats.chi2.sf(lr, dfd)), "fit": full, "converged": full["converged"] and red["converged"],
+    # The plain chi-square LRT is liberal with few animal x time rows (the mean LR was about 25% above its df in the
+    # simulation of tests/test_stats_engine.py); LR / df against an F distribution with (rows - fixed effects) residual df
+    # is the small-sample version (residual df = rows − animals − fixed time/interaction terms) that keeps the type I error near 5% and equals the chi-square test for many rows.
+    # the interaction is a within-animal contrast: the animal intercepts use up one df per animal
+    dfr = len(agg) - agg["Egyed_ID"].nunique() - dfd - (agg["ti"].nunique() - 1)
+    p_f = float(stats.f.sf(lr / dfd, dfd, dfr)) if dfr > 0 else float(stats.chi2.sf(lr, dfd))
+    out: dict[str, Any] = {"lr": lr, "df": dfd, "p": p_f, "p_chi2": float(stats.chi2.sf(lr, dfd)), "fit": full,
+                           "converged": full["converged"] and red["converged"],
                            "offset": use_offset, "family": fam}
     method = {"nb": "negatív binomiális", "poisson": "Poisson", "binomial": "logit-binomiális"}[fam]
     out["modszer_resz"] = f"{method} GLMM" + (", offset: log(lépésszám)" if use_offset else ("" if fam == "binomial" else ", lépésszám nélkül (db/futás)"))
+    out["modszer_resz"] += f", állat×időpont szintű összegzés ({n_runs_in} futás → {len(agg)} sor)"
+    out["n_cells"] = int(len(agg))
     if n_no_steps:
         out["modszer_resz"] += f", {n_no_steps} futás lépésszám nélkül kihagyva"
     if n_boot and n_boot > 0:

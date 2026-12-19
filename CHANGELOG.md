@@ -2,6 +2,9 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.30
+- **Count mixed models (statistics)**: (1) the ladder fault/count model works on one row per animal x time point (counts and steps/trials summed over the runs), not on single runs. Runs of the same animal at the same time point are not independent, and with animals that change differently from time point to time point the old time x group p value was far too liberal (about 47% false positives in the simulation of the tests, now about 7%). The p value uses the small-sample F form of the likelihood-ratio test (it equals the chi-square test for many rows); the method text names the aggregation. (2) The quadrature is now adaptive Gauss-Hermite (nodes centred on each animal's mode): with a large animal SD and many runs per animal the fixed nodes gave standard errors of group effects that were far too small (0.15 instead of 0.37 / 0.51). The results are checked against glmmTMB on four fixed data sets (`tests/glmm_reference.json`: beta within 2%, SE within 5%). (3) A count model that did not converge is shown as a fallback (VISSZAESÉS, in the method text) and not listed among the significant findings
+
 ## v1.6.29
 - Hot plate statistics: one censoring rule (`hotpad_censored`, with `hotpad_cap`) that every analysis can call: a latency is censored when its source is a maximum or "video ended", or when it reaches the row's own score cap. A trial where no reaction was detected and nobody chose an endpoint ("reakció nem detektálva") is now left out of the statistics by default, counted in the report and listed in the decisions file; `RoundConfig.include_undecided_hotpad` keeps such trials as events (explicit setting). A manual endpoint brings the trial back as usual
 
