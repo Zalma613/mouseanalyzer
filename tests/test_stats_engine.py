@@ -87,6 +87,23 @@ class TestHotpadCensoring(unittest.TestCase):
             self.assertEqual(sorted(hp["Egyed_ID"]), ["1", "2", "3"])
 
 
+class TestNonConvergence(unittest.TestCase):
+    def test_a_glmm_that_did_not_converge_is_a_visible_fallback_not_a_finding(self) -> None:
+        from unittest import mock
+
+        d = _count_data(np.random.default_rng(11), rr=2.5, n_per=14)
+        d["Ido"] = d["ti"].map({0: "a", 1: "b"})
+        d["Csoport"] = d["f"]
+        metric = {"col": "Mancs_Labhiba_Db", "label": "x", "family": "nb", "offset_col": "Lepesek_Db", "transform": "sqrt"}
+        comp = {"name": "Csoport", "factor": "Csoport", "type": "categorical"}
+        real = se.glmm_interaction_test
+        with mock.patch.object(se, "glmm_interaction_test", lambda *a, **k: {**real(*a, **k), "converged": False}):
+            res = se.ladder_comparison(d, metric, comp, ["a", "b"])
+        self.assertTrue(res.get("visszaeses"))
+        self.assertIn("VISSZAESÉS", res["modszer"])
+        self.assertIn("nem konvergált", res["modszer"])
+
+
 class TestStats(unittest.TestCase):
     def test_bh_fdr(self) -> None:
         q = se.bh_fdr([0.01, 0.04, 0.03, 0.2, float("nan")])
@@ -189,6 +206,31 @@ class TestCountGlmm(unittest.TestCase):
         self.assertGreater(g["hatasmeret"], 1.5)
         self.assertIn("esély", g["hatasmeret_szoveg"])
 
+    def test_type_one_error_with_animal_specific_time_effects(self) -> None:
+        """Animals that change differently from time point to time point, no group effect: the animal x time rows
+        (not the single runs) are the units, so the rejection rate stays near 5% (it was about 47% with run-level rows)."""
+        rng = np.random.default_rng(1)
+        n_sim, rej = 250, 0
+        for _ in range(n_sim):
+            rows = []
+            for grp in (0, 1):
+                for a in range(8):
+                    ia = rng.normal(0, 0.4)
+                    for ti in range(3):
+                        at = rng.normal(0, 0.6)
+                        for _r in range(5):
+                            st = int(rng.integers(20, 35))
+                            rows.append({"Egyed_ID": f"{grp}-{a}", "ti": ti, "f": grp, "Hib": rng.poisson(rng.gamma(4.0, st * 0.1 * np.exp(ia + at) / 4.0)), "Lep": st})
+            g = se.glmm_interaction_test(pd.DataFrame(rows), {"col": "Hib", "family": "nb", "offset_col": "Lep"}, False)
+            rej += g["p"] < 0.05
+        self.assertLessEqual(rej / n_sim, 0.10)
+        self.assertIn("állat×időpont", g["modszer_resz"])
+
+    def test_aggregation_gives_one_row_per_animal_and_time(self) -> None:
+        d = _count_data(np.random.default_rng(3), rr=1.0, n_per=6, runs=4)
+        g = se.glmm_interaction_test(d, self.metric, False)
+        self.assertEqual(g["n_cells"], 12 * 2)
+
     def test_bootstrap_p_is_reported(self) -> None:
         d = _count_data(np.random.default_rng(4), rr=3.0, n_per=8, runs=2)
         g = se.glmm_interaction_test(d, self.metric, False, n_boot=25, seed=1)
@@ -236,6 +278,40 @@ def _lmm_data(rng: np.random.Generator, effect: float, n_per: int = 10, n_times:
 
 
 @unittest.skipUnless(importlib.util.find_spec("statsmodels") is not None, "statsmodels needed for the mixed model")
+class TestGlmmReference(unittest.TestCase):
+    """fit_glmm against glmmTMB results (tests/glmm_reference.json; simulated data sets, small/large animal SD, many zeros)."""
+
+    REF = json.loads((Path(__file__).with_name("glmm_reference.json")).read_text(encoding="utf-8"))["sets"]
+
+    def _fit(self, name: str) -> tuple[dict, dict]:
+        r = self.REF[name]
+        d = r["data"]
+        X = np.column_stack([np.ones(len(d["y"])), d["x1"], d["x2"]])
+        fam = r["family"]
+        fit = se.fit_glmm(np.array(d["y"], float), X, np.array(d["g"]), fam,
+                          None if fam == "binomial" else np.log(np.array(d["steps"], float)),
+                          np.array(d["n"], float) if fam == "binomial" else None)
+        return fit, r["reference"]
+
+    def test_all_reference_sets(self) -> None:
+        for name in self.REF:
+            with self.subTest(name):
+                fit, ref = self._fit(name)
+                self.assertTrue(fit["converged"])
+                np.testing.assert_allclose(fit["beta"], ref["beta"], rtol=0.02, atol=0.01)
+                np.testing.assert_allclose(np.sqrt(np.diag(fit["cov"])), ref["se"], rtol=0.05)
+                self.assertAlmostEqual(fit["sigma"], ref["sigma"], delta=max(0.03 * ref["sigma"], 0.01))
+                if ref["alpha"] is not None:
+                    self.assertAlmostEqual(fit["alpha"], ref["alpha"], delta=0.03 * ref["alpha"])
+                # glmmTMB uses the Laplace approximation, this code adaptive quadrature: close, not identical
+                self.assertAlmostEqual(fit["llf"], ref["loglik"], delta=0.15)
+
+    def test_the_quadrature_is_adaptive_for_a_large_animal_sd(self) -> None:
+        # with 15 fixed nodes the group SEs of this set came out at 0.15 / 0.15 instead of 0.37 / 0.51
+        fit, ref = self._fit("nb_large_sd_many_obs")
+        self.assertGreater(float(np.sqrt(fit["cov"][1, 1])), 0.4)
+
+
 class TestLinearMixed(unittest.TestCase):
     def test_random_slope_used_when_the_data_bear_it(self) -> None:
         d = _lmm_data(np.random.default_rng(3), effect=0.3, n_per=14, slope_sd=0.4)
