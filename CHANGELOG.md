@@ -2,6 +2,9 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.32
+- **The quality filter leaves a trace.** Every candidate it excludes (blurred, bright background, static rung tip, hand in the top strip, empty image) and every re-classification (HIND_TAIL to HINDPAW) gets `filter_action` (`kizarva` / `atsorolva`) and `filter_reason` on the event, and `scripts/batch_analyze.py` writes them to `_minosegszures.csv` in the output folder (video, run, dip, time, action, reason, type, depth, position). The event file `*_letra_hibak.csv` has the new columns `Szures_Muvelet` / `Szures_Ok`, and an excluded candidate stays in it as an `Esemeny = KIZART` row (never counted as a fault, so the review can show it greyed and restore it)
+
 ## v1.6.31
 - **Dip events of one limb (ladder faults)**: (1) a later dip of the same limb continues the previous event only when the paw was away for less than 0.3 s (never longer than the cooldown setting). The old rule also merged any dip within 2.5 s and about 2.5 cm of the previous one, so a paw that slipped, was put back and slipped again at the same rung counted once; now the second slip is its own fault. (2) One continuous lowering is one event whatever label each frame got: the fore/hind label is an anatomical heuristic and could flip within one lowering (two events, an over-count). Frame after frame dip detections within about 1.5 cm are one event and its limb is the majority of the frames (a tie keeps the first label). Two paws that dip at the same time are further apart and stay two events. Applies to the static and the moving-camera engine; results of earlier versions are not directly comparable in the fault count
 
