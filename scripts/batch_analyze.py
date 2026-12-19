@@ -55,10 +55,26 @@ def natural_id_key(b):
     return (1 if prefix else 0, prefix, int(m.group(2)), m.group(3) or "")
 
 
-def quality_filter(pending_results):
-    """Rossz/hamis lenyúlásképek automatikus kizárása az export előtt."""
+FILTER_REPORT = "_minosegszures.csv"
+FILTER_COLUMNS = ["Video", "Futas", "Dip_Sorszam", "Video_Ido_mp", "Muvelet", "Ok", "Tipus_Kod", "Melyseg_px", "X_px", "Y_px"]
+
+
+def write_filter_report(path, rows):
+    """Minden kizárás és átsorolás egy fájlba: a szűrő nyoma (semmi nem tűnik el csendben)."""
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f, delimiter=";")
+        w.writerow(FILTER_COLUMNS)
+        w.writerows(rows)
+
+
+def quality_filter(pending_results, out_dir=None):
+    """Rossz/hamis lenyúlásképek automatikus kizárása az export előtt.
+
+    Minden kizárt vagy átsorolt eseményre ``filter_action`` (``kizarva`` / ``atsorolva``) és ``filter_reason`` kerül a
+    dip adatai közé, és ha ``out_dir`` meg van adva, egy ``_minosegszures.csv`` is készül belőlük."""
     kept = excluded = reclassified = 0
     report = []
+    trace = []
     for res in sorted(pending_results, key=lambda r: subject_key(r["video_name"])):
         vname = res["video_name"]
         v_rx, v_ry, v_rw, v_rh = res["roi_data"][:4]
@@ -75,10 +91,14 @@ def quality_filter(pending_results):
                 aspect = float(d.get("dip_aspect", 1.0))
                 tag = f"{vname} Run#{rnum} Dip#{di} ({d['sec']:.2f}s)"
 
-                def drop(reason, d=d, tag=tag):
+                def drop(reason, d=d, tag=tag, vname=vname, rnum=rnum, di=di):
                     d["valid"] = False
                     d["save_crop"] = False
+                    d["filter_action"] = "kizarva"
+                    d["filter_reason"] = reason
                     report.append(f"[KIZÁRVA - {reason}] {tag}")
+                    trace.append([vname, rnum, di, f"{float(d['sec']):.3f}", "kizarva", reason, d.get("dlc_subcode") or d.get("dlc_code", ""),
+                                  f"{float(d.get('dip_depth', 0.0)):.1f}", int(d["x"]), int(d["y"])])
 
                 snap = mt.decode_frame_compressed(d.get("frame_buf"))
                 if snap is None:
@@ -141,10 +161,17 @@ def quality_filter(pending_results):
                 # 5. Mély, rózsaszín/függőleges hátsó-végtag csúszás: FAROK -> HÁTSÓ LÁB
                 if d.get("dlc_code") == "HIND_TAIL" and depth >= 18.0 and (skin >= 10.5 or aspect <= 0.85):
                     d["dlc_code"], d["dlc_subcode"], d["dlc_part"] = "PAW", "HINDPAW", "HÁTSÓ LÁB (Lábhiba)"
+                    d["filter_action"] = "atsorolva"
+                    d["filter_reason"] = f"FAROK -> HÁTSÓ LÁB (mélység={depth:.1f}, bőr={skin:.1f}, arány={aspect:.2f})"
                     reclassified += 1
                     report.append(f"[ÁTSOROLVA FAROK -> HÁTSÓ LÁB] {tag}")
+                    trace.append([vname, rnum, di, f"{float(d['sec']):.3f}", "atsorolva", d["filter_reason"], "HIND_TAIL -> HINDPAW",
+                                  f"{depth:.1f}", gx, gy])
                 kept += 1
 
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        write_filter_report(os.path.join(out_dir, FILTER_REPORT), trace)
     print(f"\n🔍 Minőségszűrés: megtartva {kept} | kizárva {excluded} | átsorolva {reclassified}", flush=True)
     for line in report:
         print("  " + line, flush=True)
@@ -309,7 +336,7 @@ def main():
     app.execute_parallel_processing(list(app.video_data), roi_cfg, max_workers=args.workers)
     app.pending_results.sort(key=lambda r: subject_key(r["video_name"]))
     write_calibration_report(app.pending_results, out_dir)
-    quality_filter(app.pending_results)
+    quality_filter(app.pending_results, out_dir)
     app._export_worker()
     app.hybrid_locator.stop()
     with open(os.path.join(out_dir, "utolso_kalibracio.json"), "w", encoding="utf-8") as f:

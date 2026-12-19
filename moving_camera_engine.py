@@ -3100,24 +3100,28 @@ def write_moving_fault_timestamps_csv(runs: list[dict], out_path: str, animal_id
         "Egyed_ID", "Video_Fajl", "Futas", "Esemeny", "Sorszam", "Tipus_Kod", "Tipus",
         "Video_Ido_mp", "Starttol_mp", "Letrafok_ID", "Pozicio_mm", "Fok_Tavolsag_mm",
         "Melyseg_px", "Idozites_Forras", "Atlepes_Mintavetel_Res_mp", "Megbizhatosag",
+        "Szures_Muvelet", "Szures_Ok",
     ]
     rows = []
     for r in runs:
         src = r.get("timing_source", "")
         st = float(r["start_time"])
         rows.append([animal_id, video_name, r["run_num"], "START", "", "", "Orr átlépi a startvonalat",
-                     f"{st:.3f}", "0.000", "", "", "", "", src, r.get("start_bracket_s", ""), ""])
+                     f"{st:.3f}", "0.000", "", "", "", "", src, r.get("start_bracket_s", ""), "", "", ""])
         for d in r.get("dips", []):
+            # a candidate the quality filter excluded stays in the file as a KIZART row (never counted, can be restored)
+            kind = "HIBA" if d.get("valid", True) else "KIZART"
             rows.append([
-                animal_id, video_name, r["run_num"], "HIBA", d.get("fault_num", ""),
+                animal_id, video_name, r["run_num"], kind, d.get("fault_num", ""),
                 d.get("dlc_subcode", d.get("dlc_code", "")), d.get("dlc_part", ""),
                 f"{float(d['sec']):.3f}", f"{float(d['sec']) - st:.3f}",
                 d.get("rung_id", ""), d.get("x_mm", ""), d.get("dist_to_rung_mm", ""),
                 f"{float(d.get('dip_depth', 0.0)):.1f}", src, "", f"{dip_confidence(d):.3f}",
+                d.get("filter_action", ""), d.get("filter_reason", ""),
             ])
         en = float(r["end_time"])
         rows.append([animal_id, video_name, r["run_num"], "CEL", "", "", "Orr átlépi a célvonalat",
-                     f"{en:.3f}", f"{en - st:.3f}", "", "", "", "", src, r.get("finish_bracket_s", ""), ""])
+                     f"{en:.3f}", f"{en - st:.3f}", "", "", "", "", src, r.get("finish_bracket_s", ""), "", "", ""])
     with open(out_path, "w", newline="", encoding="utf-8-sig") as fh:
         w = _csv.writer(fh, delimiter=";")
         w.writerow(header)
