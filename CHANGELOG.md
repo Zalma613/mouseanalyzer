@@ -2,6 +2,9 @@
 
 Feature-level summary of each release. Experimental data, recordings and results are never part of this repository.
 
+## v1.6.33
+- **The time x group test of the count models is checked against glmmTMB.** `tests/glmm_interaction_reference.json` holds four animal x time data sets with glmmTMB 1.1.14's likelihood-ratio test and a 300-replicate parametric bootstrap (`glmm_interaction_reference.R` regenerates it): the LR statistic and the chi-square p agree, the small-sample F-corrected p is never below the chi-square p, reaches the same significant / not significant decision as glmmTMB's bootstrap, and the own bootstrap agrees with it within Monte-Carlo error. The primary measure now gets the parametric bootstrap p by default below 60 animals (it was 30), and the method text states which p is reported (bootstrap or F-corrected LRT)
+
 ## v1.6.32
 - **The quality filter leaves a trace.** Every candidate it excludes (blurred, bright background, static rung tip, hand in the top strip, empty image) and every re-classification (HIND_TAIL to HINDPAW) gets `filter_action` (`kizarva` / `atsorolva`) and `filter_reason` on the event, and `scripts/batch_analyze.py` writes them to `_minosegszures.csv` in the output folder (video, run, dip, time, action, reason, type, depth, position). The event file `*_letra_hibak.csv` has the new columns `Szures_Muvelet` / `Szures_Ok`, and an excluded candidate stays in it as an `Esemeny = KIZART` row (never counted as a fault, so the review can show it greyed and restore it)
 

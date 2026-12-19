@@ -312,6 +312,38 @@ class TestGlmmReference(unittest.TestCase):
         self.assertGreater(float(np.sqrt(fit["cov"][1, 1])), 0.4)
 
 
+class TestGlmmInteractionReference(unittest.TestCase):
+    """The time x group test against glmmTMB's LRT and parametric bootstrap (tests/glmm_interaction_reference.json)."""
+
+    REF = json.loads((Path(__file__).with_name("glmm_interaction_reference.json")).read_text(encoding="utf-8"))["sets"]
+    METRIC = {"col": "y", "family": "nb", "offset_col": "steps"}
+
+    def test_lr_and_chi2_p_match_glmmtmb(self) -> None:
+        for name, r in self.REF.items():
+            with self.subTest(name):
+                g = se.glmm_interaction_test(pd.DataFrame(r["data"]), self.METRIC, False)
+                ref = r["reference"]
+                self.assertTrue(g["converged"])
+                self.assertAlmostEqual(g["lr"], ref["lr"], delta=0.05 + 0.005 * ref["lr"])
+                self.assertEqual(g["df"], ref["df"])
+                self.assertAlmostEqual(g["p_chi2"], ref["p_chi2"], delta=0.03 * ref["p_chi2"] + 0.005)
+
+    def test_small_sample_p_is_between_chi2_and_the_bootstrap_and_keeps_the_decision(self) -> None:
+        for name, r in self.REF.items():
+            with self.subTest(name):
+                g = se.glmm_interaction_test(pd.DataFrame(r["data"]), self.METRIC, False)
+                ref = r["reference"]
+                self.assertGreaterEqual(g["p"], g["p_chi2"])  # the correction only makes the test more careful
+                self.assertEqual(g["p"] < 0.05, ref["p_boot"] < 0.05)  # same decision as glmmTMB's bootstrap
+                if ref["p_boot"] < 0.05:
+                    self.assertLess(g["p"], 0.01)  # and not much power is lost against it
+
+    def test_own_bootstrap_agrees_with_the_glmmtmb_bootstrap(self) -> None:
+        r = self.REF["null_small_sd"]
+        g = se.glmm_interaction_test(pd.DataFrame(r["data"]), self.METRIC, False, n_boot=60, seed=3)
+        self.assertAlmostEqual(g["p_boot"], r["reference"]["p_boot"], delta=0.2)
+
+
 class TestLinearMixed(unittest.TestCase):
     def test_random_slope_used_when_the_data_bear_it(self) -> None:
         d = _lmm_data(np.random.default_rng(3), effect=0.3, n_per=14, slope_sd=0.4)
