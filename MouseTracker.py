@@ -6425,7 +6425,7 @@ class PerVideoIDTrackerApp:
             dip_events = []
             in_dip_by_limb: dict[str, bool] = {}  # per limb: the dip is still going on
             last_dip_sec_by_limb: dict[str, float] = {}
-            cont_dip_idx: Optional[int] = None  # the event the previous frame's dip went into (one lowering = one event)
+            cont_dip_idx = None  # the event the previous frame's dip went into (one lowering = one event)
             cont_dip_x = 0.0
 
             freeze_events = []

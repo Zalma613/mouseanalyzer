@@ -2299,7 +2299,7 @@ def _merge_dips_in_run(
     whatever limb label each frame got: the event gets the majority label. A later dip of the same limb continues an
     event only when the paw was away for less than ``SAME_LIMB_MERGE_S`` (0.3 s, never longer than the cooldown); a paw
     that came up and went down again is a new fault. The distance limit is a physical size: it is given for 20 px/cm and
-    follows ``px_per_cm`` (factor 0.25 - 4)."""
+    follows ``px_per_cm`` (factor 0.25 - 4). ``dip_min_dist_px`` is kept for callers but no longer used (the distance rule is gone)."""
     if not dip_records:
         return []
     merged = []
@@ -2310,7 +2310,6 @@ def _merge_dips_in_run(
     if k_len != k_len:
         k_len = 1.0
     eff_cd = max(0.32, float(dip_cooldown_sec))
-    eff_md = max(int(round(18 * k_len)), int(round(int(dip_min_dist_px) * k_len)))
     last_sec_by_limb: dict[str, float] = {}
     cont_idx: Optional[int] = None
     cont_x = 0.0
@@ -2351,9 +2350,7 @@ def _merge_dips_in_run(
                          if str(merged[i].get("dlc_subcode") or merged[i].get("dlc_code") or "") == limb), None)
         if prev_idx is not None:
             prev = merged[prev_idx]
-            dt_prev = cur_sec - float(prev["sec"])
             dt_active = cur_sec - last_sec_by_limb.get(limb, -999.0)
-            dx_prev = abs(wx - float(prev.get("world_x", prev["x"])))
             if dt_active < min(eff_cd, SAME_LIMB_MERGE_S):
                 last_sec_by_limb[limb] = cur_sec
                 if peak_score > prev.get("_peak_score", -999.0):
