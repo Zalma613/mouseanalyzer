@@ -52,6 +52,30 @@ LADDER_METRICS: list[dict[str, Any]] = [
 
 HOTPAD_CAP_S = 20.0  # only the default for results that do not say which cap they were scored with
 CAP_COL = "Pontozasi_Plafon_mp"  # the analysis writes its score cap (s) into each hot plate row
+HOTPAD_NO_REACTION = "reakció nem detektálva"  # source text of a latency the engine could not tie to a reaction: needs a manual decision
+
+
+def hotpad_cap(value: Any) -> float:
+    """The score cap (s) of one hot plate row: its own ``Pontozasi_Plafon_mp``, else ``HOTPAD_CAP_S``."""
+    try:
+        cap = float(str(value).replace(",", "."))
+    except (TypeError, ValueError):
+        return HOTPAD_CAP_S
+    return HOTPAD_CAP_S if not np.isfinite(cap) or cap <= 0 else cap
+
+
+def hotpad_censored(source: Any, t: float, cap: float) -> bool:
+    """The one censoring rule of the hot plate latency, shared by every place that analyses it.
+
+    A latency is censored (the animal had not reacted yet) when its source is a maximum ("Max ..."), the video ended
+    before the removal ("Videó vége") or the value reached the row's own score cap."""
+    txt = "" if source is None or (isinstance(source, float) and np.isnan(source)) else str(source)
+    return txt.startswith("Max") or "Videó vége" in txt or float(t) >= float(cap) - 1e-6
+
+
+def hotpad_undecided(source: Any) -> bool:
+    """True when the engine found no nociceptive reaction before the removal: the value is the removal time, not an observed reaction."""
+    return HOTPAD_NO_REACTION in ("" if source is None else str(source))
 
 # Suffixes in raw IDs (file / folder names). Retests are left out: the first exposure is the
 # measurement (a repeated hot plate exposure is no longer naive).
@@ -136,6 +160,7 @@ class RoundConfig:
     comparisons: list[dict[str, Any]] = field(default_factory=list)
     covariate_cols: dict[str, str] = field(default_factory=dict)  # time -> numeric column of the animal table
     seed: int = 2026
+    include_undecided_hotpad: bool = False  # keep hot plate trials whose reaction was not detected and nobody decided (default: left out)
     primary: str = ""  # pre-chosen primary endpoint: a ladder measure column (e.g. "Hibas_Lepes_Db") or "hotpad"; empty = none chosen
 
     @classmethod
@@ -224,9 +249,15 @@ def load_hotpad(cfg: RoundConfig) -> tuple[pd.DataFrame, list[dict[str, str]]]:
             if pd.isna(t):
                 continue
             src_txt = str(r.get("Allat_Ideje_Forras", ""))
-            cap = pd.to_numeric(r.get(CAP_COL), errors="coerce")
-            cap = HOTPAD_CAP_S if pd.isna(cap) or float(cap) <= 0 else float(cap)
-            censored = src_txt.startswith("Max") or "Videó vége" in src_txt or float(t) >= cap - 1e-6
+            cap = hotpad_cap(r.get(CAP_COL))
+            if hotpad_undecided(src_txt):
+                kept = bool(cfg.include_undecided_hotpad)
+                decisions.append({"nyers_id": raws[0], "teszt": "hotpad", "ido": src["time"],
+                                  "dontes": "bent hagyva" if kept else "kihagyva",
+                                  "ok": "reakció nem detektálva, kézi döntés nélkül" + (" (kifejezett beállítás: eseményként számít)" if kept else " (nincs végpont)")})
+                if not kept:
+                    continue
+            censored = hotpad_censored(src_txt, float(t), cap)
             out.append({
                 "Egyed_ID": animal, "Ido": src["time"], "Ido_s": min(float(t), cap), "Plafon_s": cap,
                 "Esemeny": 0 if censored else 1, "Forras": raws[0], "Megjegyzes": src_txt,
@@ -1456,12 +1487,18 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
     note_file = out_dir / "_terv_jegyzet.txt"  # written by the studio: how the settings relate to the locked analysis plan
     plan_note = note_file.read_text(encoding="utf-8").strip().splitlines() if note_file.is_file() else []
     prim_lines = _primary_report_lines(res, cfg.primary, metrics)
+    n_undecided = sum(1 for _, r in decisions.iterrows() if str(r.get("ok", "")).startswith("reakció nem detektálva") and r.get("dontes") == "kihagyva") if not decisions.empty else 0
+    n_undecided_kept = sum(1 for _, r in decisions.iterrows() if str(r.get("ok", "")).startswith("reakció nem detektálva") and r.get("dontes") == "bent hagyva") if not decisions.empty else 0
     lines = [f"Kör: {cfg.name}   ·   statisztikai modul v{STATS_ENGINE_VERSION}", "",
              *(plan_note + [""] if plan_note else []),
              *prim_lines,
              "## Adatok",
              "Létra (állatok száma időpontonként): " + ", ".join(f"{t}: {n}" for t, n in n_l.items()),
              "Hotpad (állatok száma időpontonként): " + ", ".join(f"{t}: {n}" for t, n in n_h.items()),
+             *([f"Hotpad: {n_undecided} próba kimaradt, mert a reakciót nem találta a program és nem született kézi döntés (az Átnézés oldalon kell végpontot választani)."]
+               if n_undecided else []),
+             *([f"Hotpad: {n_undecided_kept} döntés nélküli próba kifejezett beállítás miatt eseményként bent maradt (a levétel ideje a latencia)."]
+               if n_undecided_kept else []),
              f"Létrafutások összesen: {len(runs)}   ·   csoportok: {', '.join(map(str, _levels(animals, cfg))) if cfg.color else '-'}",
              "", "## Eredmény röviden",
              f"FDR után szignifikáns (q < 0,05): {len(sig)} teszt a(z) {res['p'].notna().sum() if not res.empty else 0} közül."]
@@ -1482,6 +1519,7 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
               "Hotpad: a 20 s-os pontszám lecenzúrázott adat (20 s elérve, vagy a videó a levétel előtt véget ért), ezért",
               "Kaplan–Meier görbe és log-rank próba (dózisnál trendpróba), nem az értékek átlaga; hatásméret: hazárdhányados 95%-os CI-vel",
               "(Cox). Ismételt expozíciónál idő×csoport Cox-modell időpontonként saját alapkockázattal, állatonkénti klaszter-robusztus SE-vel.",
+              "Hotpad: az a próba, amelyben nincs észlelt reakció és kézi döntés sem született, nem kerül a statisztikába (a kizártak száma fent).",
               "Egy időponton belüli hotpad-különbség a kiinduló (0. napi) méréskor még nem kezeléshatás, hanem",
               "a csoportok közti kiinduló eltérés.",
               "Minden p-érték együtt korrigálva (Benjamini–Hochberg FDR → q).",
@@ -1502,7 +1540,8 @@ def run_round(cfg: RoundConfig, out_dir: Path, metrics: Optional[list[dict[str, 
         for _, f in figs:
             pdf.savefig(f)
     plt.close("all")
-    return {"runs": len(runs), "hotpad": len(hp), "primary": cfg.primary, "tests": len(res), "significant_q05": int(len(sig)),
+    return {"hotpad_undecided_excluded": int(n_undecided), "hotpad_undecided_kept": int(n_undecided_kept),
+            "runs": len(runs), "hotpad": len(hp), "primary": cfg.primary, "tests": len(res), "significant_q05": int(len(sig)),
             "nominal_p05": int(len(nom)), "validation_videos": int(len(val)), "decisions": int(len(decisions))}
 
 
